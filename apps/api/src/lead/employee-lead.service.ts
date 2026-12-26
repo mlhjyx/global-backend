@@ -552,14 +552,16 @@ async function pointDisplayAllowed(tx: Tx, workspaceId: string, lead: Lead, poin
   }
   const evidence = await tx.fieldEvidence.findFirst({
     where: {
-      workspaceId, entityType: 'contact', entityId: point.contactId, field: 'email', dataClass: 'red',
+      workspaceId, entityType: 'contact', entityId: point.contactId, field: 'email',
       OR: values.map(value => ({ value: { equals: value } })),
     },
-    select: { id: true, sourceUrl: true, providerKey: true, fetchedAt: true, allowedActions: true,
+    select: { id: true, sourceUrl: true, providerKey: true, fetchedAt: true, allowedActions: true, dataClass: true,
       license: true, rawRecordId: true },
     orderBy: [{ fetchedAt: 'desc' }, { id: 'desc' }],
   });
-  if (!evidence || !currentDisplayEvidence(evidence) || !evidence.license?.trim()) return false;
+  // Apply classification and display checks *after* selecting the latest exact
+  // value. A later denial must never expose an older, more permissive observation.
+  if (!evidence || evidence.dataClass !== 'red' || !currentDisplayEvidence(evidence) || !evidence.license?.trim()) return false;
   // Local display metadata cannot revive an expired, withdrawn or rebound raw
   // source. Recover only the exact matched evidence row under the same RLS snapshot.
   const bound = evidence.rawRecordId
@@ -571,7 +573,14 @@ async function pointDisplayAllowed(tx: Tx, workspaceId: string, lead: Lead, poin
   // can qualify it; do not infer permission from another point or the account.
   if (point.sourceType === 'provider' &&
       !['decision_maker', 'public_web', 'directory'].includes(bound.providerKey)) return false;
-  if (point.sourceUrl !== bound.sourceUrl && !(point.sourceType === 'provider' && point.sourceUrl === null)) return false;
+  // The point writer preserves the first non-null page. A later observation
+  // can supersede it only on this buyer's own website, never on another site
+  // with a coincidentally permissive policy or via a different kind of source.
+  if (point.sourceUrl !== bound.sourceUrl && !(point.sourceType === 'provider' && point.sourceUrl === null)) {
+    if (!['impressum', 'contact_page', 'homepage', 'provider'].includes(point.sourceType) ||
+        !['decision_maker', 'public_web'].includes(bound.providerKey) ||
+        !companyWebsiteSource(point.sourceUrl, lead.domain) || !companyWebsiteSource(bound.sourceUrl, lead.domain)) return false;
+  }
   const permits = await employeeSourcePermissions(tx, [{ ...bound, domain: lead.domain }]);
   return permits(bound, lead.domain, 'personal');
 }

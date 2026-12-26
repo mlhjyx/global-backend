@@ -74,7 +74,7 @@ function sourceBinding(fact: SourceFact, domain: string | null) {
   const fallback = fallbackSourcePolicyDomain(provider, host, apex, domain, fact.sourceUrl);
   if (provider === 'registry_frame' && !fallback) return;
   const domains = sourcePolicyDomainSuffixes(host).flatMap(key => [key, 'www.' + key]);
-  return { url, domains, fallback };
+  return { url, domains, fallback, policyProvider: provider };
 }
 
 function pathList(value: Prisma.JsonValue) {
@@ -145,8 +145,10 @@ export async function employeeSourcePermissions(
     } else if (!applicable.length && fallback) applicable.push(...fallback);
     if (fact.rawPolicyId) {
       const host = binding.url.hostname;
+      // The extractor alias is only for policy lookup. employeeEvidence still
+      // checks the raw writer and evidence provider literally before binding it.
       const current = governingPolicy({ host, hostname: host.replace(/^www\./u, ''), sourceUrl: fact.sourceUrl },
-        fact.providerKey, domain, applicable);
+        binding.policyProvider, domain, applicable);
       if (current?.id !== fact.rawPolicyId || !sourcePolicyAllowsDiscovery(current.allowedPurpose)) return false;
     }
     return applicable.length > 0 &&

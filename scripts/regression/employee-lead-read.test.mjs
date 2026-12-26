@@ -281,16 +281,26 @@ function resourceTables(state, v) {
           entityType: 'contact', entityId: contactId, field: where.field, value: state.review,
           fetchedAt: state.profile.fetchedAt, id: id(29),
         }] : [];
-        return [state.profile];
+        return [state.profile, ...(state.emailObservations ?? [])];
       },
-      findFirst: async ({ where }) => {
+      findFirst: async ({ where, orderBy }) => {
         assert.equal(where.workspaceId, workspace);
+        assert.equal(where.entityType, 'contact');
         assert.equal(where.entityId, contactId);
         assert.equal(where.field, 'email');
+        assert.deepEqual(orderBy, [{ fetchedAt: 'desc' }, { id: 'desc' }]);
         const value = encrypted(person.email, PII_PURPOSE.FIELD_EVIDENCE_VALUE);
-        return where.OR.some(row => row.value.equals === value) ? state.emailFact : null;
+        const observations = state.emailObservations ?? [{ ...state.emailFact, value }];
+        return observations.filter(fact => fact.entityId === where.entityId &&
+          (!where.dataClass || where.dataClass === fact.dataClass) &&
+          where.OR.some(row => row.value.equals === fact.value))
+          .sort((a, b) => b.fetchedAt - a.fetchedAt || b.id.localeCompare(a.id))[0] ?? null;
       },
     },
+    rawSourceRecord: { findMany: async ({ where }) => {
+      assert.equal(where.workspaceId, workspace);
+      return (state.rawSources ?? []).filter(row => where.id.in.includes(row.id));
+    } },
     suppressionRecord: { findMany: async ({ where }) => state.suppressions.filter(r => where.type.in.includes(r.type)) },
     outreachGlobalSuppression: { findMany: async () => [] },
     companyContactChannel: { findMany: async ({ where }) => {
@@ -748,6 +758,80 @@ test('company-site fallback covers decision-maker facts but never overrides a do
   assert.deepEqual((await state.run()).data, { contacts: [] });
   state.policies.push({ ...direct, reviewStatus: 'SUSPENDED' });
   await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
+});
+
+for (const action of ['candidates', 'verify']) {
+  test(action + ' uses the latest exact-value observation on the same company website', async t => {
+    const state = integration(t, vector(action));
+    const cipher = value => encryptPii(value, { workspaceId: workspace, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE });
+    const first = { ...state.emailFact, value: cipher(person.email) };
+    const latest = { ...first, id: id(37), fetchedAt: new Date(+first.fetchedAt + 100),
+      providerKey: 'decision_maker', sourceUrl: 'https://www.' + summary.domain + '/procurement' };
+    state.emailObservations = [
+      first, latest,
+      { ...latest, id: id(38), fetchedAt: new Date(+latest.fetchedAt + 10), allowedActions: [],
+        value: cipher('different@' + summary.domain) },
+    ];
+    const allowed = async () => assert.deepEqual((await state.run()).data.contacts, [person]);
+    const hidden = async () => {
+      if (action === 'verify') await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+      else assert.deepEqual((await state.run()).data.contacts, []);
+    };
+    await allowed();
+    state.points[0].sourceType = 'provider';
+    latest.providerKey = 'public_web';
+    await allowed();
+    // Do not fall back to the earlier grant, even if another value has newer evidence.
+    for (const change of [
+      { allowedActions: [] }, { dataClass: 'amber' }, { sourceUrl: null }, { rawRecordId: id(49) },
+      { providerKey: 'directory' }, { fetchedAt: new Date(Date.now() + 60_000) },
+    ]) {
+      const saved = { ...latest };
+      Object.assign(latest, change);
+      await hidden();
+      Object.assign(latest, saved);
+    }
+    const foreign = 'external.example.net';
+    state.policies.push({ ...state.policies[0], domain: foreign });
+    const secondPage = latest.sourceUrl;
+    latest.sourceUrl = 'https://' + foreign + '/team';
+    await hidden();
+    latest.sourceUrl = secondPage;
+    state.points[0].sourceUrl = 'https://' + foreign + '/team';
+    await hidden();
+    state.points[0].sourceUrl = sourceUrl;
+    state.policies[0].disallowedPaths = ['/procurement'];
+    await hidden();
+    state.policies[0].disallowedPaths = [];
+    state.points[0].contactId = id(81);
+    await hidden();
+    state.points[0].contactId = contactId;
+    await allowed();
+  });
+}
+
+test('website extractor policy normalization never aliases the raw writer identity', async t => {
+  const state = integration(t, vector('candidates'));
+  const policy = { ...state.policies[0], id: id(40), domain: 'public_web:company_site',
+    reviewStatus: 'APPROVED', termsStatus: 'UNREVIEWED', robotsStatus: 'UNREVIEWED' };
+  state.policies = [policy];
+  const fact = { ...state.emailFact, value: encryptPii(person.email,
+    { workspaceId: workspace, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE }),
+    rawRecordId: id(41), providerKey: 'decision_maker', sourceUrl: 'https://' + summary.domain + '/people' };
+  state.emailObservations = [fact];
+  const source = { id: fact.rawRecordId, sourceUrl: fact.sourceUrl, providerKey: 'public_web',
+    sourcePolicySnapshot: { kind: 'source_policy', id: policy.id, reviewStatus: 'APPROVED', allowedPurpose: ['discovery'] } };
+  state.rawSources = [source];
+  assert.deepEqual((await state.run()).data.contacts, []);
+  // Defensive fixture: only the policy lookup has an alias. A future matching
+  // writer would still need the current, original policy and exact source URL.
+  source.providerKey = fact.providerKey;
+  assert.deepEqual((await state.run()).data.contacts, [person]);
+  source.sourcePolicySnapshot.id = id(42);
+  assert.deepEqual((await state.run()).data.contacts, []);
+  source.sourcePolicySnapshot.id = policy.id;
+  source.sourceUrl = sourceUrl;
+  assert.deepEqual((await state.run()).data.contacts, []);
 });
 
 test('a later edit to the live ICP does not invalidate the matching frozen delivery version', async t => {
