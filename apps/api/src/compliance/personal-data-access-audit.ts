@@ -30,7 +30,8 @@ export type PersonalDataAccessPurpose =
   | 'email_guess'
   | 'email_verification'
   | 'run_contact_materialization'
-  | 'run_email_guess';
+  | 'run_email_guess'
+  | 'employee_customer_read';
 
 export interface PersonalDataAccessAuditInput {
   workspaceId: string;

@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { throws } from 'node:assert/strict';
 import Ajv from 'ajv/dist/2020.js';
 import { load } from 'js-yaml';
 import { WEBSITE_CLAIM_TYPES } from '../apps/api/dist/claim/website-claim-types.js';
@@ -67,6 +68,119 @@ check(isDeepStrictEqual(components.schemas.ClaimTransitionDto.properties.reviewe
 check(paths['/api/v1/seller-documents/{documentId}/retry'].post['x-required-scopes']?.includes('claims:review:formal'),
   'seller document retries require formal review scope');
 const methods = new Set(['get', 'post', 'patch', 'put', 'delete', 'options', 'head', 'trace']);
+
+// Keep these allowlists independent of the Nest decorators. A regenerated document
+// must not silently grow a broad lead, contact, source, score or audit representation.
+const employeeRoot = '/api/v1/employee-leads';
+const employeeScope = 'customer:scoped:read';
+const employeePaths = {
+  [employeeRoot]: ['list', 'query', 'detail', 'legacy-handoff'],
+  [employeeRoot + '/{leadId}/delivery']: ['delivery', 'delivery', 'company-check'],
+  [employeeRoot + '/{leadId}/contacts']: ['contacts', 'candidates', 'verify'],
+};
+function checkEmployeeLeadContract(selected) {
+  const guard = (ok, label) => check(ok, 'employee lead contract: ' + label);
+  const same = (actual, expected, label) => guard(isDeepStrictEqual(actual, expected), label);
+  const text = { type: 'string' }, nullable = { ...text, nullable: true }, flag = { type: 'boolean' };
+  const id = { ...text, format: 'uuid' }, hex = { ...text, pattern: '^[0-9a-f]{64}$' };
+  const instant = { ...text, format: 'date-time' }, expiry = { ...instant, nullable: true };
+  const count = { type: 'integer', minimum: 0 }, version = { type: 'integer', minimum: 1 };
+  const choices = (...values) => ({ ...text, enum: values });
+  const array = items => ({ type: 'array', items });
+  const closed = (properties, optional) => ({
+    type: 'object', additionalProperties: false, properties,
+    required: Object.keys(properties).filter(key => key !== optional),
+  });
+  const status = choices('QUALIFIED', 'CONTACTED', 'CONVERTED');
+  const queue = choices('recommended', 'needs_review', 'rejected', 'suppressed', 'sanctions_hold');
+  const filters = { q: { ...text, minLength: 1, maxLength: 100 }, icpId: id, status, queue,
+    limit: { type: 'integer', minimum: 1, maximum: 100 }, afterLeadId: id, orderVersion: hex };
+  const company = { companyName: text, domain: nullable, country: nullable };
+  const summary = { leadId: id, buyerCompanyId: id, icpId: id, ...company, status, queue };
+  const byQueue = closed(Object.fromEntries(queue.enum.map(key => [key, count])));
+  const companyChannels = array(closed({ kind: choices('email', 'contact_form'), value: text }));
+  const people = closed({ contacts: array(closed({ contactId: id, contactPointId: id, name: nullable,
+    nameDerivedPendingReview: flag, email: { ...text, format: 'email' } })) });
+  const data = {
+    query: closed({ items: array(closed(summary)), totalLeads: count, totalBuyers: count, byQueue,
+      nextAfterLeadId: { ...id, nullable: true } }),
+    detail: closed({ ...summary, deliveries: array(closed({ qualifiedLeadId: id, deliveredAt: instant, validUntil: expiry })) }, 'deliveries'),
+    'legacy-handoff': closed({ lead: closed(summary), hasChannel: flag, suppressed: flag, sanctionsHold: flag }),
+    delivery: closed({ leadId: id, qualifiedLeadId: id, ...company, validUntil: expiry, companyChannels,
+      publicRoles: array(closed({ title: nullable, department: nullable })) }),
+    'company-check': closed({ companyChannels }), candidates: people, verify: people,
+  };
+  const lead = { leadId: id, buyerCompanyId: id, icpId: id, engagementId: id, engagementVersion: version };
+  const delivery = { ...lead, deliveryId: id, qualifiedLeadId: id, qualificationEventId: id,
+    contactRevision: { ...version, nullable: true }, contactSetDigest: hex };
+  const target = { detail: lead, 'legacy-handoff': lead, delivery, 'company-check': delivery, candidates: delivery,
+    verify: { ...delivery, contactId: id, contactPointId: id } };
+  const errors = { 400: ['VALIDATION_ERROR'], 401: ['TOKEN_MISSING', 'TOKEN_INVALID', 'AUTH_REQUIRED'],
+    403: ['TOKEN_SCOPE_INVALID', 'WORKSPACE_NOT_ADMITTED', 'SCOPE_REQUIRED', 'CUSTOMER_ACTION_DENIED'],
+    404: ['EMPLOYEE_LEAD_NOT_FOUND'], 409: ['CUSTOMER_VIEW_CHANGED'],
+    502: ['CUSTOMER_CONTRACT_MISMATCH'], 503: ['CUSTOMER_READ_UNAVAILABLE'] };
+  const jsonContent = schema => ({ 'application/json': { schema } });
+  same(Object.keys(selected).sort(), Object.keys(employeePaths).sort(), 'dedicated routes');
+  for (const [path, [method, ...actions]] of Object.entries(employeePaths)) {
+    same(Object.keys(selected[path]), ['get'], path + ' only GET');
+    const op = selected[path].get;
+    guard(op.operationId === 'EmployeeLeadController_' + method + '_v1' && !Object.hasOwn(op, 'requestBody'), path);
+    same(op.security, [{ bearer: [] }], path + ' bearer');
+    same(op['x-required-scopes'], [employeeScope], path + ' exclusive scope');
+    const params = method === 'list' ? filters : { leadId: id };
+    same(op.parameters.map(p => p.name).sort(), Object.keys(params).sort(), path + ' parameters');
+    for (const { name, description: _description, ...parameter } of op.parameters) {
+      same(parameter, { in: method === 'list' ? 'query' : 'path', required: method !== 'list',
+        schema: params[name] }, path + ' ' + name);
+    }
+    same(Object.keys(op.responses), ['200', ...Object.keys(errors)], path + ' response statuses');
+    const success = op.responses[200];
+    same(success.headers, { 'Cache-Control': { schema: choices('private, no-store') } }, path + ' cache policy');
+    same(success.content, jsonContent({ oneOf: actions.map(action => {
+      const legacy = ['legacy-handoff', 'company-check', 'verify'].includes(action);
+      const purpose = action === 'candidates' ? choices('employee.customer', 'legacy.assigned-draft')
+        : choices(legacy ? 'legacy.assigned-draft' : 'employee.customer');
+      const meta = closed({ requestId: id, requestDigest: hex, workspaceId: id, membershipId: id,
+        authorityRef: hex, scopeVersion: hex, action: choices(action), purpose, fieldProfile: choices(action),
+        validUntil: instant, ...(action === 'query' ? { orderVersion: hex }
+          : { resolvedSellerId: id, target: closed(target[action]) }),
+        ...(action === 'detail' ? { staleQualifiedLeadIds: array(id) } : {}),
+      }, 'staleQualifiedLeadIds');
+      return closed({ data: data[action], meta });
+    }) }), path + ' closed response fields and action binding');
+    for (const [statusCode, codes] of Object.entries(errors)) {
+      const error = closed({ code: choices(...codes), message: text,
+        ...(statusCode === '403' && { details: closed({ required: array(choices(employeeScope)) }) }) }, 'details');
+      same(op.responses[statusCode].content, jsonContent(closed({ error })), path + ' error ' + statusCode);
+    }
+  }
+}
+const employeeRoutes = Object.fromEntries(Object.entries(paths).filter(([path, item]) =>
+  path === employeeRoot || path.startsWith(employeeRoot + '/') || Object.values(item).some(op =>
+    op?.['x-required-scopes']?.includes(employeeScope) || op?.operationId?.startsWith('EmployeeLeadController_'))));
+checkEmployeeLeadContract(employeeRoutes);
+// Deliberate in-memory contract drift must fail. Never rewrite the exported document.
+for (const mutate of [
+  (item) => { item.post = item.get; },
+  (item) => { item.get.requestBody = {}; },
+  (item) => { item.get.parameters.push(item.get.parameters[0]); },
+  (item) => { item.get.parameters.push({ in: 'query', name: 'workspaceId' }); },
+  (item) => { item.get['x-required-scopes'].push('personal-data:read'); },
+  (_, variants) => { variants[0].properties.data.properties.items.items.properties.contactPoints = {}; },
+  (_, variants) => { variants[1].properties.data.properties.deliveries.items.additionalProperties = true; },
+  (_, variants) => { variants[2].properties.meta.properties.action.enum.push('query'); },
+  (_, __, routes) => {
+    const contacts = routes[employeeRoot + '/{leadId}/contacts'].get.responses[200].content['application/json'];
+    contacts.schema.oneOf[0].properties.data.properties.contacts.items.properties.sourceUrl = { type: 'string' };
+  },
+  (_, __, routes) => { routes[employeeRoot + '/extra'] = routes[employeeRoot]; },
+]) {
+  const copy = structuredClone(employeeRoutes);
+  const item = copy[employeeRoot];
+  mutate(item, item.get.responses[200].content['application/json'].schema.oneOf, copy);
+  throws(() => checkEmployeeLeadContract(copy), /employee lead contract:/);
+}
+
 for (const [path, item] of Object.entries(paths)) {
   for (const [method, op] of Object.entries(item)) {
     if (!methods.has(method)) continue;

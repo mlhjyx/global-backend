@@ -231,6 +231,12 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '对一个 ACTIVE ICP 的全部候选公司做六维评分，产出 Lead 与四个队列。异步，返回 202。',
   'GET /api/v1/leads':
     'Lead 列表，可按 ?icpId= 与 ?queue=recommended|needs_review|rejected|suppressed 过滤，按分数排序。',
+  'GET /api/v1/employee-leads':
+    '限 saas-customer-reader 和 customer:scoped:read。每次回查员工当前权限。query 先限定可见线索，再检索、计数和分页。limit 必填，续页须同时传 afterLeadId 与 orderVersion，结果变化返回 409。detail 只给单条摘要及获准的交付引用。legacy-handoff 仅核原跟进资格。后两项不接收查询参数。',
+  'GET /api/v1/employee-leads/{leadId}/delivery':
+    '限 saas-customer-reader 和 customer:scoped:read。核对员工责任、指定交付、原事件及当前合规状态。delivery 只返回公司摘要、合规公司渠道和可公开的岗位。company-check 仅复核原公司渠道。对象不可见返回 404，无法核实时拒绝读取。',
+  'GET /api/v1/employee-leads/{leadId}/contacts':
+    '限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。',
   'GET /api/v1/lead-candidates':
     '机器候选只读视图（候选 ≠ 线索，不复制表）：候选行就是 qualify 产出的 lead，语义由 queue/fit_verdict/scored_at 与 score_detail.candidateBatchRef 组装。?runId=<qualify 工作流 run id> 只看该 run 的全部批次（批次引用前缀 qualify:<runId>:）；?icpId=/?queue= 收窄；按 scored_at 倒序、id 升序游标分页（limit 默认 50、上限 200）。runId 仅接受 [A-Za-z0-9-]{1,64}，否则 400。',
   'GET /api/v1/icps/{icpId}/lead-queues':
