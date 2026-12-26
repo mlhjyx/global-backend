@@ -276,6 +276,14 @@ export async function visibleEmployeeLeads(tx: Tx, authority: EmployeeLeadAuthor
   const { workspaceId, action } = authority;
   await assertWorkspaceAvailable(tx, workspaceId);
   const leads = await scopedResources(tx, authority);
+  return visibleEmployeeResources(tx, workspaceId, action, leads);
+}
+
+// Run evidence starts from the verified original run, not from the most
+// recently projected match. Apply identical current display restrictions.
+export async function visibleEmployeeResources(
+  tx: Tx, workspaceId: string, action: EmployeeLeadAuthority['action'], leads: EmployeeLeadResource[],
+) {
   if (!leads.length) return [];
   const projected = await projectBuyerMatches(tx, workspaceId, leads);
   const companies = new Map(leads.map(row => [row.buyerCompanyId, {

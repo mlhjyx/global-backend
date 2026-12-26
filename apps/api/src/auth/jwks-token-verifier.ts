@@ -1,6 +1,7 @@
 import { COMMUNICATION_ROLE } from './communication-identity';
 import { parseAssignedImageReview } from './image-contact-review';
 import { EMPLOYEE_LEAD_ROLE, EMPLOYEE_LEAD_TYPE, parseEmployeeLeadToken } from './employee-lead-read';
+import { EMPLOYEE_RESOURCE_ROLE, EMPLOYEE_RESOURCE_TYPE, parseEmployeeResourceToken } from './employee-resource-read';
 import { Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, customFetch, jwtVerify, JWTPayload } from 'jose';
 import { authVerificationUnavailable, TokenVerifier } from './token-verifier';
@@ -177,6 +178,13 @@ export class JwksTokenVerifier extends TokenVerifier {
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const tokenId = typeof payload.jti === 'string' && /^[0-9a-f-]{36}$/iu.test(payload.jti) ? payload.jti : undefined;
       // A partial or mixed employee credential must not fall through to generic roles.
+      if (roles.includes(EMPLOYEE_RESOURCE_ROLE) || payload.employeeResourceRead !== undefined ||
+          protectedHeader.typ === EMPLOYEE_RESOURCE_TYPE) {
+        const employeeResourceRead = parseEmployeeResourceToken(
+          payload, protectedHeader, this.audience, this.wsClaim, this.rolesClaim,
+        );
+        return { userId, workspaceId, roles, tokenId, employeeResourceRead };
+      }
       if (roles.includes(EMPLOYEE_LEAD_ROLE) || payload.employeeLeadRead !== undefined ||
           protectedHeader.typ === EMPLOYEE_LEAD_TYPE) {
         const employeeLeadRead = parseEmployeeLeadToken(

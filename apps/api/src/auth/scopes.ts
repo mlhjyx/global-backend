@@ -3,6 +3,7 @@ import type { RuntimeMode } from '../runtime/runtime-environment';
 import { OUTREACH_OUTCOME_ROLE, OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
 import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './discovery-reconciler-identity';
 import { EMPLOYEE_LEAD_ROLE, EMPLOYEE_LEAD_SCOPE } from './employee-lead-read';
+import { EMPLOYEE_RESOURCE_ROLE, EMPLOYEE_RESOURCE_SCOPE } from './employee-resource-read';
 
 export const DNC_READER_ROLE = 'saas-outreach-reader';
 export const DNC_READ_SCOPE = 'outreach:dnc:read';
@@ -39,6 +40,7 @@ export const AUTHORIZATION_SCOPES = Object.freeze([
   OUTREACH_OUTCOME_SCOPE,
   DISCOVERY_ADMISSION_READ_SCOPE,
   EMPLOYEE_LEAD_SCOPE,
+  EMPLOYEE_RESOURCE_SCOPE,
 ] as const);
 
 export type AuthorizationScope = (typeof AUTHORIZATION_SCOPES)[number];
@@ -105,6 +107,9 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
     if (!Array.isArray(value)) {
       throw new Error(`AUTH_ROLE_SCOPE_MAP_JSON scope list must be an array for role: ${role}`);
     }
+    if (role === EMPLOYEE_RESOURCE_ROLE && (value.length !== 1 || value[0] !== EMPLOYEE_RESOURCE_SCOPE)) {
+      throw new Error('resource reader must have only its dedicated scope');
+    }
     if (role === EMPLOYEE_LEAD_ROLE && (value.length !== 1 || value[0] !== EMPLOYEE_LEAD_SCOPE)) {
       throw new Error('customer reader must have only its dedicated scope');
     }
@@ -131,6 +136,9 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
       }
       if (scope === EMPLOYEE_LEAD_SCOPE && role !== EMPLOYEE_LEAD_ROLE) {
         throw new Error('customer read scope requires the dedicated customer reader');
+      }
+      if (scope === EMPLOYEE_RESOURCE_SCOPE && role !== EMPLOYEE_RESOURCE_ROLE) {
+        throw new Error('resource read scope requires the dedicated resource reader');
       }
       if (
         (scope === 'profile:write:formal' || scope === 'claims:review:formal') &&

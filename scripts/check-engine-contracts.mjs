@@ -189,6 +189,85 @@ for (const [path, item] of Object.entries(paths)) {
     check(names.length === new Set(names).size, 'duplicate header at ' + method + ' ' + path);
   }
 }
+const resourceBase = '/api/v1/employee-resources/{grantId}/';
+const resourceScope = 'resource:scoped:read';
+const resourceRoutes = Object.fromEntries(Object.entries(paths).filter(([path, item]) =>
+  path.startsWith('/api/v1/employee-resources') || Object.values(item).some(op =>
+    op?.['x-required-scopes']?.includes(resourceScope) || op?.operationId?.startsWith('EmployeeResourceController_'))));
+const resourceDefinitions = {
+  'run-summary': ['runSummary', ['state','visibleCount']],
+  document: ['document', ['documentId','parseRevision','mimeType','kind','sizeBytes']],
+  evidence: ['evidence', ['items']],
+  content: ['content'],
+  'page/{pageNumber}': ['page'],
+};
+function checkResourceContract(routes) {
+  const guard = (condition, msg) => check(condition, 'employee resource contract: ' + msg);
+  const same = (a, b, msg) => guard(isDeepStrictEqual(a, b), msg);
+  function closed(schema, keys, msg) {
+    guard(schema?.type === 'object' && schema.additionalProperties === false, msg);
+    same(Object.keys(schema.properties).sort(), [...keys].sort(), msg);
+    same([...schema.required].sort(), [...keys].sort(), msg);
+  }
+  const expected = Object.keys(resourceDefinitions).map(key => resourceBase + key);
+  same(Object.keys(routes).sort(), expected.sort(), 'dedicated scope and prefix');
+  for (const [suffix, [method, keys]] of Object.entries(resourceDefinitions)) {
+    const route = routes[resourceBase + suffix], verb = method === 'evidence' ? 'post' : 'get';
+    same(Object.keys(route), [verb], suffix);
+    const op = route[verb];
+    same(op.operationId, 'EmployeeResourceController_' + method + '_v1', suffix);
+    same(op.security, [{ bearer: [] }], suffix);
+    same(op['x-required-scopes'], [resourceScope], suffix);
+    const params = [{ name: 'grantId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }];
+    if (method === 'page') params.push({ name: 'pageNumber', in: 'path', required: true,
+      schema: { type: 'integer', minimum: 1, maximum: 10000 } });
+    same(op.parameters, params, suffix);
+    same(Object.keys(op.responses).sort(), ['200','400','401','403','404','409','502','503'], suffix);
+    const response = op.responses[200], headers = response.headers;
+    same(headers?.['Cache-Control']?.schema?.enum, ['private, no-store'], suffix);
+    if (method === 'evidence') {
+      const body = op.requestBody?.content?.['application/json']?.schema?.oneOf;
+      guard(op.requestBody?.required && body?.length === 2, 'evidence alternatives');
+      closed(body[0], ['search','limit'], 'evidence query');
+      closed(body[1], ['claimId','claimVersion','evidenceId'], 'citation');
+      guard(body[0].properties.limit.maximum === 50 && body[0].properties.search.maxLength === 500, 'evidence limits');
+    } else guard(!op.requestBody, suffix);
+    if (!keys) {
+      same(response.content, { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } }, suffix);
+      same(Object.keys(headers).sort(), ['Cache-Control','Content-Length','X-Employee-Mime','X-Employee-Proof',
+        'X-Employee-Sha256','X-Employee-Until'], suffix);
+      continue;
+    }
+    same(Object.keys(response.content), ['application/json'], suffix);
+    const schema = response.content['application/json'].schema;
+    closed(schema, ['data','meta'], suffix);
+    closed(schema.properties.meta, ['requestId','authorityRef','grantId','scopeVersion',
+      'requestDigest','workspaceId','validUntil'], suffix);
+    closed(schema.properties.data, keys, suffix);
+    const fields = schema.properties.data.properties;
+    if (method === 'evidence') {
+      guard(fields.items.maxItems === 50, 'evidence result bound');
+      closed(fields.items.items, ['claimId','claimVersion','evidenceId','statement','quote'], 'approved citation');
+    }
+    if (method === 'runSummary') {
+      guard(fields.visibleCount.nullable === true && fields.visibleCount.minimum === 0, 'hidden is distinct from zero');
+      same(fields.state.enum, ['hidden','not_checked','in_progress','source_failed','partial','unverified',
+        'empty_result','has_result','not_displayable'], 'run states');
+    }
+  }
+}
+checkResourceContract(resourceRoutes);
+for (const mutate of [
+  x => { x.document.get['x-required-scopes'] = ['acquisition:read']; },
+  x => { delete x.content.get.responses[200].headers['X-Employee-Proof']; },
+  x => { x.evidence.post.requestBody.content['application/json'].schema.oneOf[0].additionalProperties = true; },
+  x => { x.evidence.post.responses[200].content['application/json'].schema.properties.data.properties.items.items.properties.private = {}; },
+  x => { x['run-summary'].get.responses[200].content['application/json'].schema.properties.data.properties.visibleCount.nullable = false; },
+]) {
+  const copy = structuredClone(resourceRoutes);
+  mutate(Object.fromEntries(Object.entries(copy).map(([path,v]) => [path.slice(resourceBase.length),v])));
+  throws(() => checkResourceContract(copy), /employee resource contract:/);
+}
 const doc = read('packages/contracts/INTEGRATION.md');
 for (const match of doc.matchAll(/`(GET|PATCH|POST|DELETE|PUT) (\/[\w{}./:-]+)(?:\?[^\x60]*)?`/g)) {
   if (/^\s*已退役/.test(doc.slice(match.index + match[0].length))) continue;

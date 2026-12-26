@@ -26,6 +26,7 @@ import { IcpModule } from './icp/icp.module';
 import { DiscoveryModule } from './discovery/discovery.module';
 import { ChannelsModule } from './channels/channels.module';
 import { LeadModule } from './lead/lead.module';
+import { EmployeeResourceModule } from './employee-resources/employee-resource.module';
 import { MeasurementModule } from './measurement/measurement.module';
 import { EvaluationModule } from './evaluation/evaluation.module';
 import { SignalsModule } from './signals/signals.module';
@@ -76,6 +77,7 @@ import { PatentsModule } from './patents/patents.module';
     DiscoveryModule,
     ChannelsModule,
     LeadModule,
+    EmployeeResourceModule,
     ReportModule,
     MeasurementModule,
     EvaluationModule,

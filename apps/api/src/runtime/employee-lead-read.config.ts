@@ -21,14 +21,19 @@ function validFile(value: string | undefined): value is string {
 // Only the employee API uses this configuration. Missing/invalid settings must not
 // take down old product reads or silently select the Temporal worker's credentials.
 export function readEmployeeLeadReadConfig(env: NodeJS.ProcessEnv = process.env): EmployeeLeadReadConfig | null {
-  const {
-    EMPLOYEE_LEAD_AUTHORITY_ENDPOINT: endpoint,
-    EMPLOYEE_LEAD_AUTHORITY_SERVER_NAME: serverName,
-    EMPLOYEE_LEAD_AUTHORITY_CLIENT_CN: clientCn,
-    EMPLOYEE_LEAD_AUTHORITY_CA_FILE: caFile,
-    EMPLOYEE_LEAD_AUTHORITY_CERT_FILE: certFile,
-    EMPLOYEE_LEAD_AUTHORITY_KEY_FILE: keyFile,
-  } = env;
+  return readEmployeeAuthorityConfig(env, 'EMPLOYEE_LEAD_AUTHORITY', EMPLOYEE_LEAD_AUTHORITY_PATH);
+}
+
+export function readEmployeeAuthorityConfig(
+  env: NodeJS.ProcessEnv, prefix: 'EMPLOYEE_LEAD_AUTHORITY' | 'EMPLOYEE_RESOURCE_AUTHORITY',
+  path: string,
+): EmployeeLeadReadConfig | null {
+  const endpoint = env[prefix + '_ENDPOINT'];
+  const serverName = env[prefix + '_SERVER_NAME'];
+  const clientCn = env[prefix + '_CLIENT_CN'];
+  const caFile = env[prefix + '_CA_FILE'];
+  const certFile = env[prefix + '_CERT_FILE'];
+  const keyFile = env[prefix + '_KEY_FILE'];
   if (!endpoint || !serverName || !clientCn || !validFile(caFile) || !validFile(certFile) || !validFile(keyFile) ||
       new Set([caFile, certFile, keyFile]).size !== 3 ||
       [certFile, keyFile].some(p => p === env.MACHINE_BOOTSTRAP_CERT_FILE || p === env.MACHINE_BOOTSTRAP_KEY_FILE) ||
@@ -37,7 +42,7 @@ export function readEmployeeLeadReadConfig(env: NodeJS.ProcessEnv = process.env)
       !serverName.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label))) return null;
   try {
     const url = new URL(endpoint);
-    if (url.protocol !== 'https:' || endpoint !== url.origin + EMPLOYEE_LEAD_AUTHORITY_PATH ||
+    if (url.protocol !== 'https:' || endpoint !== url.origin + path ||
         url.port === '0' || (!isIP(url.hostname.replace(/^\[|\]$/g, '')) && url.hostname !== serverName)) return null;
     return Object.freeze({ endpoint, serverName, clientCn, caFile, certFile, keyFile });
   } catch {

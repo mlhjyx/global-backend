@@ -1,6 +1,7 @@
 import { COMMUNICATION_ROLE, COMMUNICATION_ROUTE, communicationIsolated } from './communication-identity';
 import { IMAGE_CONTACT_REVIEW_ROUTE } from './image-contact-review';
 import { EMPLOYEE_LEAD_ROLE, EMPLOYEE_LEAD_ROUTE, bindEmployeeLeadRequest } from './employee-lead-read';
+import { EMPLOYEE_RESOURCE_ROLE, EMPLOYEE_RESOURCE_ROUTE, bindEmployeeResourceRequest } from './employee-resource-read';
 import { candidateWorkspaceAllowed } from '../runtime/development-candidate';
 import {
   CanActivate,
@@ -34,7 +35,8 @@ export class AuthGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest();
     const employeeRoute = Reflect.getMetadata(EMPLOYEE_LEAD_ROUTE, context.getHandler());
-    if (employeeRoute !== undefined) {
+    const resourceRoute = Reflect.getMetadata(EMPLOYEE_RESOURCE_ROUTE, context.getHandler());
+    if (employeeRoute !== undefined || resourceRoute !== undefined) {
       context.switchToHttp().getResponse()?.setHeader?.('Cache-Control', 'private, no-store');
     }
     const header: string | undefined = req.headers['authorization'];
@@ -53,6 +55,15 @@ export class AuthGuard implements CanActivate {
       });
     }
     const verified = await this.verifier.verify(token);
+    const resourceRole = verified.roles.includes(EMPLOYEE_RESOURCE_ROLE);
+    let employeeResourceRead;
+    if (resourceRoute !== undefined || resourceRole || verified.employeeResourceRead) {
+      if (!resourceRole || verified.roles.length !== 1 || !verified.employeeResourceRead ||
+          resourceRoute === undefined || verified.employeeLeadRead || employeeRoute !== undefined) {
+        throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token cannot access this route' } });
+      }
+      employeeResourceRead = bindEmployeeResourceRequest(verified.employeeResourceRead, resourceRoute, req);
+    }
     const employeeRole = verified.roles.includes(EMPLOYEE_LEAD_ROLE);
     let employeeLeadRead;
     if (employeeRoute !== undefined || employeeRole || verified.employeeLeadRead) {
@@ -104,6 +115,7 @@ export class AuthGuard implements CanActivate {
       ...(verified.imageContactReview ? { imageContactReview: verified.imageContactReview } : {}),
       ...(verified.discoveryV3Task ? { discoveryV3Task: verified.discoveryV3Task } : {}),
       ...(employeeLeadRead ? { employeeLeadRead } : {}),
+      ...(employeeResourceRead ? { employeeResourceRead } : {}),
     });
     return true;
   }

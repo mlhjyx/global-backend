@@ -2,6 +2,22 @@
 
 本文说明 `gain-saas` 服务端如何调用引擎完成获客链路、做发信前避让校验以及消费领域事件。接口字段、枚举和完整路径清单以 [OpenAPI](openapi/openapi.json) 为唯一真值，本地运行中可在 `/api/portal` 浏览调试。下文路径均省略 `/api/v1` 前缀。
 
+## 单次运行和单份资料的受限读取
+
+E04 的新增接口只接受 `saas-resource-reader` 专用身份，唯一作用域是 `resource:scoped:read`。每次请求由 SaaS 校验原始会话、有效任职、基础业务许可与逐项审批，签发最长 15 秒的 `employee-resource-read+jwt`。方法、路径、审批编号、用途和规范输入必须一致。运行读取不提供执行、恢复、停止或外发能力。
+
+| 操作 | 读取范围 |
+| --- | --- |
+| `GET /employee-resources/{grantId}/run-summary` | 只统计本次正式受理、交付及当前获准客户的交集。未检查、失败、不确定、未授权与已证实为空分开表示 |
+| `GET /employee-resources/{grantId}/document` | 单份合格资料的当前版本、种类、格式和大小 |
+| `POST /employee-resources/{grantId}/evidence` | 限当前资料、用途和审批，检索可用原句或复核具体引用。禁止跨资料检索后过滤。该服务不调用模型 |
+| `GET /employee-resources/{grantId}/content` | 校验原件的长度、实际字节摘要、当前版本和下载授权。返回完整字节，不签发存储地址 |
+| `GET /employee-resources/{grantId}/page/{pageNumber}` | 仅提供当前 PDF 页码清单内唯一、摘要吻合的页图。压缩后摘要不符或缺页时拒绝 |
+
+部署顺序为引擎先兼容原客户读取，导出同版本合同并固定 SaaS 客户端，再单独验收和批准启用。回查在内部双向 TLS 通道使用 `/api/internal/v1/employee-resource-authority`。按环境独立配置 `EMPLOYEE_RESOURCE_AUTHORITY_ENDPOINT`、`EMPLOYEE_RESOURCE_AUTHORITY_SERVER_NAME`、`EMPLOYEE_RESOURCE_AUTHORITY_CLIENT_CN`、`EMPLOYEE_RESOURCE_AUTHORITY_CA_FILE`、`EMPLOYEE_RESOURCE_AUTHORITY_CERT_FILE`、`EMPLOYEE_RESOURCE_AUTHORITY_KEY_FILE`。不得共用任务执行者或客户读取端的客户端证书。未就绪时不授权，不转向旧宽接口。
+
+SaaS 在返回前再次核实原审批。下载的二进制响应头仅供服务端核验，禁止转发内部标识、摘要、存储路径或原文件名。回退时先关闭员工入口，排空在途请求并保留审批和审计。已经下载的副本无法远程收回。
+
 ## 企业档案和事实的授权
 
 引擎通过 `AUTH_ROLE_SCOPE_MAP_JSON` 将可信 JWT 的角色映射为 scope。将以下两项追加到现有 `saas-admin` 数组，保留该角色和其他角色已有授权。引擎配置解析器拒绝把这两个 scope 授给其他角色。
