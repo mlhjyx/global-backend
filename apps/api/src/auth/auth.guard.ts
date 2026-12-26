@@ -1,5 +1,6 @@
 import { COMMUNICATION_ROLE, COMMUNICATION_ROUTE, communicationIsolated } from './communication-identity';
 import { IMAGE_CONTACT_REVIEW_ROUTE } from './image-contact-review';
+import { EMPLOYEE_LEAD_ROLE, EMPLOYEE_LEAD_ROUTE, bindEmployeeLeadRequest } from './employee-lead-read';
 import { candidateWorkspaceAllowed } from '../runtime/development-candidate';
 import {
   CanActivate,
@@ -32,6 +33,10 @@ export class AuthGuard implements CanActivate {
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const req = context.switchToHttp().getRequest();
+    const employeeRoute = Reflect.getMetadata(EMPLOYEE_LEAD_ROUTE, context.getHandler());
+    if (employeeRoute !== undefined) {
+      context.switchToHttp().getResponse()?.setHeader?.('Cache-Control', 'private, no-store');
+    }
     const header: string | undefined = req.headers['authorization'];
     if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
       throw new UnauthorizedException({
@@ -48,6 +53,15 @@ export class AuthGuard implements CanActivate {
       });
     }
     const verified = await this.verifier.verify(token);
+    const employeeRole = verified.roles.includes(EMPLOYEE_LEAD_ROLE);
+    let employeeLeadRead;
+    if (employeeRoute !== undefined || employeeRole || verified.employeeLeadRead) {
+      if (!employeeRole || verified.roles.length !== 1 || !verified.employeeLeadRead ||
+          employeeRoute === undefined || req.method !== 'GET') {
+        throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token cannot access this route' } });
+      }
+      employeeLeadRead = bindEmployeeLeadRequest(verified.employeeLeadRead, employeeRoute, req);
+    }
     const communication = verified.roles.includes(COMMUNICATION_ROLE);
     const protectedRoute = Reflect.getMetadata(COMMUNICATION_ROUTE, context.getHandler()) === true;
     if (communication !== protectedRoute ||
@@ -89,6 +103,7 @@ export class AuthGuard implements CanActivate {
       ...(verified.outreachOutcomeService ? { outreachOutcomeService: true } : {}),
       ...(verified.imageContactReview ? { imageContactReview: verified.imageContactReview } : {}),
       ...(verified.discoveryV3Task ? { discoveryV3Task: verified.discoveryV3Task } : {}),
+      ...(employeeLeadRead ? { employeeLeadRead } : {}),
     });
     return true;
   }

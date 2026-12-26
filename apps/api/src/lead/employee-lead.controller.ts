@@ -1,0 +1,147 @@
+import { applyDecorators, Controller, Get, Header, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import { AuthGuard } from '../auth/auth.guard';
+import { Ctx } from '../auth/ctx.decorator';
+import {
+  EMPLOYEE_LEAD_QUEUES, EMPLOYEE_LEAD_SCOPE, EMPLOYEE_LEAD_STATUSES, EmployeeLeadRoute,
+  type EmployeeLeadAction,
+} from '../auth/employee-lead-read';
+import { RequireScopes } from '../auth/require-scopes.decorator';
+import type { RequestContext } from '../auth/request-context';
+import { ScopesGuard } from '../auth/scopes.guard';
+import { EmployeeLeadService } from './employee-lead.service';
+
+const uuid = { type: 'string', format: 'uuid' };
+const hex = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+const instant = { type: 'string', format: 'date-time' };
+const text = { type: 'string' };
+const nullableText = { ...text, nullable: true };
+const flag = { type: 'boolean' };
+const count = { type: 'integer', minimum: 0 };
+const version = { type: 'integer', minimum: 1 };
+const enumeration = (...values: string[]) => ({ ...text, enum: values });
+const listOf = (items: SchemaObject) => ({ type: 'array', items });
+function closed(properties: Record<string, SchemaObject>, optional: string[] = []): SchemaObject {
+  return {
+    type: 'object', additionalProperties: false,
+    required: Object.keys(properties).filter(name => !optional.includes(name)), properties,
+  };
+}
+
+const company = { companyName: text, domain: nullableText, country: nullableText };
+const summary = {
+  leadId: uuid, buyerCompanyId: uuid, icpId: uuid, ...company,
+  status: enumeration(...EMPLOYEE_LEAD_STATUSES), queue: enumeration(...EMPLOYEE_LEAD_QUEUES),
+};
+const validUntil = { ...instant, nullable: true };
+const channels = listOf(closed({ kind: enumeration('email', 'contact_form'), value: text }));
+const contacts = closed({ contacts: listOf(closed({
+  contactId: uuid, contactPointId: uuid, name: nullableText, nameDerivedPendingReview: flag, email: { ...text, format: 'email' },
+})) });
+const leadTarget = { leadId: uuid, buyerCompanyId: uuid, icpId: uuid, engagementId: uuid, engagementVersion: version };
+const deliveryTarget = {
+  ...leadTarget, deliveryId: uuid, qualifiedLeadId: uuid, qualificationEventId: uuid,
+  contactRevision: { ...version, nullable: true }, contactSetDigest: hex,
+};
+function response(action: EmployeeLeadAction, data: SchemaObject, target?: SchemaObject) {
+  const purpose = action === 'candidates' ? enumeration('employee.customer', 'legacy.assigned-draft')
+    : enumeration(['legacy-handoff', 'company-check', 'verify'].includes(action) ? 'legacy.assigned-draft' : 'employee.customer');
+  const meta = closed({
+    requestId: uuid, requestDigest: hex, workspaceId: uuid, membershipId: uuid, authorityRef: hex,
+    scopeVersion: hex, action: enumeration(action), purpose, fieldProfile: enumeration(action), validUntil: instant,
+    ...(target ? { resolvedSellerId: uuid, target } : { orderVersion: hex }),
+  });
+  return closed({ data, meta });
+}
+
+const errorCodes = {
+  400: ['VALIDATION_ERROR'],
+  401: ['TOKEN_MISSING', 'TOKEN_INVALID', 'AUTH_REQUIRED'],
+  403: ['TOKEN_SCOPE_INVALID', 'WORKSPACE_NOT_ADMITTED', 'SCOPE_REQUIRED', 'CUSTOMER_ACTION_DENIED'],
+  404: ['NOT_FOUND'],
+  409: ['CUSTOMER_VIEW_CHANGED'],
+  502: ['CUSTOMER_CONTRACT_MISMATCH'],
+  503: ['CUSTOMER_READ_UNAVAILABLE'],
+};
+function readResponses(...variants: SchemaObject[]) {
+  return applyDecorators(
+    Header('Cache-Control', 'private, no-store'),
+    ApiResponse({
+      status: 200, description: '仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。',
+      headers: { 'Cache-Control': { schema: enumeration('private, no-store') } },
+      schema: { oneOf: variants },
+    }),
+    ...Object.entries(errorCodes).map(([status, codes]) => ApiResponse({
+      status: Number(status), description: codes.join(' / '),
+      schema: closed({ error: closed({
+        code: enumeration(...codes), message: text,
+        ...(status === '403' ? { details: closed({ required: listOf(enumeration(EMPLOYEE_LEAD_SCOPE)) }) } : {}),
+      }, ['details']) }),
+    })),
+  );
+}
+
+@ApiTags('Leads')
+@ApiBearerAuth()
+@Controller('employee-leads')
+@UseGuards(AuthGuard, ScopesGuard)
+@RequireScopes(EMPLOYEE_LEAD_SCOPE)
+export class EmployeeLeadController {
+  constructor(private readonly reads: EmployeeLeadService) {}
+
+  @Get()
+  @EmployeeLeadRoute('list')
+  @ApiOperation({ operationId: 'EmployeeLeadController_list_v1', summary: '按当前员工授权查询线索、单条摘要或原跟进资格' })
+  @ApiQuery({ name: 'q', required: false, schema: { ...text, minLength: 1, maxLength: 100 } })
+  @ApiQuery({ name: 'icpId', required: false, schema: uuid })
+  @ApiQuery({ name: 'status', required: false, enum: [...EMPLOYEE_LEAD_STATUSES] })
+  @ApiQuery({ name: 'queue', required: false, enum: [...EMPLOYEE_LEAD_QUEUES] })
+  @ApiQuery({ name: 'limit', required: false, description: '仅 query 必传。detail 与 legacy-handoff 禁止所有查询参数。',
+    schema: { type: 'integer', minimum: 1, maximum: 100 } })
+  @ApiQuery({ name: 'afterLeadId', required: false, description: '仅 query，须与 orderVersion 成对提供。', schema: uuid })
+  @ApiQuery({ name: 'orderVersion', required: false, schema: hex })
+  @readResponses(
+    response('query', closed({
+      items: listOf(closed(summary)), totalLeads: count, totalBuyers: count,
+      byQueue: closed(Object.fromEntries(EMPLOYEE_LEAD_QUEUES.map(queue => [queue, count]))),
+      nextAfterLeadId: { ...uuid, nullable: true },
+    })),
+    response('detail', closed({
+      ...summary, deliveries: listOf(closed({ qualifiedLeadId: uuid, deliveredAt: instant, validUntil })),
+    }, ['deliveries']), closed(leadTarget)),
+    response('legacy-handoff', closed({
+      lead: closed(summary), hasChannel: flag, suppressed: flag, sanctionsHold: flag,
+    }), closed(leadTarget)),
+  )
+  list(@Ctx() ctx: RequestContext) {
+    return this.reads.read(ctx);
+  }
+
+  @Get(':leadId/delivery')
+  @EmployeeLeadRoute('delivery')
+  @ApiOperation({ operationId: 'EmployeeLeadController_delivery_v1', summary: '核对已授权的单次交付或复查公司渠道' })
+  @ApiParam({ name: 'leadId', schema: uuid })
+  @readResponses(
+    response('delivery', closed({
+      leadId: uuid, qualifiedLeadId: uuid, ...company, validUntil, companyChannels: channels,
+      publicRoles: listOf(closed({ title: nullableText, department: nullableText })),
+    }), closed(deliveryTarget)),
+    response('company-check', closed({ companyChannels: channels }), closed(deliveryTarget)),
+  )
+  delivery(@Ctx() ctx: RequestContext) {
+    return this.reads.read(ctx);
+  }
+
+  @Get(':leadId/contacts')
+  @EmployeeLeadRoute('contacts')
+  @ApiOperation({ operationId: 'EmployeeLeadController_contacts_v1', summary: '读取已交付候选或复核本人选定的单一邮箱点' })
+  @ApiParam({ name: 'leadId', schema: uuid })
+  @readResponses(
+    response('candidates', contacts, closed(deliveryTarget)),
+    response('verify', contacts, closed({ ...deliveryTarget, contactId: uuid, contactPointId: uuid })),
+  )
+  contacts(@Ctx() ctx: RequestContext) {
+    return this.reads.read(ctx);
+  }
+}

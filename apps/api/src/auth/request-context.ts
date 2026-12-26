@@ -11,4 +11,5 @@ export interface RequestContext {
   outreachOutcomeService?: true;
   imageContactReview?: import('./image-contact-review').AssignedImageReview;
   discoveryV3Task?: DiscoveryV3TaskClaim;
+  employeeLeadRead?: import('./employee-lead-read').EmployeeLeadRead;
 }

@@ -82,6 +82,18 @@ export function buyerListFields(lead: { fitVerdict: string | null; fitReasons: u
     buyerVerification: { version: 'buyer-list/v1', status, ...gaps } } };
 }
 
+/** Evidence used for a delivered buyer must still be usable for matching. */
+export async function currentLeadBuyerProof(
+  tx: Prisma.TransactionClient,
+  lead: { fitVerdict: string | null; fitReasons: Prisma.JsonValue },
+  domain: string | null,
+) {
+  const proof = lead.fitReasons && typeof lead.fitReasons === 'object' && !Array.isArray(lead.fitReasons)
+    ? lead.fitReasons.buyerVerification : null;
+  return !isLeadAcceptBlockedByFit(lead) && verifiedBuyerProof(proof) &&
+    await buyerSourcesAllowed(tx, proof, domain) ? proof : undefined;
+}
+
 @Injectable()
 export class LeadService {
   constructor(
@@ -424,12 +436,9 @@ export class LeadService {
         sanctions.status === 'potential_match' ||
         sanctions.status === 'confirmed_true_hit';
       const runId = buyerRunId(lead.fitReasons);
-      const proof = lead.fitReasons && typeof lead.fitReasons === 'object' && !Array.isArray(lead.fitReasons)
-        ? lead.fitReasons.buyerVerification : null;
       // Matching and displaying a source are separate permissions. A
       // secondary page is part of the proof even if only the main URL is shown.
-      const currentProof = runId && !undeliverable && !isLeadAcceptBlockedByFit(lead) &&
-        verifiedBuyerProof(proof) && await buyerSourcesAllowed(tx, proof, company.domain) ? proof : undefined;
+      const currentProof = runId && !undeliverable ? await currentLeadBuyerProof(tx, lead, company.domain) : undefined;
       const buyerEvidenceUnavailable = !!runId && lead.fitVerdict === 'match' && !currentProof;
       const buyerSource = currentProof && await companyWebsiteDisplayAllowed(tx, currentProof.url) &&
           (!currentProof.support || await companyWebsiteDisplayAllowed(tx, currentProof.support.url))

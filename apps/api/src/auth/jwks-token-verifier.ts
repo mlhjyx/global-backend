@@ -1,5 +1,6 @@
 import { COMMUNICATION_ROLE } from './communication-identity';
 import { parseAssignedImageReview } from './image-contact-review';
+import { EMPLOYEE_LEAD_ROLE, EMPLOYEE_LEAD_TYPE, parseEmployeeLeadToken } from './employee-lead-read';
 import { Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, customFetch, jwtVerify, JWTPayload } from 'jose';
 import { authVerificationUnavailable, TokenVerifier } from './token-verifier';
@@ -153,6 +154,7 @@ export class JwksTokenVerifier extends TokenVerifier {
   async verify(token: string): Promise<RequestContext> {
     let payload: JWTPayload;
     let signingAlgorithm: string | undefined;
+    let protectedHeader: Record<string, unknown>;
     try {
       const verified = await jwtVerify(token, this.jwks, {
         issuer: this.issuer,
@@ -160,6 +162,7 @@ export class JwksTokenVerifier extends TokenVerifier {
         clockTolerance: this.clockSkewS, // exp/nbf 容忍
       });
       payload = verified.payload;
+      protectedHeader = verified.protectedHeader;
       signingAlgorithm = verified.protectedHeader.alg;
     } catch (error) {
       if (error instanceof ServiceUnavailableException) throw error;
@@ -173,6 +176,14 @@ export class JwksTokenVerifier extends TokenVerifier {
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const tokenId = typeof payload.jti === 'string' && /^[0-9a-f-]{36}$/iu.test(payload.jti) ? payload.jti : undefined;
+      // A partial or mixed employee credential must not fall through to generic roles.
+      if (roles.includes(EMPLOYEE_LEAD_ROLE) || payload.employeeLeadRead !== undefined ||
+          protectedHeader.typ === EMPLOYEE_LEAD_TYPE) {
+        const employeeLeadRead = parseEmployeeLeadToken(
+          payload, protectedHeader, this.audience, this.wsClaim, this.rolesClaim,
+        );
+        return { userId, workspaceId, roles, tokenId, employeeLeadRead };
+      }
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
       if (roles.includes(COMMUNICATION_ROLE) || payload.service_kind === 'communication') {
         const { iat, exp } = payload;
