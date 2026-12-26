@@ -119,6 +119,10 @@ function runChecks({ changed, base, head }) {
       ]) add(id, run('pnpm', args, { timeoutMs: 180_000 }));
       add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
       add('employee-lead-read', run(process.execPath, ['--test', 'scripts/regression/employee-lead-read.test.mjs']));
+      add('employee-resource-read', run(process.execPath, [
+        '--test', 'scripts/regression/employee-resource-read.test.mjs', 'scripts/regression/employee-run-results.test.mjs',
+        'scripts/regression/employee-document-evidence.test.mjs',
+      ]));
     } else if (repository === 'gain-saas') {
       for (const [id, args] of [
         ['db-generate', ['--fail-if-no-match', '--filter', '@gain-saas/server', 'db:generate']],

@@ -231,6 +231,16 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '对一个 ACTIVE ICP 的全部候选公司做六维评分，产出 Lead 与四个队列。异步，返回 202。',
   'GET /api/v1/leads':
     'Lead 列表，可按 ?icpId= 与 ?queue=recommended|needs_review|rejected|suppressed 过滤，按分数排序。',
+  'GET /api/v1/employee-resources/{grantId}/run-summary':
+    '仅按本次正式受理与获准交付的交集统计。无法证明的结果不返回数量。',
+  'GET /api/v1/employee-resources/{grantId}/document':
+    '核对项目、卖方、资料版本与用途。摘要许可不包含原件或 AI。',
+  'POST /api/v1/employee-resources/{grantId}/evidence':
+    '按获准的单一版本检索已批准陈述，或核对单一历史引用。禁止整企检索后过滤。',
+  'GET /api/v1/employee-resources/{grantId}/content':
+    '读取单份文件，核实字节与授权后交付，禁止复用存储链接。',
+  'GET /api/v1/employee-resources/{grantId}/page/{pageNumber}':
+    '返回一张经当前页码清单与摘要双重核实的页图。没有有效内容摘要时拒绝。',
   'GET /api/v1/employee-leads':
     '限 saas-customer-reader 和 customer:scoped:read。每次回查员工当前权限。query 先限定可见线索，再检索、计数和分页。limit 必填，续页须同时传 afterLeadId 与 orderVersion，结果变化返回 409。detail 只给单条摘要及获准的交付引用。legacy-handoff 仅核原跟进资格。后两项不接收查询参数。',
   'GET /api/v1/employee-leads/{leadId}/delivery':

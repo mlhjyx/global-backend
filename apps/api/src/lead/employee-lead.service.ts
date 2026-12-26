@@ -46,9 +46,9 @@ import {
 import { computeValidUntil } from './lead-qualified-snapshot';
 
 type Tx = Prisma.TransactionClient;
-type Lead = EmployeeLeadResource & { suppressed: boolean };
+export type Lead = EmployeeLeadResource & { suppressed: boolean };
 type Authority = EmployeeLeadAuthority;
-interface Delivery {
+export interface Delivery {
   ref: DeliveryRef;
   contactEvent: string;
   channelEvent: string;
@@ -69,7 +69,7 @@ function changed(): never {
 
 /** No payload or contact reference is materialized here. Detail and company-check
  * can validate the same immutable events without ever loading a list of people. */
-async function resolveDelivery(tx: Tx, workspaceId: string, lead: Lead, ref: DeliveryRef): Promise<Delivery | null> {
+export async function resolveDelivery(tx: Tx, workspaceId: string, lead: Lead, ref: DeliveryRef): Promise<Delivery | null> {
   const eventId = ref.qualificationEventId;
   const [original] = await tx.$queryRaw<Array<{
     schemaVersion: number; snapshotVersion: unknown; icpVersion: unknown; evidenceDigest: unknown;
@@ -182,7 +182,7 @@ async function resolveDelivery(tx: Tx, workspaceId: string, lead: Lead, ref: Del
 
 /** Current company-level sanctions only. Loading the general package here would
  * also pick an unrelated latest delivery and its historical contact references. */
-async function sanctionsHold(tx: Tx, workspaceId: string, lead: Lead) {
+export async function sanctionsHold(tx: Tx, workspaceId: string, lead: Lead) {
   if (lead.queue === 'sanctions_hold') return true;
   const prior = await loadSanctionsReview(tx, workspaceId, lead.buyerCompanyId);
   if (prior && storedScreeningBlocks(prior)) return true;

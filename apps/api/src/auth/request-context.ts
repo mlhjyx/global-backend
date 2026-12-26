@@ -12,4 +12,5 @@ export interface RequestContext {
   imageContactReview?: import('./image-contact-review').AssignedImageReview;
   discoveryV3Task?: DiscoveryV3TaskClaim;
   employeeLeadRead?: import('./employee-lead-read').EmployeeLeadRead;
+  employeeResourceRead?: import('./employee-resource-read').EmployeeResourceRead;
 }

@@ -24,7 +24,7 @@ const DELIVERY_KEYS = [...LEAD_KEYS, ...REF_KEYS];
 const CANDIDATE_KEYS = [...DELIVERY_KEYS, 'contactIds'];
 const POINT_KEYS = [...DELIVERY_KEYS, 'contactId', 'contactPointId'];
 
-function validDelivery(
+export function validDelivery(
   row: Record<string, unknown>, deadline: number,
 ): row is Record<string, unknown> & DeliveryRef {
   return employeeLeadUuid(row.deliveryId) && employeeLeadUuid(row.qualifiedLeadId) &&
@@ -147,7 +147,7 @@ export async function readEmployeeLeadAuthorityResponse(response: IncomingMessag
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size))) as unknown;
 }
 
-async function post(config: EmployeeLeadReadConfig, body: string, signal: AbortSignal) {
+export async function postEmployeeAuthority(config: EmployeeLeadReadConfig, body: string, signal: AbortSignal) {
   const [ca, cert] = await Promise.all([readMachineSecretFile(config.caFile), readMachineSecretFile(config.certFile)]);
   const client = new X509Certificate(cert);
   if (client.toLegacyObject().subject.CN !== config.clientCn) throw new Error('invalid employee API identity');
@@ -180,7 +180,7 @@ export async function requestEmployeeLeadAuthority(ctx: RequestContext): Promise
   const timeout = Math.min(EMPLOYEE_LEAD_AUTHORITY_TIMEOUT_MS, read.exp * 1000 - Date.now());
   if (timeout <= 0) employeeLeadError('TOKEN_INVALID');
   const signal = AbortSignal.timeout(timeout);
-  const result = await post(config, JSON.stringify({
+  const result = await postEmployeeAuthority(config, JSON.stringify({
     workspaceId: ctx.workspaceId, userId: ctx.userId, exp: read.exp, claim: read.claim,
   }), signal).catch(() => employeeLeadError('CUSTOMER_READ_UNAVAILABLE'));
   return parseEmployeeLeadAuthority(result, ctx.workspaceId, read);
