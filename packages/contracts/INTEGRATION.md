@@ -37,6 +37,8 @@
 | `GET /employee-leads/{leadId}/delivery` | `delivery` 限本人获准的单份交付，给公司信息、合规的公司邮箱或联系表单及去重后的公开职务。`company-check` 只复核公司渠道，不取个人候选。 |
 | `GET /employee-leads/{leadId}/contacts` | `candidates` 限同一交付逐人获准的候选。`verify` 只复核原跟进绑定的一人和一个邮箱点。待核姓名为 null。SaaS 保留内部待核判断，对员工只返回人员编号、点编号、姓名和邮箱。 |
 
+引擎用 `404 EMPLOYEE_LEAD_NOT_FOUND` 统一表示对象缺失或不可见，SaaS 对员工返回 `404 NOT_FOUND`。旧版引擎没有该路由时会给出通用 404，进入依赖不可用分支，返回 503。旧核验仅在确认业务拒绝时返回原有否定结果，缺路由不得把客户当作不存在。
+
 仅 `query` 接受查询参数。必传十进制 `limit`（1 至 100），可选 `q`、`icpId`、`status`、`queue`。续页同时传上一页的 `nextAfterLeadId` 作为 `afterLeadId` 和原 `orderVersion`。`q` 去除首尾空格后为 1 至 100 个字符，只匹配可见公司名、域名和国家。重复、未知或非法参数返回 400。其余动作的对象来自已签声明，路径编号必须一致。
 
 **身份与绑定。** 原发行方、受众和 JWKS 校验保持有效。RS256 头带 `kid` 和 `typ=employee-lead-read+jwt`，唯一角色 `saas-customer-reader` 与 `customer:scoped:read` 双向独占。声明包含用户 `sub`、工作空间、角色、独立 `jti`、整数秒 `iat`、`exp` 和 `employeeLeadRead`。有效期最多 15 秒，验签后的员工读取没有时钟宽限。受限声明绑定任职、非凭据会话编号、授权版本摘要、用途、动作、字段集、请求编号及摘要。单条读取另绑跟进及责任版本，交付读取再绑原资格事件、修订及本次联系人集合摘要。新企业用途为 `employee.customer`。只有既有普通成员本人草稿可使用 `legacy.assigned-draft` 的 `legacy-handoff`、`company-check`、`candidates`、`verify`。旧事件消费、运营、工作空间通用角色不能代读。

@@ -117,7 +117,7 @@ function checkEmployeeLeadContract(selected) {
     verify: { ...delivery, contactId: id, contactPointId: id } };
   const errors = { 400: ['VALIDATION_ERROR'], 401: ['TOKEN_MISSING', 'TOKEN_INVALID', 'AUTH_REQUIRED'],
     403: ['TOKEN_SCOPE_INVALID', 'WORKSPACE_NOT_ADMITTED', 'SCOPE_REQUIRED', 'CUSTOMER_ACTION_DENIED'],
-    404: ['NOT_FOUND'], 409: ['CUSTOMER_VIEW_CHANGED'],
+    404: ['EMPLOYEE_LEAD_NOT_FOUND'], 409: ['CUSTOMER_VIEW_CHANGED'],
     502: ['CUSTOMER_CONTRACT_MISMATCH'], 503: ['CUSTOMER_READ_UNAVAILABLE'] };
   const jsonContent = schema => ({ 'application/json': { schema } });
   same(Object.keys(selected).sort(), Object.keys(employeePaths).sort(), 'dedicated routes');

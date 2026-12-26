@@ -1,4 +1,4 @@
-import { applyDecorators, Controller, Get, Header, UseGuards } from '@nestjs/common';
+import { applyDecorators, Controller, Get, Header, HttpException, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
 import { AuthGuard } from '../auth/auth.guard';
@@ -59,7 +59,7 @@ const errorCodes = {
   400: ['VALIDATION_ERROR'],
   401: ['TOKEN_MISSING', 'TOKEN_INVALID', 'AUTH_REQUIRED'],
   403: ['TOKEN_SCOPE_INVALID', 'WORKSPACE_NOT_ADMITTED', 'SCOPE_REQUIRED', 'CUSTOMER_ACTION_DENIED'],
-  404: ['NOT_FOUND'],
+  404: ['EMPLOYEE_LEAD_NOT_FOUND'],
   409: ['CUSTOMER_VIEW_CHANGED'],
   502: ['CUSTOMER_CONTRACT_MISMATCH'],
   503: ['CUSTOMER_READ_UNAVAILABLE'],
@@ -90,6 +90,19 @@ function readResponses(...variants: SchemaObject[]) {
 export class EmployeeLeadController {
   constructor(private readonly reads: EmployeeLeadService) {}
 
+  // A preceding engine without these routes also produces a generic 404.
+  // Only this registered resource handler can issue the object-level denial.
+  private async read(ctx: RequestContext) {
+    try {
+      return await this.reads.read(ctx);
+    } catch (error) {
+      if (error instanceof HttpException && error.getStatus() === 404) {
+        throw new HttpException({ error: { code: 'EMPLOYEE_LEAD_NOT_FOUND', message: 'Not found' } }, 404);
+      }
+      throw error;
+    }
+  }
+
   @Get()
   @EmployeeLeadRoute('list')
   @ApiOperation({ operationId: 'EmployeeLeadController_list_v1', summary: '按当前员工授权查询线索、单条摘要或原跟进资格' })
@@ -115,7 +128,7 @@ export class EmployeeLeadController {
     }), closed(leadTarget)),
   )
   list(@Ctx() ctx: RequestContext) {
-    return this.reads.read(ctx);
+    return this.read(ctx);
   }
 
   @Get(':leadId/delivery')
@@ -130,7 +143,7 @@ export class EmployeeLeadController {
     response('company-check', closed({ companyChannels: channels }), closed(deliveryTarget)),
   )
   delivery(@Ctx() ctx: RequestContext) {
-    return this.reads.read(ctx);
+    return this.read(ctx);
   }
 
   @Get(':leadId/contacts')
@@ -142,6 +155,6 @@ export class EmployeeLeadController {
     response('verify', contacts, closed({ ...deliveryTarget, contactId: uuid, contactPointId: uuid })),
   )
   contacts(@Ctx() ctx: RequestContext) {
-    return this.reads.read(ctx);
+    return this.read(ctx);
   }
 }

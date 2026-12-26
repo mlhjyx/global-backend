@@ -23615,7 +23615,7 @@
             }
           },
           "404": {
-            "description": "NOT_FOUND",
+            "description": "EMPLOYEE_LEAD_NOT_FOUND",
             "content": {
               "application/json": {
                 "schema": {
@@ -23636,7 +23636,7 @@
                         "code": {
                           "type": "string",
                           "enum": [
-                            "NOT_FOUND"
+                            "EMPLOYEE_LEAD_NOT_FOUND"
                           ]
                         },
                         "message": {
@@ -24329,7 +24329,7 @@
             }
           },
           "404": {
-            "description": "NOT_FOUND",
+            "description": "EMPLOYEE_LEAD_NOT_FOUND",
             "content": {
               "application/json": {
                 "schema": {
@@ -24350,7 +24350,7 @@
                         "code": {
                           "type": "string",
                           "enum": [
-                            "NOT_FOUND"
+                            "EMPLOYEE_LEAD_NOT_FOUND"
                           ]
                         },
                         "message": {
@@ -25026,7 +25026,7 @@
             }
           },
           "404": {
-            "description": "NOT_FOUND",
+            "description": "EMPLOYEE_LEAD_NOT_FOUND",
             "content": {
               "application/json": {
                 "schema": {
@@ -25047,7 +25047,7 @@
                         "code": {
                           "type": "string",
                           "enum": [
-                            "NOT_FOUND"
+                            "EMPLOYEE_LEAD_NOT_FOUND"
                           ]
                         },
                         "message": {

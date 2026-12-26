@@ -328,16 +328,16 @@ test('single-target response is discarded if the second transaction changes or l
   state.next = [{ ...resource, companyVersion: resource.companyVersion + 1 }];
   await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
   state.next = [];
-  await assert.rejects(state.run(), denied('NOT_FOUND'));
+  await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
   state.resources = [{ ...resource, buyerCompanyId: id(99) }];
-  await assert.rejects(state.run(), denied('NOT_FOUND'));
+  await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
   assert.equal(state.checks, 4);
 });
 
 test('sanctions and VIEW rules precede personal access, audited unverified points stay hidden, audit failure denies', async t => {
   const v = vector('candidates'), state = integration(t, v);
   state.resources = [{ ...resource, queue: 'sanctions_hold' }];
-  await assert.rejects(state.run(), denied('NOT_FOUND'));
+  await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
   state.resources = [resource];
   state.stale = true;
   await assert.rejects(state.run(), denied('CUSTOMER_READ_UNAVAILABLE'));
