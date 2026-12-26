@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { before, after, mock, test } from 'node:test';
@@ -10,7 +10,9 @@ import { createRolesToScopesPolicy } from '../../apps/api/dist/auth/scopes.js';
 import { bindEmployeeLeadRequest, parseEmployeeLeadToken } from '../../apps/api/dist/auth/employee-lead-read.js';
 import { EmployeeLeadController } from '../../apps/api/dist/lead/employee-lead.controller.js';
 import { EmployeeLeadService } from '../../apps/api/dist/lead/employee-lead.service.js';
-import rightsContext from '../../apps/api/dist/compliance/data-rights.context.js';
+import { DataRightsService } from '../../apps/api/dist/compliance/data-rights.service.js';
+import { JURISDICTION_POLICY_SEED } from '../../apps/api/dist/compliance/jurisdiction-policy.seed.js';
+import { encryptPii, PII_PURPOSE } from '../../apps/api/dist/compliance/pii-crypto.js';
 import query from '../../apps/api/dist/lead/employee-lead-query.js';
 import authority from '../../apps/api/dist/platform-authority/employee-lead-authority.js';
 import { readEmployeeLeadReadConfig } from '../../apps/api/dist/runtime/employee-lead-read.config.js';
@@ -32,17 +34,20 @@ const workspace = id(1), user = id(2), contactId = id(3), contactPointId = id(4)
 const issuer = 'https://issuer.invalid', audience = 'test-engine';
 const header = { typ: 'employee-lead-read+jwt', kid: 'fixture', alg: 'RS256' };
 const relation = { leadId: id(5), buyerCompanyId: id(6), icpId: id(7) };
-const summary = { ...relation, companyName: '杭州合成样本', domain: 'sample.invalid', country: 'CN',
+const summary = { ...relation, companyName: '杭州合成样本', domain: 'example.org', country: 'CN',
   status: 'QUALIFIED', queue: 'recommended' };
 const resource = { ...summary, resolvedSellerId: id(8), totalScore: 90, companyVersion: 4, icpVersion: 3,
-  suppressed: false, fitReasons: [], companyStatus: 'ACTIVE', contactPoints: ['private'], sourceUrl: 'private' };
+  fitVerdict: 'match', fitReasons: {}, attributes: {}, companyAttributes: {}, companyStatus: 'ENRICHED',
+  contactPoints: ['private'], sourceUrl: 'private' };
 const membershipId = id(9), sessionRef = id(10);
 const permissions = { [role]: [scope], 'saas-member': ['acquisition:read'],
   'saas-event-consumer': ['acquisition:read', 'personal-data:read', 'acquisition:event:ack'] };
 const policy = map => createRolesToScopesPolicy({ AUTH_ROLE_SCOPE_MAP_JSON: JSON.stringify(map) }, 'test');
 
+const rights = new DataRightsService({ jurisdictionPolicy: { findMany: async () => JURISDICTION_POLICY_SEED } });
 let verifier, signingKey;
 before(async () => {
+  assert.ok(await rights.loadRules());
   const offline = () => assert.fail('unexpected network request');
   mock.method(globalThis, 'fetch', offline);
   mock.method(require('node:https'), 'request', offline);
@@ -54,14 +59,14 @@ before(async () => {
 });
 after(() => mock.restoreAll());
 
-function vector(action) {
+function vector(action, { contactRevision = null, q = '杭州' } = {}) {
   const iat = Math.floor(Date.now() / 1000);
   const method = ['query', 'detail', 'legacy-handoff'].includes(action) ? 'list' :
     ['delivery', 'company-check'].includes(action) ? 'delivery' : 'contacts';
   const path = '/api/v1/employee-leads' + (method === 'list' ? '' : '/' + relation.leadId + '/' + method);
   const list = action === 'query', single = action === 'verify';
   const lead = { ...relation, engagementId: id(11), engagementVersion: 2 };
-  const ref = { deliveryId: id(12), qualifiedLeadId: id(13), qualificationEventId: id(14), contactRevision: null };
+  const ref = { deliveryId: id(12), qualifiedLeadId: id(13), qualificationEventId: id(14), contactRevision };
   const delivery = { ...ref, snapshotVersion: 2, icpVersion: 3, evidenceDigest: hash('event'),
     validUntil: iso(iat + 60), deliveredAt: iso(iat - 60) };
   const target = method === 'list' ? lead : { ...lead, ...ref,
@@ -70,11 +75,11 @@ function vector(action) {
   const claim = { v: 1, actorKind: 'employee', enterpriseId: legacy ? null : id(15),
     membershipId, sessionRef, authorityRef: hash('grant'), requestId: id(16), issuedAt: iat,
     action, purpose: legacy ? 'legacy.assigned-draft' : 'employee.customer', fieldProfile: action,
-    requestDigest: hash([1, action, 'GET', path, list ? '杭州' : null, null, null, null, list ? 2 : null, null, null]),
+    requestDigest: hash([1, action, 'GET', path, list ? q : null, null, null, null, list ? 2 : null, null, null]),
     ...(!list && { target }) };
   const jwt = { iss: issuer, aud: audience, sub: user, workspace, roles: [role],
     jti: id(17), iat, exp: iat + 15, employeeLeadRead: claim };
-  const request = { method: 'GET', headers: {}, originalUrl: path + (list ? '?limit=2&q=' + encodeURIComponent('杭州') : '') };
+  const request = { method: 'GET', headers: {}, originalUrl: path + (list ? '?limit=2&q=' + encodeURIComponent(q) : '') };
   const read = bindEmployeeLeadRequest(parseEmployeeLeadToken(jwt, header, audience, 'workspace', 'roles'), method, request);
   const row = { ...(list ? relation : lead), sellerBinding: 'resolveFromIcp', expectedSellerId: null,
     ...(method !== 'list' && delivery), ...(action === 'detail' && { deliveries: [delivery] }),
@@ -82,7 +87,7 @@ function vector(action) {
   const reply = { allowed: true, complete: true, requestId: claim.requestId, requestDigest: claim.requestDigest,
     workspaceId: workspace, membershipId, sessionRef, authorityRef: claim.authorityRef, action, purpose: claim.purpose,
     fieldProfile: action, scopeVersion: hash('scope'), validUntil: iso(iat + 14), rows: [row] };
-  return { jwt, request, method, read, reply, row };
+  return { jwt, request, method, read, reply, row, delivery };
 }
 
 async function authenticate({ jwt, request, method }, protectedHeader = header, map = permissions) {
@@ -241,62 +246,206 @@ test('filter before counts and paging, no contact search or broad fields, no sta
     assert.throws(() => query.employeeLeadPage(changed, next), denied('CUSTOMER_VIEW_CHANGED'));
   }
   assert.equal(query.employeeLeadPage(rows, { limit: 1, q: 'private' }).data.totalLeads, 0);
-  assert.equal(query.employeeLeadPage(rows, { limit: 1, q: 'SAMPLE.INVALID' }).data.totalLeads, 2);
+  assert.equal(query.employeeLeadPage(rows, { limit: 1, q: 'EXAMPLE.ORG' }).data.totalLeads, 2);
   assert.equal(query.employeeLeadPage(rows, { limit: 1, queue: 'needs_review', icpId: id(7) }).data.totalLeads, 1);
   assert.equal(query.employeeLeadPage(rows, { limit: 1, status: 'CONVERTED' }).data.totalLeads, 0);
 });
 
-// Stub the T2 transport and the authorized SQL relation, not the service's runtime
-// checks, identity/target comparison, sanctions rules, snapshot comparison or audit.
+const companyId = relation.buyerCompanyId;
+const sourceUrl = 'https://' + summary.domain + '/team';
+const mailbox = 'info@' + summary.domain;
+const form = 'https://' + summary.domain + '/contact';
+const person = { contactId, contactPointId, name: 'Sam North', email: 'sam.north@' + summary.domain,
+  nameDerivedPendingReview: false };
+const job = { title: 'Procurement Manager', department: 'procurement' };
+
+// Model only database reads. Keep the compiled scope, projection, freshness,
+// suppression, point ownership, name redaction and audit decisions in the path.
+function resourceTables(state, v) {
+  const encrypted = (value, purpose) => encryptPii(value, { workspaceId: workspace, purpose });
+  const { qualificationEventId } = v.delivery;
+  return {
+    workspacePurgeReceipt: { findUnique: async () => null },
+    icpDefinition: { findMany: async ({ where }) => where.id.in.map(id => ({ id, companyAttributes: {} })) },
+    sourcePolicy: { findMany: async ({ where }) => state.policies.filter(p => where.domain.in.includes(p.domain)) },
+    fieldEvidence: {
+      findMany: async ({ where }) => {
+        if (where.entityType === 'company') {
+          assert.equal(where.workspaceId, workspace);
+          if (where.id) return state.identity.filter(f => where.id.in.includes(f.id)).map(({ id, value }) => ({ id, value }));
+          return state.identity.filter(f => where.entityId.in.includes(f.entityId)).map(({ value, ...fact }) => fact);
+        }
+        assert.equal(where.entityType, 'contact');
+        assert.deepEqual(where.entityId.in, [contactId]);
+        if (where.field === 'identity.review') return state.review ? [{
+          entityType: 'contact', entityId: contactId, field: where.field, value: state.review,
+          fetchedAt: state.profile.fetchedAt, id: id(29),
+        }] : [];
+        return [state.profile];
+      },
+      findFirst: async ({ where }) => {
+        assert.equal(where.workspaceId, workspace);
+        assert.equal(where.entityId, contactId);
+        assert.equal(where.field, 'email');
+        const value = encrypted(person.email, PII_PURPOSE.FIELD_EVIDENCE_VALUE);
+        return where.OR.some(row => row.value.equals === value) ? state.emailFact : null;
+      },
+    },
+    suppressionRecord: { findMany: async ({ where }) => state.suppressions.filter(r => where.type.in.includes(r.type)) },
+    outreachGlobalSuppression: { findMany: async () => [] },
+    companyContactChannel: { findMany: async ({ where }) => {
+      assert.equal(where.workspaceId, workspace);
+      assert.equal(where.companyId, companyId);
+      return state.channels;
+    } },
+    companyContactPoint: { findMany: async () => state.forms },
+    canonicalContact: { findMany: async ({ where, select }) => {
+      assert.equal(where.workspaceId, workspace);
+      assert.equal(where.companyId, companyId);
+      assert.deepEqual(where.id.in, [contactId]);
+      state.personalReads.push(select.fullName ? 'name' : 'profile');
+      return select.fullName ? [{ id: contactId, fullName: person.name }] : [state.contact];
+    } },
+    contactPoint: {
+      findMany: async ({ where, select }) => {
+        assert.equal(where.workspaceId, workspace);
+        assert.deepEqual(where.contactId.in, [contactId]);
+        assert.equal(where.type, 'email');
+        if (!select.value) {
+          const match = where.value.in.includes(encrypted(person.email, PII_PURPOSE.CONTACT_POINT_VALUE));
+          return match ? [{ contactId }] : [];
+        }
+        assert.deepEqual(where.contact, { workspaceId: workspace, companyId });
+        assert.equal(where.id, v.reply.action === 'verify' ? contactPointId : undefined);
+        state.personalReads.push('point');
+        return state.points.filter(p => p.contactId === contactId && (!where.id || p.id === where.id));
+      },
+      count: async ({ where }) => {
+        assert.equal(where.workspaceId, workspace);
+        if (where.contactId) assert.equal(where.contactId.not, contactId);
+        else assert.equal(where.contact.companyId, companyId);
+        return state.shared ? 1 : 0;
+      },
+    },
+    $queryRaw: async (strings, ...values) => {
+      const sql = strings.join('?');
+      if (sql.includes('jsonb_to_recordset')) {
+        assert.deepEqual(JSON.parse(values[0]), [{ ...relation, sellerBinding: v.row.sellerBinding,
+          expectedSellerId: v.row.expectedSellerId }]);
+        assert.ok(values.includes(workspace));
+        assert.match(sql, /l\.canonical_company_id = a\."buyerCompanyId" AND l\.icp_id = a\."icpId"/);
+        assert.match(sql, /s\.id = a\."expectedSellerId"/);
+        assert.match(sql, /public\.lead_decision accepted/);
+        return state.resources;
+      }
+      if (sql.includes('AS "digestPresent"') || sql.includes('LeadQualifiedContactsRefreshed')) {
+        const event = values.includes(qualificationEventId) ? state : state.sibling;
+        assert.ok(event && values.includes(event.eventId));
+        assert.ok(values.includes(workspace) && values.includes(relation.leadId));
+        return sql.includes('AS "digestPresent"') ? [event.original] : event.refreshes;
+      }
+      if (sql.includes('AS channels')) {
+        assert.deepEqual(values, [qualificationEventId, workspace, state.channelEvent, relation.leadId]);
+        return [{ channels: state.delivered, points: state.legacyForms }];
+      }
+      if (sql.includes('jsonb_array_elements')) {
+        const rolesOnly = v.reply.action === 'delivery';
+        const permitted = rolesOnly ? [] : [contactId];
+        assert.deepEqual(values, [rolesOnly, rolesOnly, workspace, state.contactEvent, relation.leadId, rolesOnly, permitted]);
+        state.personalReads.push('references');
+        return state.refs.filter(r => rolesOnly || permitted.includes(r.contactId))
+          .map(r => rolesOnly ? r : { ...r, title: null, department: null });
+      }
+      if (sql.includes('contact_point_ownership_review')) {
+        assert.deepEqual(values, [workspace, contactId, contactPointId]);
+        return state.ownership;
+      }
+      assert.fail('unexpected fixture query');
+    },
+  };
+}
+
 function integration(t, v) {
-  // Use the mapper's explicit jurisdiction input without inheriting host configuration.
-  const mapRights = rightsContext.storageRightsContextForLead;
-  t.mock.method(rightsContext, 'storageRightsContextForLead', input => mapRights(input, 'CN'));
+  // The test process uses disposable keys even if the invoking shell has a keyring.
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = {
+    DATA_PROCESSOR_JURISDICTION: 'CN',
+    PII_KEYRING_JSON: JSON.stringify({ activeKeyId: 'test', keys: { test: randomBytes(32).toString('base64') } }),
+    OUTREACH_DNC_HMAC_PEPPER: randomBytes(32).toString('base64'),
+  };
   const time = new Date(Date.now() - 1000);
   const sources = ['ofac_sdn', 'ofac_consolidated', 'eu_fsf'].map(key =>
     ({ key, lastFetchStatus: 'DONE', lastRefreshedAt: time }));
   const versions = Object.fromEntries(sources.map(({ key }) => [key, time.toISOString()]));
+  const source = { sourceUrl, providerKey: 'public_web', license: 'public', fetchedAt: time,
+    rawRecordId: null, allowedActions: ['display', 'match'] };
+  const channel = { channel: 'email', value: mailbox, status: 'VALID', subjectVerified: true, dataClass: 'amber',
+    emailType: 'role', sourceUrl, sourceType: 'contact_page', lastSeenAt: time };
   const state = { status: 'ready', admitted: true, rights: true, stale: false, failAudit: false, reads: 0, checks: 0,
-    audits: [], resources: [resource], components: Object.fromEntries(
+    policies: [{ domain: summary.domain, sourceType: 'official_website', accessMode: 'crawl',
+      reviewStatus: 'APPROVED', termsStatus: 'REVIEWED_OK',
+      robotsStatus: 'ALLOWS', personalData: true, allowedPurpose: ['discovery', 'enrichment'], retentionDays: 180,
+      allowedPaths: null, disallowedPaths: null }],
+    identity: ['name', 'domain', 'country'].map((field, index) => ({ ...source, id: id(30 + index),
+      entityId: companyId, field, value: field === 'name' ? summary.companyName : summary[field], dataClass: 'green' })),
+    original: { valid: true, schemaVersion: 2, snapshotVersion: 2, evidenceDigest: hash('event'),
+      digestPresent: true, icpVersion: 3, validUntil: v.delivery.validUntil },
+    eventId: v.delivery.qualificationEventId, refreshes: [], contactEvent: v.delivery.qualificationEventId, channelEvent: v.delivery.qualificationEventId,
+    delivered: [{ channel: 'email', value: mailbox, status: 'VALID', source_url: sourceUrl },
+      { channel: 'form', value: form, status: 'VALID', source_url: sourceUrl }],
+    channels: [channel, { ...channel, value: 'sales@' + summary.domain }],
+    forms: [{ value: form, status: 'VALID', lastSeenAt: time }], legacyForms: null,
+    refs: [{ contactId, personal: true, verified: true, ...job }],
+    contact: { id: contactId, companyId, affiliationStatus: 'CURRENT', roleStatus: 'CONFIRMED',
+      primarySourceUrl: sourceUrl, dedupeKey: 'synthetic', ...job },
+    profile: { ...source, id: id(34), entityId: contactId, field: 'person.profile', dataClass: 'red' },
+    emailFact: { ...source, id: id(35), entityId: contactId, field: 'email', dataClass: 'red' },
+    points: [{ id: contactPointId, contactId, type: 'email', value: person.email, emailType: 'personal',
+      verificationState: 'VALID', status: 'VALID', sourceType: 'contact_page', sourceUrl, lastSeenAt: time }],
+    personalReads: [], suppressions: [], ownership: [], audits: [], resources: [resource], components: Object.fromEntries(
       ['database', 'migration', 'api_runtime', 'auth_jwks', 'admission'].map(key => [key, { status: 'ok' }])) };
   t.mock.method(authority, 'requestEmployeeLeadAuthority', async ctx => {
     state.checks++;
     return parse(v.reply, ctx.workspaceId, ctx.employeeLeadRead);
   });
-  t.mock.method(query, 'visibleEmployeeLeads', async () => state.resources);
+  const auditFailure = new Error('synthetic storage error');
   const tx = {
+    ...resourceTables(state, v),
     sanctionsScreeningResult: { findUnique: async () => null }, sanctionsSource: { findMany: async () => sources },
     sanctionsScreeningEvidence: { findFirst: async () => ({ outcome: 'clear', matches: [], listStale: state.stale,
       listVersions: versions, listWatermarks: versions }) },
     personalDataAccessAudit: { create: async ({ data }) => {
-      if (state.failAudit) throw new Error('synthetic storage error');
+      if (state.failAudit) throw auditFailure;
       state.audits.push(data);
     } },
-    $queryRaw: async (strings, ...values) => {
-      const sql = strings.join('?');
-      if (sql.includes('AS "digestPresent"')) return [{ valid: true, schemaVersion: 2, snapshotVersion: 2,
-        evidenceDigest: v.row.evidenceDigest, digestPresent: true, icpVersion: 3, validUntil: v.row.validUntil }];
-      if (sql.includes('LeadQualifiedContactsRefreshed')) return [];
-      if (sql.includes('jsonb_array_elements')) {
-        assert.ok(values.some(value => Array.isArray(value) && value.length === 1 && value[0] === contactId));
-        return [{ contactId, personal: true, verified: false, title: null, department: null }];
-      }
-      assert.fail('unexpected fixture query');
-    },
   };
   const prisma = { withWorkspace: async (ws, fn, options) => {
     assert.equal(ws, workspace);
     assert.equal(options.isolationLevel, 'RepeatableRead');
     state.reads++;
-    const result = await fn(tx);
-    if (state.next) state.resources = state.next;
-    return result;
+    try {
+      const result = await fn(tx);
+      if (result.failure && !result.failure.getResponse) state.fixtureError = result.failure;
+      state.afterRead?.();
+      return result;
+    } catch (error) {
+      // Production translates all storage errors to 503. Expose fixture mistakes to the test.
+      if (!error.getResponse && error !== auditFailure) state.fixtureError = error;
+      throw error;
+    }
   } };
   const service = new EmployeeLeadService(prisma, { current: () => ({ admitted: state.admitted }) },
     { current: () => ({ status: state.status, components: state.components }) },
-    { evaluate: ({ action, dataClass }) => ({ reason: 'fixture', allowed: action === 'VIEW' && dataClass === 'red' && state.rights }) });
+    { evaluate: context => state.rights ? rights.evaluate(context) : { reason: 'fixture', allowed: false } });
   const controller = new EmployeeLeadController(service);
-  state.run = () => controller[v.method]({ workspaceId: workspace, userId: user, roles: [role], scopes: [scope], employeeLeadRead: v.read });
+  state.run = async () => {
+    try {
+      return await controller[v.method](await authenticate(v));
+    } catch (error) {
+      throw state.fixtureError ?? error;
+    }
+  };
   return state;
 }
 
@@ -325,16 +474,18 @@ test('single-target response is discarded if the second transaction changes or l
   const state = integration(t, v);
   assert.deepEqual((await state.run()).data, summary);
   assert.equal(state.reads, 2);
-  state.next = [{ ...resource, companyVersion: resource.companyVersion + 1 }];
+  state.afterRead = () => { state.resources = [{ ...resource, companyVersion: resource.companyVersion + 1 }]; };
   await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
-  state.next = [];
+  state.afterRead = () => { state.resources = []; };
   await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
-  state.resources = [{ ...resource, buyerCompanyId: id(99) }];
-  await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
-  assert.equal(state.checks, 4);
+  for (const mismatch of [{ leadId: id(99) }, { buyerCompanyId: id(99) }, { icpId: id(99) }]) {
+    state.resources = [{ ...resource, ...mismatch }];
+    await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
+  }
+  assert.equal(state.checks, 6);
 });
 
-test('sanctions and VIEW rules precede personal access, audited unverified points stay hidden, audit failure denies', async t => {
+test('sanctions and VIEW precede personal access, unverified points stay hidden, audit failure denies', async t => {
   const v = vector('candidates'), state = integration(t, v);
   state.resources = [{ ...resource, queue: 'sanctions_hold' }];
   await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
@@ -346,20 +497,333 @@ test('sanctions and VIEW rules precede personal access, audited unverified point
   await assert.rejects(state.run(), denied('CUSTOMER_ACTION_DENIED'));
   assert.equal(state.audits.length, 0);
   state.rights = true;
+  assert.deepEqual(state.personalReads, []);
+  state.refs[0].verified = false;
   assert.deepEqual((await state.run()).data, { contacts: [] });
-  assert.equal(state.audits.length, 2);
-  for (const record of state.audits) {
-    assert.equal(record.workspaceId, workspace);
-    assert.equal(record.actorId, user);
-    assert.equal(record.actorKind, 'user');
-    assert.equal(record.companyId, relation.buyerCompanyId);
-    assert.equal(record.purpose, 'employee_customer_read');
-    assert.equal(record.subjectCount, 1);
-    assert.equal(record.correlationId, v.reply.requestId);
-    assert.deepEqual(record.fieldClasses, ['job_title']);
-    assert.equal(JSON.stringify(record).includes(contactId), false);
-  }
+  assert.deepEqual(state.personalReads, ['references', 'references']);
+  assert.deepEqual(state.audits.map(r => r.fieldClasses), [['contact_path'], ['contact_path']]);
+  state.refs[0].verified = true;
   state.failAudit = true;
   await assert.rejects(state.run(), denied('CUSTOMER_READ_UNAVAILABLE'));
+  assert.ok(state.personalReads.includes('name'));
   assert.equal(state.audits.length, 2);
+});
+
+test('company identity needs current display grants and an applicable source policy', async t => {
+  const state = integration(t, vector('query'));
+  const visible = (await state.run()).data;
+  assert.deepEqual(visible.items, [summary]);
+  assert.equal(visible.totalBuyers, 1);
+  assert.equal(visible.totalLeads, 1);
+  state.identity[0].allowedActions = [];
+  assert.equal((await state.run()).data.totalBuyers, 0);
+  state.identity[0].allowedActions = ['display'];
+  state.policies[0].reviewStatus = 'SUSPENDED';
+  assert.deepEqual((await state.run()).data.items, []);
+  state.policies = [];
+  assert.equal((await state.run()).data.totalLeads, 0);
+  assert.deepEqual(state.personalReads, []);
+});
+
+test('detail returns only authorized delivery references and no personal values', async t => {
+  const v = vector('detail'), state = integration(t, v);
+  const { qualifiedLeadId, deliveredAt, validUntil } = v.delivery;
+  const { data, meta } = await state.run();
+  assert.deepEqual(data, { ...summary, deliveries: [{ qualifiedLeadId, deliveredAt, validUntil }] });
+  assert.equal(meta.resolvedSellerId, resource.resolvedSellerId);
+  assert.equal(Object.hasOwn(meta, 'staleQualifiedLeadIds'), false);
+  assert.deepEqual(meta.target, v.read.claim.target);
+  assert.deepEqual(state.personalReads, []);
+  assert.deepEqual(state.audits, []);
+});
+
+test('legacy-handoff exposes only a current channel flag and respects suppression and sanctions', async t => {
+  const state = integration(t, vector('legacy-handoff'));
+  const expected = { lead: summary, hasChannel: true, suppressed: false, sanctionsHold: false };
+  assert.deepEqual((await state.run()).data, expected);
+  state.channels.forEach(channel => { channel.tosStatus = 'restricted'; });
+  state.forms[0].status = 'INVALID';
+  assert.deepEqual((await state.run()).data, { ...expected, hasChannel: false });
+  state.channels.forEach(channel => { channel.tosStatus = null; });
+  state.forms[0].status = 'VALID';
+  state.resources = [{ ...resource, companyStatus: 'SUPPRESSED' }];
+  assert.deepEqual((await state.run()).data, { ...expected, hasChannel: false, suppressed: true });
+  state.resources = [{ ...resource, queue: 'sanctions_hold' }];
+  assert.deepEqual((await state.run()).data, {
+    ...expected, lead: { ...summary, queue: 'sanctions_hold' }, hasChannel: false, sanctionsHold: true,
+  });
+  assert.deepEqual(state.personalReads, []);
+  assert.deepEqual(state.audits, []);
+});
+
+const companyChannels = [{ kind: 'email', value: mailbox }, { kind: 'contact_form', value: form }];
+test('company-check intersects delivered and current channels without looking up names or personal points', async t => {
+  const state = integration(t, vector('company-check'));
+  state.policies[0].personalData = false;
+  assert.deepEqual((await state.run()).data, { companyChannels });
+  state.shared = true;
+  assert.deepEqual((await state.run()).data, { companyChannels: [companyChannels[1]] });
+  state.delivered = null;
+  state.legacyForms = [{ kind: 'contact_form', url: form, status: 'VALID' }];
+  assert.deepEqual((await state.run()).data, { companyChannels: [companyChannels[1]] });
+  state.delivered = [];
+  assert.deepEqual((await state.run()).data, { companyChannels: [] });
+  assert.deepEqual(state.personalReads, []);
+  assert.deepEqual(state.audits, []);
+});
+
+test('delivery binds the selected event and never exposes a person or a free-text identifying title', async t => {
+  const v = vector('delivery'), state = integration(t, v);
+  const { leadId, companyName, domain, country } = summary;
+  const { qualifiedLeadId, validUntil } = v.delivery;
+  state.refs[0].title = state.contact.title = person.name + ' / Director';
+  state.refs[0].department = state.contact.department = null;
+  assert.deepEqual((await state.run()).data, {
+    leadId, qualifiedLeadId, companyName, domain, country, validUntil, companyChannels, publicRoles: [],
+  });
+  assert.ok(state.personalReads.includes('profile'));
+  assert.ok(!state.personalReads.includes('name') && !state.personalReads.includes('point'));
+  assert.ok(state.audits.length > 0);
+  for (const audit of state.audits) assert.deepEqual(audit.fieldClasses, ['contact_path', 'job_title']);
+});
+
+for (const action of ['candidates', 'verify']) {
+  test(action + ' returns only the authorized person and point, with a value-free audit', async t => {
+    const v = vector(action), state = integration(t, v);
+    state.refs.push({ ...state.refs[0], contactId: id(81) });
+    if (action === 'verify') state.points.push({ ...state.points[0], id: id(82), value: 's.north@' + summary.domain });
+    const { data, meta } = await state.run();
+    assert.deepEqual(data, { contacts: [person] });
+    assert.deepEqual(meta.target, v.read.claim.target);
+    assert.equal(meta.authorityRef, v.reply.authorityRef);
+    assert.equal(meta.scopeVersion, v.reply.scopeVersion);
+    assert.equal(state.reads, 2);
+    assert.equal(state.checks, 1);
+    assert.deepEqual(state.audits.map(r => r.lawfulBasisRef), ['initial', 'recheck'].map(phase =>
+      [v.reply.purpose, action, v.reply.authorityRef, v.delivery.qualificationEventId, phase].join('/')));
+    for (const record of state.audits) {
+      assert.deepEqual(record.fieldClasses, ['contact_path', 'job_title', 'email', 'person_name']);
+      assert.equal(record.workspaceId, workspace);
+      assert.equal(record.actorId, user);
+      assert.equal(record.actorKind, 'user');
+      assert.equal(record.companyId, companyId);
+      assert.equal(record.purpose, 'employee_customer_read');
+      assert.equal(record.subjectCount, 1);
+      assert.equal(record.correlationId, v.reply.requestId);
+      for (const privateValue of [person.name, person.email, contactId, contactPointId]) {
+        assert.equal(JSON.stringify(record).includes(privateValue), false);
+      }
+    }
+  });
+}
+
+test('an email-derived pending name is never read, and ambiguous identity blocks the whole contact', async t => {
+  const state = integration(t, vector('candidates'));
+  state.review = { status: 'PENDING', reason: 'EMAIL_DERIVED_NAME' };
+  assert.deepEqual((await state.run()).data, {
+    contacts: [{ ...person, name: null, nameDerivedPendingReview: true }],
+  });
+  assert.ok(state.audits.length > 0);
+  assert.ok(state.audits.every(r => !r.fieldClasses.includes('person_name')));
+  state.review.reason = 'AMBIGUOUS';
+  assert.deepEqual((await state.run()).data, { contacts: [] });
+  assert.equal(state.personalReads.includes('name'), false);
+});
+
+test('a different person in the delivery cannot satisfy the authorized contact set', async t => {
+  const state = integration(t, vector('candidates'));
+  state.refs[0].contactId = id(81);
+  await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
+  assert.deepEqual(state.personalReads, ['references']);
+  assert.deepEqual(state.audits, []);
+});
+
+test('verify never substitutes another valid point or a point owned by another person', async t => {
+  const state = integration(t, vector('verify'));
+  const point = state.points[0];
+  state.points = [{ ...point, id: id(82) }, { ...point, contactId: id(81) }];
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  state.points = [point];
+  assert.deepEqual(state.audits.map(audit => audit.fieldClasses), [['contact_path', 'job_title']]);
+  state.ownership = [{ allowed: false }];
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  assert.equal(state.personalReads.includes('name'), false);
+});
+
+test('withdrawn, departed, shared and suppressed personal points do not cause a name read', async t => {
+  const state = integration(t, vector('candidates'));
+  const empty = async () => assert.deepEqual((await state.run()).data, { contacts: [] });
+  state.points[0].tosStatus = 'restricted';
+  await empty();
+  state.points[0].tosStatus = null;
+  state.points[0].nextReverifyAt = new Date(0);
+  await empty();
+  state.points[0].nextReverifyAt = null;
+  state.emailFact.allowedActions = [];
+  await empty();
+  state.emailFact.allowedActions = ['display'];
+  state.contact.affiliationStatus = 'FORMER_SUSPECTED';
+  await empty();
+  state.contact.affiliationStatus = 'CURRENT';
+  state.shared = true;
+  await empty();
+  state.shared = false;
+  state.suppressions = [{ type: 'email', value: person.email, reason: 'unsubscribe', emailSignals: [] }];
+  await empty();
+  assert.equal(state.personalReads.includes('name'), false);
+});
+
+test('a changed authority generation, membership, session or engagement fails before reading resources', async t => {
+  const v = vector('candidates'), state = integration(t, v);
+  const reply = v.reply;
+  for (const change of [{ authorityRef: hash('regranted') }, { membershipId: id(80) }, { sessionRef: id(81) },
+    { rows: [{ ...v.row, engagementVersion: v.row.engagementVersion + 1 }] }]) {
+    v.reply = { ...reply, ...change };
+    await assert.rejects(state.run(), denied('CUSTOMER_CONTRACT_MISMATCH'));
+  }
+  assert.equal(state.reads, 0);
+  assert.deepEqual(state.audits, []);
+});
+
+test('the persistent delivery must match the original snapshot, ICP version, digest and contact revision', async t => {
+  const v = vector('candidates'), state = integration(t, v);
+  const original = state.original;
+  for (const change of [{ icpVersion: 4 }, { snapshotVersion: 1 }, { evidenceDigest: hash('other') },
+    { validUntil: null }]) {
+    state.original = { ...original, ...change };
+    await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  }
+  state.original = original;
+  state.refreshes = [{ revision: 3, eventId: id(90), consistent: true, hasChannels: false }];
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  state.refreshes[0].consistent = false;
+  await assert.rejects(state.run(), denied('CUSTOMER_READ_UNAVAILABLE'));
+  assert.deepEqual(state.personalReads, []);
+});
+
+test('the highest authorized contact revision wins over a late older event', async t => {
+  const state = integration(t, vector('candidates', { contactRevision: 12 }));
+  state.contactEvent = id(90);
+  state.refreshes = [{ revision: 12, eventId: state.contactEvent, consistent: true, hasChannels: false },
+    { revision: 7, eventId: id(91), consistent: true, hasChannels: false }];
+  assert.deepEqual((await state.run()).data, { contacts: [person] });
+});
+
+test('a departure between the two snapshots discards the candidate but retains the first access audit', async t => {
+  const state = integration(t, vector('candidates'));
+  state.afterRead = () => { state.contact.affiliationStatus = 'FORMER_SUSPECTED'; };
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  assert.equal(state.reads, 2);
+  assert.ok(state.audits.some(audit => audit.fieldClasses.includes('person_name')));
+  assert.deepEqual((await state.run()).data, { contacts: [] });
+});
+
+test('company name must match its evidence, unsupported domain and inferred country stay private', async t => {
+  const state = integration(t, vector('query'));
+  const [name, domain, country] = state.identity;
+  domain.value = 'other.example.org';
+  Object.assign(country, { providerKey: 'jurisdiction_resolver', sourceUrl: null,
+    value: { iso: summary.country, source: 'phone', evidence: 'synthetic' } });
+  assert.deepEqual((await state.run()).data.items, [{ ...summary, domain: null, country: null }]);
+  name.value = 'Different company';
+  assert.equal((await state.run()).data.totalLeads, 0);
+});
+
+test('search cannot recover a domain omitted from the public summary', async t => {
+  const state = integration(t, vector('query', { q: summary.domain }));
+  assert.equal((await state.run()).data.totalLeads, 1);
+  state.identity[1].allowedActions = [];
+  assert.equal((await state.run()).data.totalLeads, 0);
+});
+
+test('company-site fallback covers decision-maker facts but never overrides a domain suspension', async t => {
+  const state = integration(t, vector('candidates'));
+  const direct = state.policies[0];
+  state.policies = [{ ...direct, domain: 'public_web:company_site', termsStatus: 'UNREVIEWED',
+    robotsStatus: 'UNREVIEWED', retentionDays: 365 }];
+  state.profile.providerKey = state.emailFact.providerKey = 'decision_maker';
+  state.contact.primarySourceUrl = 'https://' + summary.domain + '/first-sighting';
+  assert.deepEqual((await state.run()).data, { contacts: [person] });
+  state.policies[0].personalData = false;
+  assert.deepEqual((await state.run()).data, { contacts: [] });
+  state.policies.push({ ...direct, reviewStatus: 'SUSPENDED' });
+  await assert.rejects(state.run(), denied('EMPLOYEE_LEAD_NOT_FOUND'));
+});
+
+test('a later edit to the live ICP does not invalidate the matching frozen delivery version', async t => {
+  const state = integration(t, vector('candidates'));
+  state.resources = [{ ...resource, icpVersion: resource.icpVersion + 1 }];
+  assert.deepEqual((await state.run()).data, { contacts: [person] });
+  state.original.icpVersion = resource.icpVersion + 1;
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+});
+
+test('only a valid higher refresh marks one detail reference stale without hiding a current sibling', async t => {
+  const v = vector('detail'), state = integration(t, v);
+  const sibling = { ...v.delivery, deliveryId: id(41), qualifiedLeadId: id(42), qualificationEventId: id(43),
+    evidenceDigest: hash('second delivery') };
+  v.row.deliveries.push(sibling);
+  state.sibling = { eventId: sibling.qualificationEventId,
+    original: { ...state.original, evidenceDigest: sibling.evidenceDigest }, refreshes: [] };
+  state.refreshes = [{ revision: 2, eventId: id(44), consistent: true, hasChannels: false }];
+  const { data, meta } = await state.run();
+  const { qualifiedLeadId, deliveredAt, validUntil } = sibling;
+  assert.deepEqual(data, { ...summary, deliveries: [{ qualifiedLeadId, deliveredAt, validUntil }] });
+  assert.deepEqual(meta.staleQualifiedLeadIds, [v.delivery.qualifiedLeadId]);
+  v.row.deliveries[0].contactRevision = 1;
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  v.row.deliveries[0].contactRevision = null;
+  state.refreshes[0].consistent = false;
+  await assert.rejects(state.run(), denied('CUSTOMER_READ_UNAVAILABLE'));
+  state.refreshes = [];
+  state.original.evidenceDigest = hash('different event');
+  await assert.rejects(state.run(), denied('CUSTOMER_VIEW_CHANGED'));
+  assert.deepEqual(state.personalReads, []);
+});
+
+test('a single confirmed procurement role can be shown without a name or a point', async t => {
+  const state = integration(t, vector('delivery'));
+  assert.deepEqual((await state.run()).data.publicRoles, [job]);
+  state.contact.roleStatus = 'UNKNOWN_NEEDS_ENRICH';
+  assert.deepEqual((await state.run()).data.publicRoles, []);
+  assert.ok(!state.personalReads.includes('name') && !state.personalReads.includes('point'));
+});
+
+test('a branch mailbox requires branch evidence in both the delivery and the current channel', async t => {
+  const state = integration(t, vector('company-check'));
+  const branch = 'https://' + summary.domain + '/locations';
+  const value = 'berlin@' + summary.domain;
+  state.channels = [{ ...state.channels[0], value, sourceUrl: branch }];
+  state.delivered = [{ ...state.delivered[0], value, source_url: branch }];
+  assert.deepEqual((await state.run()).data, { companyChannels: [{ kind: 'email', value }] });
+  state.delivered[0].source_url = sourceUrl;
+  assert.deepEqual((await state.run()).data, { companyChannels: [] });
+  state.delivered[0].source_url = branch;
+  state.channels[0].sourceUrl = sourceUrl;
+  assert.deepEqual((await state.run()).data, { companyChannels: [] });
+  Object.assign(state.channels[0], { sourceUrl: branch, sourceType: 'operator' });
+  assert.deepEqual((await state.run()).data, { companyChannels: [] });
+});
+
+test('a later contact-only refresh cannot restore a removed company channel', async t => {
+  const state = integration(t, vector('company-check', { contactRevision: 6 }));
+  state.channelEvent = id(63);
+  state.refreshes = [
+    { revision: 6, eventId: id(66), consistent: true, hasChannels: false },
+    { revision: 3, eventId: state.channelEvent, consistent: true, hasChannels: true },
+    { revision: 2, eventId: id(62), consistent: true, hasChannels: true },
+  ];
+  state.delivered = [];
+  state.legacyForms = [{ kind: 'contact_form', url: form, status: 'VALID' }];
+  assert.deepEqual((await state.run()).data, { companyChannels: [] });
+  assert.deepEqual(state.personalReads, []);
+});
+
+test('delivery redacts unsupported domain and country just like the summary', async t => {
+  const state = integration(t, vector('delivery'));
+  state.identity = [state.identity[0]];
+  const { data } = await state.run();
+  assert.equal(data.companyName, summary.companyName);
+  assert.equal(data.domain, null);
+  assert.equal(data.country, null);
 });

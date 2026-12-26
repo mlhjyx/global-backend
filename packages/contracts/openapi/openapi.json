@@ -23285,6 +23285,13 @@
                                   "minimum": 1
                                 }
                               }
+                            },
+                            "staleQualifiedLeadIds": {
+                              "type": "array",
+                              "items": {
+                                "type": "string",
+                                "format": "uuid"
+                              }
                             }
                           }
                         }

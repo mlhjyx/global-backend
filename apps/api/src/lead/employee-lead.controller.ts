@@ -51,7 +51,8 @@ function response(action: EmployeeLeadAction, data: SchemaObject, target?: Schem
     requestId: uuid, requestDigest: hex, workspaceId: uuid, membershipId: uuid, authorityRef: hex,
     scopeVersion: hex, action: enumeration(action), purpose, fieldProfile: enumeration(action), validUntil: instant,
     ...(target ? { resolvedSellerId: uuid, target } : { orderVersion: hex }),
-  });
+    ...(action === 'detail' ? { staleQualifiedLeadIds: listOf(uuid) } : {}),
+  }, ['staleQualifiedLeadIds']);
   return closed({ data, meta });
 }
 

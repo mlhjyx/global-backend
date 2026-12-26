@@ -143,7 +143,9 @@ function checkEmployeeLeadContract(selected) {
       const meta = closed({ requestId: id, requestDigest: hex, workspaceId: id, membershipId: id,
         authorityRef: hex, scopeVersion: hex, action: choices(action), purpose, fieldProfile: choices(action),
         validUntil: instant, ...(action === 'query' ? { orderVersion: hex }
-          : { resolvedSellerId: id, target: closed(target[action]) }) });
+          : { resolvedSellerId: id, target: closed(target[action]) }),
+        ...(action === 'detail' ? { staleQualifiedLeadIds: array(id) } : {}),
+      }, 'staleQualifiedLeadIds');
       return closed({ data: data[action], meta });
     }) }), path + ' closed response fields and action binding');
     for (const [statusCode, codes] of Object.entries(errors)) {
