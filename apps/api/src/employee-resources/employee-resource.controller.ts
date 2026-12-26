@@ -8,6 +8,7 @@ import { EMPLOYEE_RESOURCE_SCOPE, EmployeeResourceRoute } from '../auth/employee
 import type { RequestContext } from '../auth/request-context';
 import { RequireScopes } from '../auth/require-scopes.decorator';
 import { ScopesGuard } from '../auth/scopes.guard';
+import { ReadOnlyControlPlane } from '../runtime/read-only-control-plane.decorator';
 import { EmployeeResourceService } from './employee-resource.service';
 
 const id: SchemaObject = { type: 'string', format: 'uuid' };
@@ -87,6 +88,9 @@ export class EmployeeResourceController {
   document(@Ctx() ctx: RequestContext) { return this.service.read(ctx); }
 
   @Post(':grantId/evidence')
+  // The body keeps the search text out of the URL. This is a lookup of
+  // approved facts only: no model, enqueue, work creation or mutation.
+  @ReadOnlyControlPlane()
   @HttpCode(200)
   @EmployeeResourceRoute('evidence')
   @ApiOperation({ operationId: 'EmployeeResourceController_evidence_v1', summary: '限定单份资料检索或复核一条已批准的 AI 引用' })

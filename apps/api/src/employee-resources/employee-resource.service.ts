@@ -89,6 +89,7 @@ export class EmployeeResourceService {
   private async snapshot(workspaceId: string, auth: ResourceAuthority) {
     this.check(auth);
     const result = await this.prisma.withWorkspace(workspaceId, async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
       if (auth.kind === 'run') {
         const run = await loadEmployeeRunResult(tx, workspaceId, auth.target, auth.rows);
         if (!run) return notFound();

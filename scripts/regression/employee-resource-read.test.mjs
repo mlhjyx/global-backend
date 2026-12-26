@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import { after, before, mock, test } from 'node:test';
 import { AuthGuard } from '../../apps/api/dist/auth/auth.guard.js';
+import { RuntimeWorkAdmissionGuard } from '../../apps/api/dist/runtime/runtime-work-admission.guard.js';
 import { ScopesGuard } from '../../apps/api/dist/auth/scopes.guard.js';
 import { JwksTokenVerifier } from '../../apps/api/dist/auth/jwks-token-verifier.js';
 import { createRolesToScopesPolicy } from '../../apps/api/dist/auth/scopes.js';
@@ -27,6 +28,21 @@ import runs from '../../apps/api/dist/employee-resources/run-results.js';
 const require = createRequire(new URL('../../apps/api/package.json', import.meta.url));
 const { SignJWT, createLocalJWKSet, generateKeyPair, exportJWK } = require('jose');
 const { Reflector } = require('@nestjs/core');
+
+test('evidence queries are read-only even when worker admission is closed, ordinary writes still require it', () => {
+  const guard = new RuntimeWorkAdmissionGuard(
+    { current: () => ({ admitted: true }) },
+    { current: () => ({ status: 'not_ready', components: { worker: { status: 'unavailable' } } }) },
+    new Reflector(),
+  );
+  const context = handler => ({
+    getType: () => 'http', getHandler: () => handler, getClass: () => EmployeeResourceController,
+    switchToHttp: () => ({ getRequest: () => ({ method: 'POST', body: { readOnly: true } }) }),
+  });
+  assert.equal(guard.canActivate(context(EmployeeResourceController.prototype.evidence)), true);
+  assert.throws(() => guard.canActivate(context(function write() {})), err =>
+    err.getStatus?.() === 503 && err.getResponse().error.code === 'RUNTIME_ADMISSION_CLOSED');
+});
 const { RequestMethod, StreamableFile, NotFoundException } = require('@nestjs/common');
 const { GUARDS_METADATA, HEADERS_METADATA, METHOD_METADATA, PATH_METADATA } = require('@nestjs/common/constants');
 const { readEmployeeResourceConfig } = configModule;
@@ -376,6 +392,11 @@ function harness(t, v) {
   });
 
   const tx = {
+    $executeRaw: async (statement, ...args) => {
+      assert.equal(statement.join(''), 'SET TRANSACTION READ ONLY');
+      assert.equal(args.length, 0);
+      return 0;
+    },
     workspacePurgeReceipt: { findUnique: async () => state.purged ? { id: id(90) } : null },
     sellerDocument: { findFirst: async ({ where }) => {
       state.selection = where;
