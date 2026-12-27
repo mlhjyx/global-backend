@@ -268,6 +268,43 @@ for (const mutate of [
   mutate(Object.fromEntries(Object.entries(copy).map(([path,v]) => [path.slice(resourceBase.length),v])));
   throws(() => checkResourceContract(copy), /employee resource contract:/);
 }
+// System protection can only register and inspect the signed original run.
+function checkProtection(route) {
+  const same = (a, b) => check(isDeepStrictEqual(a, b), 'employee protection contract: unexpected public surface');
+  same(Object.keys(route).sort(), ['get', 'post']);
+  for (const verb of ['get', 'post']) {
+    const op = route[verb];
+    same(op.operationId, 'DiscoveryProtectionController_' + (verb === 'get' ? 'status' : 'register') + '_v1');
+    same(op['x-required-scopes'], ['acquisition:employee-protection']);
+    same(op.security, [{ bearer: [] }]);
+    same(op.parameters, [{ name: 'runId', in: 'path', required: true, schema: { format: 'uuid', type: 'string' } }]);
+    same(Object.hasOwn(op, 'requestBody'), false);
+    same(Object.keys(op.responses).sort(), ['200','400','401','403','404','409','503']);
+    for (const response of Object.values(op.responses)) {
+      same(response.headers['Cache-Control'].schema.enum, ['no-store', 'private, no-store']);
+    }
+    same(op.responses[200].content, { 'application/json': { schema: {
+      type: 'object', additionalProperties: false, required: ['data'], properties: {
+        data: { type: 'object', additionalProperties: false, required: ['state', 'inFlight'], properties: {
+          state: { type: 'string', enum: verb === 'get' ? ['REGISTERED', 'NOT_REGISTERED'] : ['REGISTERED'] },
+          inFlight: { type: 'string', enum: ['UNVERIFIED'] },
+        } },
+      },
+    } } });
+  }
+}
+const protectionRoute = paths['/api/v1/discovery-runs/{runId}/employee-protection'];
+checkProtection(protectionRoute);
+for (const mutate of [
+  x => { x.post['x-required-scopes'] = ['acquisition:write']; },
+  x => { x.get.requestBody = {}; },
+  x => { x.post.responses[200].content['application/json'].schema.properties.data.properties.inFlight.enum.push('STOPPED'); },
+]) {
+  const changed = structuredClone(protectionRoute);
+  mutate(changed);
+  throws(() => checkProtection(changed), /employee protection contract:/);
+}
+
 const doc = read('packages/contracts/INTEGRATION.md');
 for (const match of doc.matchAll(/`(GET|PATCH|POST|DELETE|PUT) (\/[\w{}./:-]+)(?:\?[^\x60]*)?`/g)) {
   if (/^\s*已退役/.test(doc.slice(match.index + match[0].length))) continue;

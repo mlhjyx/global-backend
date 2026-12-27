@@ -185,6 +185,10 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     'v4 将寻源 run 和启动事件同事务写入，返回 202 与 runId。有效键按顺序取小写 attemptId、taskRef.taskRunId。READY 首跑两者都省略时会分配随机键，EXECUTED 重跑须提供新的有效键。同一空间、计划、有效键与请求摘要返回原运行。回执丢失时用 execution-attempts 接口查询。',
   'GET /api/v1/query-plans/{planId}/execution-attempts/{attemptId}':
     '供 SaaS 核对已提交的 v4 寻源请求，需要 acquisition:admission:read。使用原请求的实际有效键和 SHA-256，读取签发空间内可绑定任务的受理记录。404 只反映查询时未见可用记录，可能与尚未提交的 POST 交错。查询不会受理或启动新寻源。',
+  'POST /api/v1/discovery-runs/{runId}/employee-protection':
+    '仅限专用系统身份。按原暂停、原确认、本人和该次受理登记停止意图，同一依据重复登记保持首次标记。不可用于人工代停或重发调查。',
+  'GET /api/v1/discovery-runs/{runId}/employee-protection':
+    '仅限专用系统身份按原号只读核对登记。未登记或未查到不代表未受理。已登记也不能证明工作流、子项或计量全部结束。',
   'POST /api/v1/discovery-runs/{runId}/cancel':
     '停止深挖：向 Temporal 发取消请求。已完成公司的结果保留，未完成公司标 skipped（下一次 run 会重新排队），run 以 CANCELLED 收尾。已结束的 run 幂等返回当前状态。',
   'GET /api/v1/icps/{icpId}/feedback':

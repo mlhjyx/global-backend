@@ -122,6 +122,7 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/employee-resource-read.test.mjs' ||
       path === 'scripts/regression/employee-run-results.test.mjs' ||
       path === 'scripts/regression/employee-confirmation-evidence.test.mjs' ||
+      path === 'scripts/regression/employee-discovery-protection.test.mjs' ||
       path === 'scripts/regression/employee-document-evidence.test.mjs') continue;
   if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');

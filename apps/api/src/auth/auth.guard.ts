@@ -14,6 +14,7 @@ import {
 import { TokenVerifier } from './token-verifier';
 import { OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
 import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './discovery-reconciler-identity';
+import { DISCOVERY_PROTECTION_ROLE, DISCOVERY_PROTECTION_ROUTE, bindDiscoveryProtectionRequest } from './discovery-protection';
 import { REQUIRED_SCOPES_METADATA } from './require-scopes.decorator';
 import { DISCOVERY_TASK_CLAIM_ROUTE } from './discovery-task-claim.decorator';
 import {
@@ -36,7 +37,8 @@ export class AuthGuard implements CanActivate {
     const req = context.switchToHttp().getRequest();
     const employeeRoute = Reflect.getMetadata(EMPLOYEE_LEAD_ROUTE, context.getHandler());
     const resourceRoute = Reflect.getMetadata(EMPLOYEE_RESOURCE_ROUTE, context.getHandler());
-    if (employeeRoute !== undefined || resourceRoute !== undefined) {
+    const protectionRoute = Reflect.getMetadata(DISCOVERY_PROTECTION_ROUTE, context.getHandler());
+    if (employeeRoute !== undefined || resourceRoute !== undefined || protectionRoute !== undefined) {
       context.switchToHttp().getResponse()?.setHeader?.('Cache-Control', 'private, no-store');
     }
     const header: string | undefined = req.headers['authorization'];
@@ -55,6 +57,15 @@ export class AuthGuard implements CanActivate {
       });
     }
     const verified = await this.verifier.verify(token);
+    const protector = verified.roles.includes(DISCOVERY_PROTECTION_ROLE);
+    let discoveryProtection;
+    if (protectionRoute !== undefined || protector || verified.discoveryProtection || verified.userId === DISCOVERY_PROTECTION_ROLE) {
+      if (!protector || verified.roles.length !== 1 || verified.userId !== DISCOVERY_PROTECTION_ROLE ||
+          !verified.discoveryProtection || protectionRoute === undefined) {
+        throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token cannot access this route' } });
+      }
+      discoveryProtection = bindDiscoveryProtectionRequest(verified.discoveryProtection, protectionRoute, req);
+    }
     const resourceRole = verified.roles.includes(EMPLOYEE_RESOURCE_ROLE);
     let employeeResourceRead;
     if (resourceRoute !== undefined || resourceRole || verified.employeeResourceRead) {
@@ -114,6 +125,7 @@ export class AuthGuard implements CanActivate {
       ...(verified.outreachOutcomeService ? { outreachOutcomeService: true } : {}),
       ...(verified.imageContactReview ? { imageContactReview: verified.imageContactReview } : {}),
       ...(verified.discoveryV3Task ? { discoveryV3Task: verified.discoveryV3Task } : {}),
+      ...(discoveryProtection ? { discoveryProtection } : {}),
       ...(employeeLeadRead ? { employeeLeadRead } : {}),
       ...(employeeResourceRead ? { employeeResourceRead } : {}),
     });

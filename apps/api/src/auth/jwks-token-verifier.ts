@@ -9,6 +9,7 @@ import { DISCOVERY_V3_JWT_CLAIM, parseDiscoveryV3TaskClaim } from './discovery-v
 import { RequestContext } from './request-context';
 import { isOutreachOutcomeServiceToken, OUTREACH_OUTCOME_ROLE } from './outreach-outcome-identity';
 import { DISCOVERY_RECONCILER_ROLE, isDiscoveryReconcilerToken } from './discovery-reconciler-identity';
+import { DISCOVERY_PROTECTION_ROLE, DISCOVERY_PROTECTION_TYPE, parseDiscoveryProtectionToken } from './discovery-protection';
 import { DNC_READER_ROLE, normalizeTokenRoles } from './scopes';
 import {
   normalizeSubjectClaim,
@@ -178,6 +179,13 @@ export class JwksTokenVerifier extends TokenVerifier {
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const tokenId = typeof payload.jti === 'string' && /^[0-9a-f-]{36}$/iu.test(payload.jti) ? payload.jti : undefined;
       // A partial or mixed employee credential must not fall through to generic roles.
+      if (userId === DISCOVERY_PROTECTION_ROLE || roles.includes(DISCOVERY_PROTECTION_ROLE) ||
+          payload.discoveryProtection !== undefined || protectedHeader.typ === DISCOVERY_PROTECTION_TYPE) {
+        const discoveryProtection = parseDiscoveryProtectionToken(
+          payload, protectedHeader, this.audience, this.wsClaim, this.rolesClaim,
+        );
+        return { userId, workspaceId, roles, tokenId, discoveryProtection };
+      }
       if (roles.includes(EMPLOYEE_RESOURCE_ROLE) || payload.employeeResourceRead !== undefined ||
           protectedHeader.typ === EMPLOYEE_RESOURCE_TYPE) {
         const employeeResourceRead = parseEmployeeResourceToken(

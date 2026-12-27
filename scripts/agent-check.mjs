@@ -124,6 +124,7 @@ function runChecks({ changed, base, head }) {
         'scripts/regression/employee-document-evidence.test.mjs',
       ]));
       add('employee-confirmation-evidence', run(process.execPath, ['--test', 'scripts/regression/employee-confirmation-evidence.test.mjs']));
+      add('employee-discovery-protection', run(process.execPath, ['--test', 'scripts/regression/employee-discovery-protection.test.mjs']));
     } else if (repository === 'gain-saas') {
       for (const [id, args] of [
         ['db-generate', ['--fail-if-no-match', '--filter', '@gain-saas/server', 'db:generate']],
