@@ -117,7 +117,9 @@ for (const path of paths) {
 }
 for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, p)))) {
   // Reviewed, deterministic regression cases are also run by CI and agent-check full.
-  if (path === 'scripts/regression/discovery-stop.test.mjs' || path === 'scripts/regression/document-signing.test.mjs' ||
+  if (path === 'scripts/regression/candidate-check.test.mjs' ||
+      path === 'scripts/regression/candidate-api-e2e.test.mjs' ||
+      path === 'scripts/regression/discovery-stop.test.mjs' || path === 'scripts/regression/document-signing.test.mjs' ||
       path === 'scripts/regression/employee-lead-read.test.mjs' ||
       path === 'scripts/regression/employee-resource-read.test.mjs' ||
       path === 'scripts/regression/employee-run-results.test.mjs' ||

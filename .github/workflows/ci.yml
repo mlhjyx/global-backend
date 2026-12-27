@@ -65,6 +65,8 @@ jobs:
             "$run_db" "$run_oci" "$run_temporal_go" >> "$GITHUB_OUTPUT"
 
   build:
+    outputs:
+      candidate_sha: ${{ steps.candidate.outputs.checked_sha }}
     name: API build and contracts
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -84,14 +86,12 @@ jobs:
       - name: Install (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
-      - name: Build contracts
-        run: pnpm --filter @global/contracts build
+      - name: Check candidate evidence and reject stale or incomplete test receipts
+        run: node --test scripts/regression/candidate-check.test.mjs
 
-      - name: Prisma generate
-        run: pnpm --filter @global/db generate
-
-      - name: Build API (including typecheck)
-        run: pnpm --filter @global/api build
+      - name: Build the candidate and verify the isolated journey
+        id: candidate
+        run: node scripts/candidate-check.mjs --ci
 
       - name: Verify source, dependency and contract declarations
         shell: bash
@@ -338,6 +338,25 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Reject failed or cancelled checks
-        if: cancelled() || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
+      - name: Require a verified candidate and all applicable checks
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          BUILD: ${{ needs.build.result }}
+          CHECKED_SHA: ${{ needs.build.outputs.candidate_sha }}
+          SCAN: ${{ needs.secret-scan.result }}
+          DB: ${{ needs.database.result }}
+          OCI: ${{ needs.oci.result }}
+          TEMPORAL: ${{ needs.temporal-go.result }}
+          RUN_DB: ${{ needs.scope.outputs.run_db }}
+          RUN_OCI: ${{ needs.scope.outputs.run_oci }}
+          RUN_TEMPORAL: ${{ needs.scope.outputs.run_temporal_go }}
+        run: |
+          set -euo pipefail
+          [[ "$SCOPE" == success && "$BUILD" == success && "$SCAN" == success ]]
+          [[ -n "$CHECKED_SHA" && "$CHECKED_SHA" == "$GITHUB_SHA" ]]
+          applicable() {
+            [[ "$1" == true && "$2" == success || "$1" == false && "$2" == skipped ]]
+          }
+          applicable "$RUN_DB" "$DB"
+          applicable "$RUN_OCI" "$OCI"
+          applicable "$RUN_TEMPORAL" "$TEMPORAL"
