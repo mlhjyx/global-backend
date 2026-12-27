@@ -59,6 +59,9 @@ async function fixture(directory, cleanup, signal) {
   }
   const docker = (args, extra, input, cancel) =>
     run('docker', ['--host', 'unix:///var/run/docker.sock', ...args], extra, input, 90_000, cancel);
+  // Missing images are a setup failure. Check before reserving any container
+  // names so cleanup only waits for creates that may actually have run.
+  await docker(['image', 'inspect', '--format', '{{.Id}}', postgresImage, redisImage]);
   const owner = randomUUID();
   const label = `gainos.candidate-api=${owner}`;
   const expected = new Map();

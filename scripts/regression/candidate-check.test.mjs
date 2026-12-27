@@ -15,7 +15,7 @@ const runner = { GITHUB_EVENT_NAME: 'pull_request', GITHUB_SHA: head, GITHUB_REF
 test('only non-runtime documentation can skip a candidate deployment', () => {
   assert.equal(classify(['README.md', 'docs/guide/intro.md']), 'documentation');
   for (const changed of [[], ['AGENTS.md'], ['docs/engineering/ai-workflow.md'], ['.agents/hooks.json'],
-    ['apps/web/README.md'], ['docs/build.js'], ['.github/workflows/ci.yml'], ['docs/guide.md', 'apps/api/index.ts'],
+    ['apps/web/README.md'], ['docs/build.js'], ['docs/policy.md'], ['docs/rules/merge.md'], ['docs/release-policy.md'], ['.github/workflows/ci.yml'], ['docs/guide.md', 'apps/api/index.ts'],
     ['docs/feature.md\napp.ts'], ['docs/skills/feature/SKILL.md'], ['pnpm-lock.yaml']]) {
     assert.equal(classify(changed), 'runtime');
   }
