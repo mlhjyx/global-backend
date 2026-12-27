@@ -33,6 +33,8 @@ type CommandInput = Partial<CustomerCommand> & {
   icpId?: string;
   rejudgeId?: string;
   website?: string;
+  sourceRunId?: string;
+  retryAt?: string;
   manufacturerNetworkExecution?: unknown;
 };
 
@@ -133,9 +135,11 @@ async function readCustomerCommandInWorkspace(
       input.companyId !== event.aggregateId ||
       event.payload.workspaceId !== workspaceId ||
       event.payload.companyId !== event.aggregateId ||
+      typeof event.payload.sourceRunId !== 'string' || event.payload.sourceRunId.trim() !== input.sourceRunId ||
       typeof event.payload.retryAt !== 'string' ||
       !Number.isFinite(Date.parse(event.payload.retryAt)) ||
-      (input.icpId !== undefined && input.icpId !== event.payload.icpId) ||
+      new Date(event.payload.retryAt).toISOString() !== input.retryAt ||
+      input.icpId !== event.payload.icpId ||
       !(await tx.canonicalCompany.findFirst({
         where: { id: event.aggregateId, workspaceId, status: { not: 'SUPPRESSED' } },
         select: { id: true },

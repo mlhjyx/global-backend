@@ -404,17 +404,16 @@ export class RouterModelGateway extends ModelGateway {
       }
       // 修复重试：schema 或任务硬门只共享这唯一一次调用，绝不形成开放循环。
       let repair: ModelResult<T>;
+      const firstProvenance = {
+        callCount: 1,
+        provider: first.provider,
+        model: first.model,
+        reportedModel: first.reportedModel,
+        modelResolutionSource: first.modelResolutionSource,
+        ...(first.webSearch !== undefined ? { webSearch: first.webSearch } : {}),
+      };
       if (runCtx.authorizeExternalAction) {
-        await this.assertExternalActionAuthorized(runCtx, signal, first.usage, {
-          callCount: 1,
-          provider: first.provider,
-          model: first.model,
-          reportedModel: first.reportedModel,
-          modelResolutionSource: first.modelResolutionSource,
-          ...(first.webSearch !== undefined
-            ? { webSearch: first.webSearch }
-            : {}),
-        });
+        await this.assertExternalActionAuthorized(runCtx, signal, first.usage, firstProvenance);
       }
       admitRepair?.(first);
       try {
@@ -435,7 +434,11 @@ export class RouterModelGateway extends ModelGateway {
           runCtx,
         ), Boolean(scopedInput.readSearchJudgeClues));
       } catch (err) {
-        if (err instanceof ExternalActionDeniedError) throw err;
+        if (err instanceof ExternalActionDeniedError) {
+          // A denied retry inside the repair transport has no access to the first answer.
+          if (!runCtx.authorizeExternalAction || err.usage || err.callCount !== 0) throw err;
+          throw new ExternalActionDeniedError(first.usage, { ...firstProvenance, cause: err });
+        }
         // A repair that answered unusably again is one bad item; a repair that
         // failed any other way (transport, network) has an unknown outcome.
         const RepairFailure = isRecoverableModelFailure(err)

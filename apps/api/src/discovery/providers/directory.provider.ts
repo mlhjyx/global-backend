@@ -246,7 +246,26 @@ const QUERY_RECEIPT_RESERVE_MS = 15_000;
 const MIN_EXTRACTION_WINDOW_MS = 10_000;
 type DirectorySkips = NonNullable<DiscoveryResult['directorySkips']>;
 type DeadlineCode = Exclude<DirectorySkipCode, 'DIRECTORY_LISTING_IRRELEVANT'>;
-type GroupWindow = { signal: AbortSignal; remainingMs: () => number };
+type GroupWindow = {
+  signal: AbortSignal;
+  remainingMs: () => number;
+  protection?: { isDenial: NonNullable<DiscoveryOptions['isEmployeeProtectionDenial']>; costCents: number };
+};
+
+/** A protected stop must not hide another worker's failed receipt or control decision. */
+function protectedDirectoryStop(
+  settled: readonly PromiseSettledResult<unknown>[], protection: GroupWindow['protection'],
+): PromiseRejectedResult | undefined {
+  if (!protection) return;
+  const rejected = settled.filter((item): item is PromiseRejectedResult => item.status === 'rejected');
+  const stop = rejected.find(item => protection.isDenial(item.reason));
+  if (!stop) return;
+  for (const { reason } of rejected) {
+    if (isDiscoveryCompanyReceiptForwardingFailure(reason) || isDiscoveryCompanyLineageInvalid(reason) ||
+        (isExecutionControlError(reason) && !protection.isDenial(reason))) throw reason;
+  }
+  return stop;
+}
 type PolicyCheck = NonNullable<DiscoveryOptions['sourcePolicyCheck']>;
 type IsBlockedDomain = ReturnType<typeof sourceDomainBlocklist>;
 const isProPakDomain = sourceDomainBlocklist(['propakasia.com']);
@@ -410,6 +429,17 @@ class SchemeBQueryBudget {
   }
 }
 
+// Kept per listing, including while its page generator is waiting for a retry.
+// Only the existing miners put normalized records and their collectors in these arrays.
+function listingProgress() {
+  return {
+    records: [] as MinedDirectoryRecord[],
+    collectors: [] as DiscoveryCompanyReceiptCollector[],
+    extractionCalls: [] as Array<Readonly<{ failureReason?: string }>>,
+    policyBlocked: false,
+  };
+}
+
 type MinedDirectoryListing = Readonly<{
   records: readonly MinedDirectoryRecord[];
   collectors: readonly DiscoveryCompanyReceiptCollector[];
@@ -538,6 +568,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     return { ...ctx, taskContractId };
   }
 
+  private withBroker(broker: ExecutionBroker): DirectoryDiscoveryProvider {
+    return Object.create(this, { deps: { value: { ...this.deps, broker } } }) as DirectoryDiscoveryProvider;
+  }
+
   async discoverCompanies(
     query: CompanyDiscoveryQuery,
     ctx: ExecutionContext,
@@ -565,11 +599,29 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       (opts?.remainingQueryMs?.() ?? Infinity) - QUERY_RECEIPT_RESERVE_MS));
     const end = Date.now() + budgetMs;
     const deadline = directoryDeadline(budgetMs, 'DIRECTORY_GROUP_TIMEOUT', ctx.signal);
+    const protection = opts?.isEmployeeProtectionDenial ? { isDenial: opts.isEmployeeProtectionDenial, costCents: 0 } : undefined;
+    const broker = this.deps.broker;
+    // Meter the original broker once per query. Replaying a probed page never invokes it again.
+    const provider = protection ? this.withBroker({
+      checkSourcePolicy: (...args) => broker.checkSourcePolicy(...args),
+      invoke: async <I, O>(tool: string, input: I, toolCtx: ToolContext) => {
+        const result = await broker.invoke<I, O>(tool, input, toolCtx);
+        if (Number.isSafeInteger(result.costCents) && result.costCents > 0) protection.costCents += result.costCents;
+        return result;
+      },
+    }) : this;
     try {
-      return await this.discoverWithinWindow(query, { ...ctx, signal: deadline.signal }, policyCheck, {
+      return await provider.discoverWithinWindow(query, { ...ctx, signal: deadline.signal }, policyCheck, {
         signal: deadline.signal,
         remainingMs: () => Math.max(0, end - Date.now()),
+        protection,
       }, opts);
+    } catch (error) {
+      // Listing discovery and probing can have returned charges but no mined companies yet.
+      if (!protection?.costCents || isDiscoveryCompanyReceiptForwardingFailure(error) ||
+          isDiscoveryCompanyLineageInvalid(error) || !protection.isDenial(error)) throw error;
+      ctx.signal?.throwIfAborted();
+      return { ...this.emptyResult([]), costCents: protection.costCents };
     } finally {
       deadline.close();
     }
@@ -670,27 +722,34 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const selection = selected.get(url);
       const useMixedProbe = mixedMode && !probe.failedUrls.has(url);
       const useCardProbe = !mixedMode && cardMode;
+      const progress = listingProgress();
       return {
-        url,
+        url, progress,
         // Card / mixed mining reads no page, so it never waits on a rate limit: it settles on its first step.
         // Under Scheme B mixed mode, any URL whose probe threw falls back cleanly to legacy replay mineListing.
         pages: useMixedProbe ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
           done: true, value: await this.mineMixedProbedListing(probe.listings.get(url), query, ctx, denied, skips, window,
-            isBlockedDomain, recordAttempt!, selection?.reviewedEntry, receiptCards, domainHealth, schemeBBudget!) }) }
+            isBlockedDomain, recordAttempt!, selection?.reviewedEntry, receiptCards, domainHealth, schemeBBudget!, progress) }) }
           : useCardProbe ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
           done: true, value: await this.mineProbedCards(probe.listings.get(url), query, ctx, denied, skips, window, isBlockedDomain,
-            recordAttempt!, selection?.reviewedEntry, receiptCards) }) }
+            recordAttempt!, selection?.reviewedEntry, receiptCards, progress) }) }
           : (probe?.replay ?? this).mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
             domainHealth, domainLock, b2bPageBudget, selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry,
-            opts?.directoryCrawlDelayMs, mixedMode ? false : cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached, mixedMode),
+            opts?.directoryCrawlDelayMs, mixedMode ? false : cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached, mixedMode, progress),
         result: undefined as MinedDirectoryListing | undefined,
       };
     });
     const pending = [...jobs];
+    let stop: PromiseRejectedResult | undefined;
     while (pending.length > 0) {
       const batch = takeDistinctDomainBatch(pending, CRAWL_CONCURRENCY);
       const settled = await Promise.allSettled(batch.map(({ pages }) => pages.next()));
+      stop = protectedDirectoryStop(settled, window.protection);
       for (const [index, s] of settled.entries()) {
+        if (s.status === 'rejected' && stop && window.protection!.isDenial(s.reason)) {
+          batch[index]!.result = batch[index]!.progress;
+          continue;
+        }
         if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
@@ -705,6 +764,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           pending.push(job);
         }
       }
+      if (stop) {
+        if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
+        // Do not start another batch. A deferred listing may already have completed earlier pages.
+        for (const job of pending) job.result = job.progress;
+        break;
+      }
     }
     if (probe && (!cardMode || mixedMode)) probe.settle();
     for (const { result } of jobs) {
@@ -717,6 +782,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     minedItems.sort((left, right) => Number(left.collector.directoryPilot) - Number(right.collector.directoryPilot));
     const deduped = dedupeDirectoryRecords(minedItems, cardMode).slice(0, query.limit);
     const records = deduped.map((item) => item.record);
+    const costCents = stop ? window.protection!.costCents : 0;
+    if (stop && !records.length && !costCents) throw stop.reason;
     const collectorIndexes = new Map<DiscoveryCompanyReceiptCollector, number[]>();
     let directoryPilotCount = 0;
     for (const receipt of pageReceipts ?? []) {
@@ -758,7 +825,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (!item.collector.cardTrace) throw new Error('DIRECTORY_CARD_TRACE_REQUIRED');
         return item.collector.cardTrace;
       }) } : {}),
-      costCents: 0,
+      costCents,
       ...(Object.keys(deferrals.requeued).length > 0 || deferrals.dropped > 0 ? { rateLimitDeferrals: deferrals } : {}),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
@@ -866,7 +933,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         'DIRECTORY_SEARCH_TIMEOUT', window.signal);
       try {
         const language = searchLanguageFor(query);
-        const results = await Promise.allSettled(searches.map(({ q, market }) => this.search(q, ctx, market?.language ?? language, searchDeadline.signal, skips, market)));
+        const results = await Promise.allSettled(searches.map(({ q, market }) => this.search(
+          q, ctx, market?.language ?? language, searchDeadline.signal, skips, market, window.protection,
+        )));
+        const stop = protectedDirectoryStop(results, window.protection);
+        if (stop) throw stop.reason;
         for (const result of results) {
           if (result.status === 'rejected') throw result.reason;
           for (const hit of result.value) tryAdd(hit.url, true, hit.title);
@@ -891,6 +962,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     signal: AbortSignal,
     skips: DirectorySkips,
     market?: SearchMarket,
+    protection?: GroupWindow['protection'],
   ): Promise<RankedSearchHit[]> {
     const toolCtx = { ...this.toolCtx(ctx, 'discovery.extract_list'), signal };
     const broker = this.deps.broker!;
@@ -920,6 +992,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       });
     }
     const settled = await Promise.allSettled(searches.map(({ invoke }) => awaitDirectoryIo(signal, invoke)));
+    const stop = protectedDirectoryStop(settled, protection);
+    if (stop) throw stop.reason;
     const buckets: SearchSourceBucket[] = [];
     for (const [index, result] of settled.entries()) {
       const source = searches[index]!.source;
@@ -963,10 +1037,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     replayedUrls?: ReadonlySet<string>,
     hasCachedReplay?: (url: string) => boolean,
     attachLegacyCardTrace = false,
+    progress = listingProgress(),
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
-    const out: MinedDirectoryRecord[] = [];
-    const collectors: DiscoveryCompanyReceiptCollector[] = [];
-    const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+    const { records: out, collectors, extractionCalls } = progress;
     let policyBlocked = false;
     let pageUrl: string | null = listUrl;
     const visited = new Set<string>();
@@ -1407,6 +1480,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     while (pending.length > 0) {
       const batch = takeDistinctDomainBatch(pending, CRAWL_CONCURRENCY);
       const settled = await Promise.allSettled(batch.map(({ pages }) => pages.next()));
+      const stop = protectedDirectoryStop(settled, window.protection);
+      if (stop) throw stop.reason;
       for (const [index, s] of settled.entries()) {
         // Same isolation as the mining loop: control and lineage failures stop the query,
         // anything else ends only this listing's probe (the flag-off path reads it again).
@@ -1476,7 +1551,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       mode,
       listings,
       failedUrls,
-      replay: Object.create(this, { deps: { value: { ...this.deps, broker: replayBroker } } }) as DirectoryDiscoveryProvider,
+      replay: this.withBroker(replayBroker),
       hasCached: (url: string) => cache.has(url),
       replayedUrls,
       recordAttempt: (url, reviewedEntry) => reuse.get(url)?.shift() ?? recordAttempt(url, reviewedEntry),
@@ -1775,10 +1850,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     denied: string[], skips: DirectorySkips, window: GroupWindow, isBlockedDomain: IsBlockedDomain,
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt, reviewedEntry?: string,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
+    progress = listingProgress(),
   ): Promise<MinedDirectoryListing> {
-    const out: MinedDirectoryRecord[] = [];
-    const collectors: DiscoveryCompanyReceiptCollector[] = [];
-    const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+    const { records: out, collectors, extractionCalls } = progress;
     denied.push(...probed?.denied ?? []);
     for (const [code, count] of Object.entries(probed?.skips ?? {}) as [DirectorySkipCode, number][]) {
       skips[code] = (skips[code] ?? 0) + count;
@@ -2015,10 +2089,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     receiptCards: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]> | undefined,
     domainHealth: SourceDomainHealthTracker,
     schemeBBudget: SchemeBQueryBudget,
+    progress = listingProgress(),
   ): Promise<MinedDirectoryListing> {
-    const out: MinedDirectoryRecord[] = [];
-    const collectors: DiscoveryCompanyReceiptCollector[] = [];
-    const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+    const { records: out, collectors, extractionCalls } = progress;
     denied.push(...probed?.denied ?? []);
     for (const [code, count] of Object.entries(probed?.skips ?? {}) as [DirectorySkipCode, number][]) {
       skips[code] = (skips[code] ?? 0) + count;
@@ -2228,15 +2301,19 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         waveIndexes.push(pos);
       }
       if (waveIndexes.length === 0) continue;
-      await Promise.all(
-        waveIndexes.map(async (pos) => {
-          const chunk = reservedChunks[pos]!;
-          const extracted = await schemeBBudget.withSlot(window.signal, () =>
-            this.extractDirectoryMembers(admittedPageUrl, verbatimPage, chunk.index, ctx, window),
-          );
-          chunkResults[pos] = extracted;
-        }),
-      );
+      const wave = waveIndexes.map(async (pos) => {
+        const chunk = reservedChunks[pos]!;
+        const extracted = await schemeBBudget.withSlot(window.signal, () =>
+          this.extractDirectoryMembers(admittedPageUrl, verbatimPage, chunk.index, ctx, window),
+        );
+        chunkResults[pos] = extracted;
+      });
+      try {
+        await Promise.all(wave);
+      } catch (error) {
+        if (window.protection?.isDenial(error)) protectedDirectoryStop(await Promise.allSettled(wave), window.protection);
+        throw error;
+      }
     }
 
     const chunkMembers: SchemeBChunkMember<DiscoveryCompanyReceiptCollector>[] = [];
