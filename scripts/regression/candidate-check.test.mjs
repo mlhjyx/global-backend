@@ -83,3 +83,11 @@ test('plan before building and distinguish a compiled artifact from a business r
   }
   assert.throws(() => executionPlan([], 'typo'));
 });
+
+test('machine-checked documentation and agent instructions are not prose-only changes', () => {
+  for (const path of ['docs/api/cooperation-intents.md', 'docs/metrics/metric-dictionary.md',
+    'docs/metrics/frame-registry.md', 'docs/governance/checks.md', 'docs/agent.md', 'docs/contracts/schema.md']) {
+    assert.equal(executionPlan([path], 'ci').scope, 'runtime', path);
+    assert.equal(executionPlan(['README.md', path], 'full').journey, true, path);
+  }
+});
