@@ -1487,6 +1487,8 @@ model SignalIngest {
 
 /// 一次发现执行（对应一个 READY 的查询计划）。
 model DiscoveryRun {
+  /// Internal binding of the first verified employee pause to this exact run. No ordinary read projection.
+  employeeProtectionSha256       String?   @map("employee_protection_sha256") @db.VarChar(64) @ignore
   confirmation DiscoveryPlanConfirmation? @relation(fields: [workspaceId, planId, icpId, confirmationId], references: [workspaceId, planId, icpId, id], onDelete: Restrict, onUpdate: Restrict, map: "run_confirmation_fk")
   manufacturerNetworkProbes ManufacturerNetworkProbe[]
 

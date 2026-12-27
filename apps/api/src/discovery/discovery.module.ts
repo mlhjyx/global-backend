@@ -3,6 +3,7 @@ import { DiscoveryService } from './discovery.service';
 import { ContactEnrichmentService, CONTACT_ENRICHMENT_SAFETY_EXECUTOR } from './enrich-contacts.service';
 import { DiscoveryController } from './discovery.controller';
 import { DiscoveryAdmissionController, setDiscoveryAdmissionNoStore } from './discovery-admission.controller';
+import { DiscoveryProtectionController } from './discovery-protection.controller';
 import { StreamingProgressController } from './streaming/streaming-progress.controller';
 import { RunResultViewController } from './run-result-view.controller';
 import { JudgmentReviewController } from './judgment/judgment-review.controller';
@@ -22,7 +23,7 @@ const CONTACT_ENRICHMENT_SAFETY_COMPOSITION = Symbol('CONTACT_ENRICHMENT_SAFETY_
 export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
 
 @Module({
-  controllers: [DiscoveryController, DiscoveryAdmissionController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
+  controllers: [DiscoveryController, DiscoveryAdmissionController, DiscoveryProtectionController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
   providers: [
     {
       provide: CONTACT_ENRICHMENT_SAFETY_COMPOSITION,
@@ -87,7 +88,7 @@ export class DiscoveryModule implements NestModule, OnModuleDestroy {
   ) {}
 
   configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(setDiscoveryAdmissionNoStore).forRoutes(DiscoveryAdmissionController);
+    consumer.apply(setDiscoveryAdmissionNoStore).forRoutes(DiscoveryAdmissionController, DiscoveryProtectionController);
   }
 
   async onModuleDestroy(): Promise<void> {

@@ -149,3 +149,18 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 - 管理员沿用单一 `saas-admin` 角色，令牌不得带 `imageContactReview`，否则返回 401。个人邮箱复核要求 `personal-data:read` 或 `contact-discovery:read`，公布号码要求 `contact-discovery:read`。当前成员只能复核公司渠道。普通 `saas-member` 令牌不能直接写。SaaS 后端在当前空间查活跃成员及线索分配，必须是 `resolveMemberLeadAssignment(..., { leadId }).assigned`，不能以未分配线索也允许读的 `canAccessLead` 替代。每次操作重新检查，禁止转发浏览器提交的角色、负责人或授权对象。不可把管理员凭据用于成员操作，不新增个人数据读取权限。
 - 成员请求沿用现有签发方、受众、工作空间和用户身份，使用单一 `saas-member` 角色、RS256、整数 `iat` 和 `exp`、不超过 60 秒有效期。签名内的 `imageContactReview` 是扁平对象，含 `ownerUserId`（必须等于 `sub`）、`leadId` 和请求体的五个同名字段 `targetId`、`kind`、`expectedStatus`、`decision`、`basis`。不得与其他专用声明混用，不得返回浏览器或缓存。引擎校验签名、授权对象、路由及当前数据库归属。签发后到请求完成期间的分配变化无法由引擎独立查询，令牌应随签随用。
 - 刷新详情和线索包读取结果。接口不返回邮箱或号码，不触发付费验真、消息发送或批量重新评分。操作人、时间、依据和前后状态随业务更新在同一事务记入 `image_contact.manual_review` 证据，个人邮箱同时追加 operator 验证事件。
+
+## 员工暂停后的原单保护
+
+仅限已核实的受管手动调查。SaaS 从已提交的暂停决定、当前企业的原任职、确认和首次分配记录取得依据。引擎核对指定运行上冻结的原确认和当时的发起人，不使用计划的最新确认。没有已核受理记录时，保留原尝试号走现有查回。不得用此次请求新建调查、为历史确认补证或取消同一画像的其他业务。
+
+| 服务调用 | 语义 |
+| --- | --- |
+| `POST /discovery-runs/{runId}/employee-protection` | 按原单登记。成功为 200，`state=REGISTERED`。同样依据重放保留首次停止时间。另一决定或矛盾回执冲突时不覆盖 |
+| `GET /discovery-runs/{runId}/employee-protection` | 同一原单只读核实。200 可返回 `REGISTERED` 或 `NOT_REGISTERED`，不改变原有状态 |
+
+两项仅允许 `saas-discovery-protector` 专用身份和 `acquisition:employee-protection` 单一作用域。请求只包含该次操作对应的短期凭据和路径中的原运行号。禁止查询参数和业务正文。签名的 `discoveryProtection` v1 声明绑定 register 或 status、原暂停请求和序号、目标任职、原发起人、原确认尝试和内部引用、原确认、计划、画像、任务、任务运行、执行尝试、摘要和引擎运行。现有只读查回服务和人员身份均无此用途。没有正式角色映射时不开放。
+
+响应只含 `data.state` 和 `data.inFlight`。后者固定为 `UNVERIFIED`。登记与原有停止时间在单笔数据库事务中处理。登记不等待外部工作流，不证明父子项已结束或费用结清。404 不代表未执行，409 保留冲突，503、连接中断或回包丢失应重新按同一原单读回，不换号重发业务。写入仍执行现有运行准入检查。
+
+先部署增量迁移和兼容引擎，再更新固定客户端。正式用途映射与业务启用独立审批。回退时先停新调用，保留已登记的内部摘要、原单与首次停止标记。字段随原运行清理，无独立回填。
