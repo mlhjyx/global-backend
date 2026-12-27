@@ -25,7 +25,7 @@ import {
  * 把每条投递结果经服务令牌回写引擎，驱动四态状态机与抑制：
  *
  *  - `hard_bounce`（5xx/无效邮箱）→ INVALID（清 catch-all）+ suppression(email, bounce, PREFERENCE)；
- *  - `soft_bounce` ×3（同一地址累计）→ UNKNOWN + `next_reverify_at=+24h`（§2.3.6.6 明定，
+ *  - `soft_bounce` ×3（同一邮箱点自最近一次复验成功后累计）→ UNKNOWN + `next_reverify_at=+24h`（§2.3.6.6 明定，
  *    此处显式降级——软退是地址侧的负向事实，覆盖状态机「VALID 遇 unknown 不降级」的重试语义）；
  *  - `complaint` → 状态不变、confidence 归 0、新证据行 allowedActions 去 outreach +
  *    suppression(email, complaint, LEGAL)。
@@ -135,6 +135,13 @@ export class ContactBounceService {
       input.event === 'hard_bounce' && isGlobalHardBounceSmtpCode(input.smtpCode);
     const outcome = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<ContactBounceOutcome> => {
       const suppressionLock = input.event === 'soft_bounce' ? null : await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      if (input.event === 'soft_bounce') {
+        // 串行化同一邮箱的计数与降级，避免并发回写各自只看见两次退信。
+        await tx.$queryRaw`
+          SELECT id FROM public.contact_point
+          WHERE workspace_id = ${workspaceId}::uuid AND id = ${pointId}::uuid
+          FOR NO KEY UPDATE`;
+      }
       const point = await tx.contactPoint.findUnique({
         where: { id: pointId, workspaceId },
         select: {
@@ -160,7 +167,10 @@ export class ContactBounceService {
 
       const requestHash = buildVerificationRequestHash(pointId, PROVIDER_KEY, messageId);
       const detail = `bounce_event:${input.event}${input.smtpCode ? `:${input.smtpCode}` : ''}`;
+      // 迟到的软退信按实际发生时间归档，避免计入复验后的新周期。
+      const softAt = occurredAt < attemptedAt ? occurredAt : attemptedAt;
       const event = await recordContactPointVerificationEvent(tx, {
+        ...(input.event === 'soft_bounce' ? { createdAt: softAt } : {}),
         workspaceId,
         contactPointId: pointId,
         providerKey: PROVIDER_KEY,
@@ -254,23 +264,48 @@ export class ContactBounceService {
         resultingConfidence = columns.confidence;
         action = 'invalidated';
       } else if (input.event === 'soft_bounce') {
-        const priorSoftBounces = await tx.fieldEvidence.count({
+        // 旧投递证据只关联联系人。使用按邮箱点去重的验证事件账（已包含本次事件）。
+        // VALID 连续复验不更新 validSince；失败尝试也会更新 verifiedAt，不能据此清零。
+        // 同一轮的供应商单步结果可能与最终裁决不同。只采用复验终态或明确的人工/导入确认。
+        const lastResolved = await tx.contactPointVerificationEvent.findFirst({
           where: {
-            entityType: 'contact',
-            entityId: point.contactId,
-            field: 'email.delivery',
-            providerKey: PROVIDER_KEY,
-            value: { path: ['event'], equals: 'soft_bounce' },
+            workspaceId,
+            contactPointId: pointId,
+            providerKey: { not: PROVIDER_KEY },
+            OR: [
+              { detail: { contains: ';resolved=VALID/' } },
+              { detail: { contains: ';resolved=CATCH_ALL_RISKY/' } },
+              { method: { in: ['operator', 'import'] }, verdict: 'valid' },
+            ],
           },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
         });
-        if (priorSoftBounces + 1 >= CONTACT_BOUNCE_SOFT_THRESHOLD) {
+        const since = lastResolved && (!point.validSince || lastResolved.createdAt > point.validSince)
+          ? lastResolved.createdAt : point.validSince;
+        const softBounces = current === 'INVALID' || (since && softAt <= since)
+          ? 0
+          : await tx.contactPointVerificationEvent.count({
+              where: {
+                workspaceId,
+                contactPointId: pointId,
+                providerKey: PROVIDER_KEY,
+                verdict: 'unknown',
+                OR: [
+                  { detail: 'bounce_event:soft_bounce' },
+                  { detail: { startsWith: 'bounce_event:soft_bounce:' } },
+                ],
+                ...(since ? { createdAt: { gt: since } } : {}),
+              },
+            });
+        if (softBounces >= CONTACT_BOUNCE_SOFT_THRESHOLD) {
           // §2.3.6.6：软退 ×3 → UNKNOWN（显式降级，覆盖状态机的 VALID 保留语义）+ 24h 重验。
-          resultingState = current === 'INVALID' ? 'INVALID' : 'UNKNOWN';
-          resultingConfidence = current === 'INVALID' ? 0 : Math.max(0, confidenceForState('UNKNOWN') - 10);
+          resultingState = 'UNKNOWN';
+          resultingConfidence = Math.max(0, confidenceForState('UNKNOWN') - 10);
           await setEmailPointState(tx, {
             pointId,
             state: resultingState,
-            status: resultingState === 'INVALID' ? 'INVALID' : 'UNVERIFIED',
+            status: 'UNVERIFIED',
             validSince: null,
             verifiedAt: attemptedAt,
             nextReverifyAt: new Date(attemptedAt.getTime() + 24 * 3_600_000),

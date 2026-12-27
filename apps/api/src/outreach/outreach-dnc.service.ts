@@ -353,34 +353,58 @@ export function findSuppressedDomain<Row extends WorkspaceSuppressionFact>(
   });
 }
 
-/** Match only tenant-owned contact points and company channels. Review holds are reversible. */
-async function sanctionsHeldEmails(tx: Prisma.TransactionClient, workspaceId: string, emails: readonly string[]) {
+type EmailCompany = { name: string; domain: string | null; status: string };
+
+/** Company channels can block an address, but never establish a named recipient binding. */
+async function emailCompanyFacts(tx: Prisma.TransactionClient, workspaceId: string, emails: readonly string[]) {
+  const sanctionsHeld = new Set<string>();
+  const channelCompanies = new Map<string, EmailCompany[]>();
+  if (!emails.length) return { sanctionsHeld, channelCompanies };
   const ciphertextToEmail = new Map<string, string>();
   for (const email of emails) {
     for (const ciphertext of encryptPiiCandidates(email, { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE })) {
       ciphertextToEmail.set(ciphertext, email);
     }
   }
-  const rows = await tx.$queryRaw<{ value: string; named: boolean }[]>`
+  const rows = await tx.$queryRaw<Array<{
+    value: string; named: boolean; held: boolean;
+    name: string | null; domain: string | null; status: string | null;
+  }>>`
     WITH held_buyers AS (
       SELECT canonical_company_id FROM sanctions_screening_result
       WHERE workspace_id = ${workspaceId}::uuid AND status = 'potential_match'
         AND review_state <> 'cleared_false_positive'
     )
-    SELECT cp.value, true AS named
+    SELECT cp.value, true AS named, true AS held,
+           NULL::text AS name, NULL::text AS domain, NULL::text AS status
     FROM contact_point cp
     JOIN canonical_contact cc ON cc.id = cp.contact_id AND cc.workspace_id = cp.workspace_id
     JOIN held_buyers hb ON hb.canonical_company_id = cc.company_id
     WHERE cp.workspace_id = ${workspaceId}::uuid AND cp.type = 'email'
       AND cp.value IN (${Prisma.join([...ciphertextToEmail.keys()])})
     UNION
-    SELECT ch.value, false AS named
+    SELECT ch.value, false AS named, hb.canonical_company_id IS NOT NULL AS held,
+           co.name, co.domain, co.status
     FROM company_contact_channel ch
-    JOIN held_buyers hb ON hb.canonical_company_id = ch.company_id
+    LEFT JOIN canonical_company co ON co.id = ch.company_id AND co.workspace_id = ch.workspace_id
+    LEFT JOIN held_buyers hb ON hb.canonical_company_id = ch.company_id
     WHERE ch.workspace_id = ${workspaceId}::uuid AND ch.channel = 'email'
-      AND ch.value IN (${Prisma.join(emails)})
+      AND regexp_replace(
+        translate(btrim(ch.value, ${EMAIL_TRIM_CHARACTERS}), 'ABCDEFGHIJKLMNOPQRSTUVWXYZK', 'abcdefghijklmnopqrstuvwxyzk'),
+        '@(www[.])+', '@'
+      ) IN (${Prisma.join(emails)})
   `;
-  return new Set(rows.map(({ value, named }) => named ? ciphertextToEmail.get(value) : value));
+  for (const row of rows) {
+    const email = row.named ? ciphertextToEmail.get(row.value) : canonicalizeSuppressionValue('email', row.value);
+    if (!email) continue;
+    if (row.held) sanctionsHeld.add(email);
+    if (!row.named && row.name !== null && row.status !== null) {
+      const companies = channelCompanies.get(email) ?? [];
+      companies.push({ name: row.name, domain: row.domain, status: row.status });
+      channelCompanies.set(email, companies);
+    }
+  }
+  return { sanctionsHeld, channelCompanies };
 }
 
 /**
@@ -561,7 +585,7 @@ export class OutreachDncService {
       if (values.length) orClauses.push({ type, value: { in: values } });
     }
 
-    const [tenantRows, sanctionsHeld, globalRows] = await Promise.all([
+    const [tenantRows, { sanctionsHeld, channelCompanies }, globalRows] = await Promise.all([
       tx.suppressionRecord.findMany({
         where: { workspaceId, revokedAt: null, OR: orClauses },
         select: {
@@ -573,7 +597,7 @@ export class OutreachDncService {
           },
         },
       }),
-      emails.length ? sanctionsHeldEmails(tx, workspaceId, emails) : new Set<string>(),
+      emailCompanyFacts(tx, workspaceId, emails),
       emails.length ? tx.outreachGlobalSuppression.findMany({
         where: {
           emailHash: { in: [...new Set([...hashesByEmail.values()].flat())] },
@@ -633,10 +657,14 @@ export class OutreachDncService {
       let independentRecipientRestriction = false;
       if (type === 'email') {
         const owner = owners.get(value);
-        if (findSuppressedDomain(domainRules, value.split('@')[1]) || findSuppressedDomain(domainRules, owner?.company.domain)) {
+        const linked = channelCompanies.get(value) ?? [];
+        const companies = owner ? [owner.company, ...linked] : linked;
+        if (findSuppressedDomain(domainRules, value.split('@')[1]) ||
+            companies.some(company => findSuppressedDomain(domainRules, company.domain))) {
           policyReasons.add('domain_suppressed');
         }
-        if (owner && (owner.company.status === 'SUPPRESSED' || companyMatchesSuppression(companyRules, owner.company))) {
+        if (companies.some(company =>
+          company.status === 'SUPPRESSED' || companyMatchesSuppression(companyRules, company))) {
           policyReasons.add('company_suppressed');
         }
         if (sanctionsHeld.has(value)) policyReasons.add('sanctions_hold');
@@ -703,7 +731,7 @@ export class OutreachDncService {
         },
       } },
     } satisfies Prisma.ContactPointSelect;
-    type Owner = { company: { name: string; domain: string | null; status: string }; emails: string[] };
+    type Owner = { company: EmailCompany; emails: string[] };
     const owners = new Map<string, Owner>();
     const unverified = new Set<string>();
     if (!emails.length) return { owners, unverified, bindingVerified: false };

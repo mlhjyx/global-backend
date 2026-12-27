@@ -206,7 +206,17 @@ export class ContactEligibilityService {
       const pending = isPendingImageContact({ pageLocation: row.page_location, status: row.status, verificationState: row.verification_state });
       const state = row.verification_state as EmailVerificationState;
       const existing = strongest.get(email);
-      if (!existing || STATE_RANK[state] > STATE_RANK[existing.state]) {
+      // 同态冲突不能由数据库扫描次序决定能否发信。待复核优先保留，
+      // 同级通配邮箱取更保守的有效分数，最后按稳定 ID 决定。显式绑定已在上方过滤。
+      const riskScore = (score: number | null) =>
+        state === 'CATCH_ALL_RISKY' ? score ?? confidenceForState(state) : 0;
+      const preferTie = existing && state === existing.state && (
+        pending !== existing.pending ? pending :
+          riskScore(row.confidence) !== riskScore(existing.score)
+            ? riskScore(row.confidence) < riskScore(existing.score)
+            : row.id < existing.contactPointId
+      );
+      if (!existing || STATE_RANK[state] > STATE_RANK[existing.state] || preferTie) {
         strongest.set(email, {
           state,
           pending,
