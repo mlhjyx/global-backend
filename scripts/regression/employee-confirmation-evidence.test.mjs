@@ -5,9 +5,10 @@ import { ConfirmScopeDto } from '../../apps/api/dist/icp/dto/qualification.dto.j
 import { previewConfirmation, readConfirmation, recordConfirmation } from '../../apps/api/dist/discovery/plan-confirmation.js';
 import { checkAdmission, SignedDiscoveryAdmissionAuthority } from '../../apps/api/dist/discovery/plan-admission.js';
 import { DiscoveryService } from '../../apps/api/dist/discovery/discovery.service.js';
+import { DiscoveryController } from '../../apps/api/dist/discovery/discovery.controller.js';
 import { discoveryExecutionDigest } from '../../apps/api/dist/discovery/discovery-execution-metadata.js';
 
-// Use the real DTO, confirmation, scope hashes, managed authority, admission and dispatch.
+// Use the real controller, DTO, confirmation, scope hashes, managed authority, admission and dispatch.
 // Only the transaction, source inventory and authenticated context are synthetic.
 const require = createRequire(new URL('../../apps/api/package.json', import.meta.url));
 const { ValidationPipe } = require('@nestjs/common');
@@ -18,6 +19,7 @@ const taskRef = { taskId: id(9), taskRunId: id(10) };
 const actor = { workspaceId, userId, roles: ['saas-member'],
   scopes: ['acquisition:read', 'acquisition:review', 'acquisition:write'] };
 const denied = code => error => error.getResponse?.().error?.code === code;
+const forbidden = error => error.getStatus?.() === 403 && denied('FORBIDDEN')(error);
 function noEvidence(value) {
   const text = JSON.stringify(value);
   assert.doesNotMatch(text, /employeeEvidenceRef|employeeConfirmationEvidence/);
@@ -35,7 +37,7 @@ function fixture() {
     company: { id: companyId, workspaceId, name: 'Synthetic seller', version: 1, industry: null, summary: null },
     targetMarkets: ['IT'], companyAttributes: {}, roles: [], rules: [], exclusions: null, triggerSignals: null };
   const authority = new SignedDiscoveryAdmissionAuthority(workspaceId);
-  const rows = [], runs = [], commands = [];
+  const rows = [], runs = [], commands = [], rejections = [];
   const tx = {
     $executeRaw: async sql => assert.match(sql.join(' '), /SET TRANSACTION READ ONLY/),
     $queryRaw: async sql => {
@@ -81,7 +83,10 @@ function fixture() {
         return row;
       },
     },
-    discoveryAdmissionRejection: { findFirst: async () => null },
+    discoveryAdmissionRejection: {
+      findFirst: async ({ where }) => rejections.find(row => row.attemptId === where.attemptId) ?? null,
+      create: async ({ data }) => rejections.push(data),
+    },
     discoveryRun: {
       findFirst: async ({ where }) => runs.find(run => run.executionAttemptId === where.executionAttemptId) ?? null,
       create: async ({ data }) => {
@@ -96,6 +101,7 @@ function fixture() {
     assert.equal(workspace, workspaceId);
     return fn(tx);
   } }, providers, undefined, authority);
+  const controller = new DiscoveryController(service);
   const record = (input, ctx = actor) => recordConfirmation(tx, ctx, planId, input, providers);
   const preview = () => previewConfirmation(tx, actor, planId, providers);
   async function confirm(ref) {
@@ -112,12 +118,13 @@ function fixture() {
     const claim = { workspaceId, planId, expectedIcpId: icpId, confirmationId, ...taskRef, attemptId, requestSha256 };
     const ctx = { ...actor, userId: requestedBy, discoveryV3Task: { ...claim, admissionMode: 'read-only' } };
     const dispatch = { ...ctx, discoveryV3Task: { ...claim, admissionMode: 'dispatch', dispatchNotAfter: '2026-01-02T00:00:30Z' } };
+    const body = { confirmationId, attemptId, taskRef };
     return { binding, ctx, dispatch,
-      preview: (as = ctx) => service.previewExecution(as, planId, confirmationId, attemptId, taskRef),
-      execute: (as = dispatch) => service.executePlan(as, planId, taskRef, attemptId, undefined, confirmationId),
+      preview: async (version, as = ctx) => (await controller.previewExecution(as, planId, body, version)).data,
+      execute: async (ref, as = dispatch) => (await controller.execute(as, planId, body, ref)).data,
     };
   }
-  return { tx, plan, providers, authority, rows, runs, commands, record, confirm, preview, managed };
+  return { tx, plan, providers, authority, rows, runs, commands, rejections, record, confirm, preview, managed };
 }
 
 test('confirmation DTO accepts an omitted reference or UUIDv4 only, and ignores untrusted evidence fields', async () => {
@@ -168,22 +175,45 @@ test('replay cannot add evidence to a historical confirmation, including v1', as
   }
 });
 
+for (const [label, version] of [['missing', undefined], ['unsupported', '2'], ['repeated', '1, 1'], ['array', ['1']]]) {
+  test(`a new evidence preview rejects a ${label} version`, async () => {
+    const f = fixture();
+    await f.confirm(reference);
+    await assert.rejects(f.managed().preview(version), forbidden);
+    assert.equal(f.runs.length + f.commands.length + f.rejections.length, 0);
+  });
+}
+
+for (const [label, ref] of [['missing', undefined], ['different', id(54)], ['case-changed', reference.toUpperCase()],
+  ['repeated', `${reference}, ${reference}`], ['array', [reference]]]) {
+  test(`a new managed dispatch rejects a ${label} reference without consuming the attempt`, async () => {
+    const f = fixture();
+    const { row } = await f.confirm(reference);
+    const { execute } = f.managed();
+    await assert.rejects(execute(ref), forbidden);
+    assert.equal(f.runs.length + f.commands.length + f.rejections.length, 0);
+    assert.equal((await execute(reference)).confirmationId, row.id);
+    assert.equal(f.runs.length, 1);
+    assert.equal(f.commands.length, 1);
+  });
+}
+
 test('only a fresh verified preview projects five fields from the same checked confirmation', async () => {
   const f = fixture();
   for (const ref of [reference, id(43)]) {
     const { input, row } = await f.confirm(ref);
     const { employeeEvidenceRef, ...original } = input;
     const { preview, ctx, dispatch } = f.managed();
-    assert.deepEqual(await preview(), { confirmationId: row.id, queryCount: 1, sourceDegradations: [],
+    assert.deepEqual(await preview('1'), { confirmationId: row.id, queryCount: 1, sourceDegradations: [],
       employeeConfirmationEvidence: { reference: employeeEvidenceRef, ...original } });
-    await assert.rejects(preview(actor), denied('FORBIDDEN'));
-    await assert.rejects(preview(dispatch), denied('FORBIDDEN'));
-    await assert.rejects(preview({ ...ctx, scopes: ['acquisition:read'] }), denied('FORBIDDEN'));
-    await assert.rejects(preview({ ...ctx, discoveryV3Task: { ...ctx.discoveryV3Task, expectedIcpId: id(44) } }), denied('FORBIDDEN'));
+    await assert.rejects(preview('1', actor), forbidden);
+    await assert.rejects(preview('1', dispatch), forbidden);
+    await assert.rejects(preview('1', { ...ctx, scopes: ['acquisition:read'] }), forbidden);
+    await assert.rejects(preview('1', { ...ctx, discoveryV3Task: { ...ctx.discoveryV3Task, expectedIcpId: id(44) } }), forbidden);
   }
-  await assert.rejects(f.managed(userId, f.rows[0].id).preview(), denied('CONFIRMATION_STALE'));
+  await assert.rejects(f.managed(userId, f.rows[0].id).preview('1'), denied('CONFIRMATION_STALE'));
   f.plan.estimatedVolume = 12;
-  await assert.rejects(f.managed().preview(), denied('PLAN_SCOPE_CHANGED'));
+  await assert.rejects(f.managed().preview('1'), denied('PLAN_SCOPE_CHANGED'));
   assert.equal(f.runs.length + f.commands.length, 0);
 });
 
@@ -191,11 +221,11 @@ test('a reference requires both the signed actor and the request owner to be the
   const f = fixture();
   await f.confirm(reference);
   const other = f.managed(id(45));
-  await assert.rejects(other.preview(), denied('FORBIDDEN'));
-  await assert.rejects(other.execute(), denied('FORBIDDEN'));
+  await assert.rejects(other.preview('1'), forbidden);
+  await assert.rejects(other.execute(reference), forbidden);
   const own = f.managed();
   for (const [ctx, binding] of [[other.ctx, own.binding], [own.ctx, other.binding]]) {
-    await assert.rejects(checkAdmission(f.tx, ctx, f.plan, binding, f.providers, f.authority, true), denied('FORBIDDEN'));
+    await assert.rejects(checkAdmission(f.tx, ctx, f.plan, binding, f.providers, f.authority, true, '1'), forbidden);
   }
   assert.equal(f.runs.length + f.commands.length, 0);
 });
@@ -208,9 +238,9 @@ test('the reference itself authorizes neither confirmation nor dispatch', async 
   assert.equal(f.rows.length, 0);
   await f.record(input);
   const { execute, ctx, dispatch } = f.managed();
-  await assert.rejects(execute(actor), denied('FORBIDDEN'));
-  await assert.rejects(execute(ctx), denied('FORBIDDEN'));
-  await assert.rejects(execute({ ...dispatch, scopes: ['acquisition:read'] }), denied('FORBIDDEN'));
+  await assert.rejects(execute(reference, actor), forbidden);
+  await assert.rejects(execute(reference, ctx), forbidden);
+  await assert.rejects(execute(reference, { ...dispatch, scopes: ['acquisition:read'] }), forbidden);
   assert.equal(f.runs.length + f.commands.length, 0);
 });
 
@@ -220,7 +250,13 @@ test('reconfirmation without evidence never inherits an earlier reference or cha
   const { row } = await f.confirm();
   const other = f.managed(id(46));
   assert.deepEqual(await other.preview(), { confirmationId: row.id, queryCount: 1, sourceDegradations: [] });
-  const run = await other.execute();
+  assert.deepEqual(await other.preview('1'), await other.preview());
+  await assert.rejects(other.execute(reference), forbidden);
+  assert.equal(row.employeeEvidenceRef, null);
+  assert.equal(f.runs.length + f.commands.length + f.rejections.length, 0);
+  const receipt = await other.execute();
+  const [run] = f.runs;
+  assert.deepEqual(receipt, { runId: run.id, confirmationId: row.id, status: run.status });
   assert.equal(run.confirmationId, row.id);
   assert.equal(run.executionRequestedBy, id(46));
   noEvidence(run);
@@ -231,14 +267,18 @@ test('accepted attempts retain their old responses and command without rereading
   const f = fixture();
   const { row } = await f.confirm(reference);
   const { execute, preview, binding } = f.managed();
-  const run = await execute();
+  const receipt = await execute(reference);
+  const [run] = f.runs;
+  assert.deepEqual(receipt, { runId: run.id, confirmationId: row.id, status: run.status });
   assert.equal(run.executionRequestSha256, binding.requestSha256);
   assert.equal(run.icpSnapshot.executionScopeDigest, row.executionScopeDigest);
   noEvidence(run);
   noEvidence(f.commands);
   f.tx.discoveryPlanConfirmation.findFirst = () => assert.fail('a prior run must not re-enter admission');
   assert.deepEqual(await preview(), { confirmationId: row.id, runId: run.id, status: run.status });
-  assert.deepEqual(await execute(), run);
+  assert.deepEqual(await execute(), receipt);
+  assert.deepEqual(await execute(id(55)), receipt);
+  await assert.rejects(f.managed(id(48)).execute(reference), denied('DISCOVERY_ATTEMPT_REQUEST_CONFLICT'));
   assert.equal(f.runs.length, 1);
   assert.equal(f.commands.length, 1);
 });
@@ -246,11 +286,15 @@ test('accepted attempts retain their old responses and command without rereading
 test('previously rejected attempts retain the rejection and never fetch current evidence', async () => {
   const f = fixture();
   await f.confirm(reference);
-  const { execute, preview, binding } = f.managed();
-  f.tx.discoveryAdmissionRejection.findFirst = async () => ({ ...binding, code: 'PLAN_SCOPE_CHANGED', details: {} });
+  const { execute, preview } = f.managed();
+  f.plan.estimatedVolume = 12;
+  await assert.rejects(execute(reference), denied('PLAN_SCOPE_CHANGED'));
+  assert.equal(f.rejections.length, 1);
+  noEvidence(f.rejections);
   f.tx.discoveryPlanConfirmation.findFirst = () => assert.fail('a prior rejection must not re-enter admission');
   await assert.rejects(preview(), denied('PLAN_SCOPE_CHANGED'));
   await assert.rejects(execute(), denied('PLAN_SCOPE_CHANGED'));
+  await assert.rejects(execute(id(55)), denied('PLAN_SCOPE_CHANGED'));
   await assert.rejects(f.managed(id(47)).preview(), denied('DISCOVERY_ATTEMPT_REQUEST_CONFLICT'));
   assert.equal(f.runs.length + f.commands.length, 0);
 });

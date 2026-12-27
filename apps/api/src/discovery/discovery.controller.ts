@@ -4,13 +4,14 @@ import {
   BadRequestException, Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   Param,
   ParseUUIDPipe,
   Post,
   Query,
   UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags,
+import { ApiBearerAuth, ApiBody, ApiHeader, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags,
 } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID,
@@ -28,6 +29,7 @@ import { ApiEnvelope, ApiListEnvelope, ApiPageEnvelope } from '../common/api-env
 import { PrismaService } from '../prisma/prisma.service';
 import { assertManualContactScope } from '../lead/manual-buyer-access';
 import { DiscoveryService } from './discovery.service';
+import { EMPLOYEE_EVIDENCE_REF_PATTERN } from './plan-admission';
 import { DISCOVERY_DELIVERY_TARGETS, type DiscoveryDeliveryTarget } from './delivery-target';
 import { ContactEnrichmentService } from './enrich-contacts.service';
 import { LAWFUL_BASIS_KINDS } from './compliance/email-verification-gate';
@@ -57,6 +59,8 @@ import {
 const NO_CONTROL_CHARS = new RegExp('^[^\\u0000-\\u001f\\u007f]*$', 'u');
 const LOSS_COUNT = { type: 'integer', minimum: 0 } as const;
 const REASON_COUNTS = { type: 'object', additionalProperties: LOSS_COUNT } as const;
+const EMPLOYEE_EVIDENCE_VERSION_HEADER = 'X-Employee-Evidence-Version';
+const EMPLOYEE_EVIDENCE_REF_HEADER = 'X-Employee-Evidence-Ref';
 
 
 /**
@@ -480,6 +484,10 @@ export class DiscoveryController {
   @RequireScopes('acquisition:write')
   @HttpCode(200)
   @ApiOperation({ summary: '核对受管执行范围，不创建运行或消耗操作键' })
+  @ApiHeader({
+    name: EMPLOYEE_EVIDENCE_VERSION_HEADER, required: false, schema: { type: 'string', enum: ['1'] },
+    description: 'SaaS 内部核验版本。仅预览带员工证据的受管新执行时必填，限单值 1。此声明不授予执行权限。',
+  })
   @ApiResponse({ status: 400, description: '缺少任务或操作编号' })
   @ApiResponse({ status: 401, description: '身份无效' })
   @ApiResponse({ status: 403, description: '无执行权限' })
@@ -502,10 +510,11 @@ export class DiscoveryController {
     },
   } })
   async previewExecution(@Ctx() ctx: RequestContext, @Param('planId', ParseUUIDPipe) planId: string,
-    @Body() dto: ExecuteQueryPlanDto) {
+    @Body() dto: ExecuteQueryPlanDto,
+    @Headers(EMPLOYEE_EVIDENCE_VERSION_HEADER.toLowerCase()) employeeEvidenceVersion?: unknown) {
     if (!dto?.confirmationId || !dto.attemptId || !dto.taskRef) throw new BadRequestException({ error: { code: 'MANAGED_ATTEMPT_REQUIRED', message: '确认执行需提供任务和显式操作编号' } });
     return envelope(await this.discovery.previewExecution(ctx, planId, dto.confirmationId, dto.attemptId,
-      dto.taskRef, dto.manufacturerNetworkRevision, dto.deliveryTarget, dto.resumeRunId));
+      dto.taskRef, dto.manufacturerNetworkRevision, dto.deliveryTarget, dto.resumeRunId, employeeEvidenceVersion));
   }
 
   @Post('query-plans/:planId/execute')
@@ -515,6 +524,12 @@ export class DiscoveryController {
   @ApiOperation({ summary: '执行查询计划（READY 首跑；EXECUTED 重跑须提供新有效键）：多源发现 → Raw → Canonical（异步，Temporal 编排）',
   })
   @ApiBody({ type: ExecuteQueryPlanDto, required: false })
+  @ApiHeader({
+    name: EMPLOYEE_EVIDENCE_REF_HEADER, required: false,
+    schema: { type: 'string', format: 'uuid', pattern: EMPLOYEE_EVIDENCE_REF_PATTERN.source },
+    description: '仅带员工证据的受管新执行必填。SaaS 复核后传入原确认的单个 UUIDv4，须与原值完全一致。历史无证时省略。引用不授予执行权限。',
+  })
+  @ApiResponse({ status: 403, description: '无执行权限或受管新执行的员工证据不符' })
   @ApiResponse({
     status: 409,
     description: '当前计划或寻源状态不允许受理。画像和当前工作空间均无可用卖方企业档案时返回 DISCOVERY_CRAWL_SUBJECT_MISSING。',
@@ -549,8 +564,10 @@ export class DiscoveryController {
     @Ctx() ctx: RequestContext,
     @Param('planId', ParseUUIDPipe) planId: string,
     @Body() dto?: ExecuteQueryPlanDto,
+    @Headers(EMPLOYEE_EVIDENCE_REF_HEADER.toLowerCase()) employeeEvidenceRef?: unknown,
   ) {
-    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision, dto?.confirmationId, dto?.deliveryTarget, dto?.resumeRunId);
+    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision,
+      dto?.confirmationId, dto?.deliveryTarget, dto?.resumeRunId, employeeEvidenceRef);
     return envelope({ runId: run.id, status: run.status, ...(run.confirmationId ? { confirmationId: run.confirmationId } : {}) });
   }
 
