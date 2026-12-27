@@ -192,6 +192,7 @@ export function buildSharedPoolRecallEmbeddingText(
  * so `pgReader` / Redis calls never nest inside an open tenant interactive transaction.
  */
 export async function recallSharedPoolCandidatesForL0(params: {
+  readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly icp: L0IcpRecallDescriptor | null;
   readonly existingCompanies: readonly L0CompanySummary[];
   readonly maxTotalCompanies: number;
@@ -210,7 +211,8 @@ export async function recallSharedPoolCandidatesForL0(params: {
   if (!queryEmbedding && typeof params.sharedFacts.embedQueryText === 'function') {
     const embedText = buildSharedPoolRecallEmbeddingText(params.icp, baseQuery);
     if (embedText) {
-      queryEmbedding = await params.sharedFacts.embedQueryText(embedText).catch(() => null);
+      queryEmbedding = await params.sharedFacts.embedQueryText(embedText, undefined, params.authorizeExternalAction)
+        .catch(() => null);
     }
   }
   const recallQuery: SharedPoolRecallQuery = queryEmbedding

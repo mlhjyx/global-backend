@@ -367,24 +367,32 @@ export class PublicWebDiscoveryProvider
     };
     const failedMarkets = new Set<SearchMarket | undefined>();
     let firstFailure: SearxngLookupUnavailable | undefined;
-    for (const { q, market } of searches) {
-      // Keep an empty slot for failed/skipped requests so captures retain their planned ordinal.
-      const result = failedMarkets.has(market) ? { buckets: [] } :
-        await this.search(invoke, q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market, anchors);
-      if (result.failure) {
-        firstFailure ??= result.failure;
-        failedMarkets.add(market);
-        this.log(`market=${market?.countryISO2 ?? countryIso ?? 'default'} request=${perQuery.length + 1} failed: ${result.failure.code}`);
-      }
-      engineResults.push(result.buckets);
-      perQuery.push(fuseSearchEngineHits(result.buckets));
-    }
-    // A successful empty primary still has a bucket. Total upstream failure must remain retryable.
-    if (firstFailure && !engineResults.some(buckets => buckets.length)) throw firstFailure;
     const similarHits = new Set<SearxngSearchResult>();
-    const extraHits = await this.supplementaryDiscoveryHits(
-      invoke, query, searches, failedMarkets, language, countryIso, ctx, opts, similarHits,
-    );
+    let extraHits: SearxngSearchResult[];
+    try {
+      for (const { q, market } of searches) {
+        // Keep an empty slot for failed/skipped requests so captures retain their planned ordinal.
+        const result = failedMarkets.has(market) ? { buckets: [] } :
+          await this.search(invoke, q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market, anchors);
+        if (result.failure) {
+          firstFailure ??= result.failure;
+          failedMarkets.add(market);
+          this.log(`market=${market?.countryISO2 ?? countryIso ?? 'default'} request=${perQuery.length + 1} failed: ${result.failure.code}`);
+        }
+        engineResults.push(result.buckets);
+        perQuery.push(fuseSearchEngineHits(result.buckets));
+      }
+      // A successful empty primary still has a bucket. Total upstream failure must remain retryable.
+      if (firstFailure && !engineResults.some(buckets => buckets.length)) throw firstFailure;
+      extraHits = await this.supplementaryDiscoveryHits(
+        invoke, query, searches, failedMarkets, language, countryIso, ctx, opts, similarHits,
+      );
+    } catch (error) {
+      if (!costCents || !opts?.isEmployeeProtectionDenial?.(error)) throw error;
+      // Search hits alone are not company records. No new extraction is
+      // allowed, even when an earlier paid request returned usable URLs.
+      return { records: [], costCents, diagnostics: { partial: true } };
+    }
     if (extraHits.length > 0) perQuery.push(extraHits);
     const observed: DiscoveryProviderResultItem[] | undefined =
       opts?.captureProviderResults && (engineResults.length > 0 || extraHits.length > 0) ? [] : undefined;
@@ -402,6 +410,7 @@ export class PublicWebDiscoveryProvider
     const observations: DiscoveryCompanyReceiptObservation[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
     const domainHealth = new SourceDomainHealthTracker();
+    let interrupted = false;
 
     try {
       // 有限并发判站，已授权的经营摘要只用于当前模型请求。
@@ -412,9 +421,13 @@ export class PublicWebDiscoveryProvider
         );
         for (const [index, s] of settled.entries()) {
           const domain = batch[index]!;
-          if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
           if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
           if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
+          if (s.status === 'rejected' && opts?.isEmployeeProtectionDenial?.(s.reason)) {
+            interrupted = true;
+            continue;
+          }
+          if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
           if (s.status !== 'fulfilled') {
             domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
             domainHealth.recordAttempt(domain, outcomeFromBlockSignal(resolveBlockSignalFromError(s.reason)));
@@ -447,6 +460,9 @@ export class PublicWebDiscoveryProvider
             );
           }
         }
+        // All peers of this batch have settled. Preserve their own results,
+        // but never start another batch or turn a denied domain into a miss.
+        if (interrupted) break;
       }
     } finally {
       logSourceDomainHealth('public_web', domainHealth.summarize(), 'l0_discovery');
@@ -460,13 +476,14 @@ export class PublicWebDiscoveryProvider
     return {
       records,
       costCents,
-      ...(firstFailure && { diagnostics: { partial: true } }),
+      ...((firstFailure || interrupted) && { diagnostics: { partial: true } }),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
       ...(observed ? { resultCapture: {
         stage: 'PUBLIC_WEB_SEARCH' as const,
-        items: expandPublicWebResultCapture(engineResults, perQuery, observed).map((item) =>
-          item.ruleCode || !item.domain ? item : { ...item, ...domainOutcomes.get(item.domain) }),
+        items: expandPublicWebResultCapture(engineResults, perQuery, observed)
+          .filter(item => !interrupted || (item.domain && domainOutcomes.has(item.domain)))
+          .map(item => item.ruleCode || !item.domain ? item : { ...item, ...domainOutcomes.get(item.domain) }),
       } } : {}),
     };
   }

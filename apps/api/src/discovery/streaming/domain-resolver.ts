@@ -1389,7 +1389,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         companyAttributes: isPlainRecord(input.company.attributes)
           ? input.company.attributes
           : null,
-      });
+      }, authorizeWebsite);
     }
   }
 
@@ -1421,6 +1421,7 @@ export async function emitObjectiveProfileToSharedFacts(
     readonly isImportedBuyer: boolean;
     readonly companyAttributes?: Record<string, unknown> | null;
   },
+  authorizeExternalAction?: () => Promise<boolean>,
 ): Promise<void> {
   if (
     input.isImportedBuyer ||
@@ -1477,7 +1478,7 @@ export async function emitObjectiveProfileToSharedFacts(
         isImportedBuyer: input.isImportedBuyer,
         sourceKind: 'public_web_streaming',
         companyAttributes: input.companyAttributes ?? null,
-      })
+      }, authorizeExternalAction)
       .catch(() => undefined);
     return;
   }
@@ -1491,7 +1492,7 @@ export async function emitObjectiveProfileToSharedFacts(
         extraction: input.extraction,
         isImportedBuyer: input.isImportedBuyer,
         companyAttributes: input.companyAttributes ?? null,
-      })
+      }, authorizeExternalAction)
       .catch(() => undefined);
   }
 }

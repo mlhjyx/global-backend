@@ -159,12 +159,21 @@ export function taxonomyCatalog(
 @Injectable()
 export class TaxonomyResolver {
   private readonly logger = new Logger('TaxonomyResolver');
+  private authorizeExternalAction?: () => Promise<boolean>;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry?: RuntimeTelemetry,
   ) {}
+
+  // Each query gets a separate resolver. Concurrent runs must never change
+  // the injected singleton's authorization or share a cached decision.
+  forDiscovery(allowed: () => Promise<boolean>): TaxonomyResolver {
+    const scoped = new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry);
+    scoped.authorizeExternalAction = allowed;
+    return scoped;
+  }
 
   /** 归一单个词到规范节点；无法归一返回 null。allowLlm=false 则只走确定性。 */
   async resolve(kind: TaxonomyKind, term: string, opts?: TaxonomyResolveOptions): Promise<CanonicalNode | null> {
@@ -603,6 +612,7 @@ export class TaxonomyResolver {
         workspaceId,
         runId,
         ...(correlationId === undefined ? {} : { correlationId }),
+        ...(this.authorizeExternalAction ? { authorizeExternalAction: this.authorizeExternalAction } : {}),
         durableResultSchema:
           input.task === 'taxonomy.normalize' ? 'taxonomy-code/v2' : 'taxonomy-code/v1',
       },

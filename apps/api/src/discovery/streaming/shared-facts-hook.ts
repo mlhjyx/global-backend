@@ -314,12 +314,14 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     return this.entityGraphRepo;
   }
 
-  async embedQueryText(text: string, workspaceId?: string): Promise<EntityGraphQueryEmbedding | null> {
+  async embedQueryText(text: string, workspaceId?: string,
+    authorizeExternalAction?: () => Promise<boolean>): Promise<EntityGraphQueryEmbedding | null> {
     if (!this.isEnabled() || !this.embeddings) return null;
     const trimmed = text.trim();
     if (!trimmed) return null;
     try {
-      const vec = await this.embeddings.embedQuery(trimmed, 'buyer_company', AbortSignal.timeout(5_000), workspaceId);
+      const vec = await this.embeddings.embedQuery(trimmed, 'buyer_company', AbortSignal.timeout(5_000), workspaceId,
+        authorizeExternalAction);
       if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIMENSIONS || !vec.every(Number.isFinite)) {
         return null;
       }
@@ -334,13 +336,13 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     }
   }
 
-  private scheduleAsyncEmbeddingUpdate(fact: EntityGraphFact): void {
+  private scheduleAsyncEmbeddingUpdate(fact: EntityGraphFact, authorizeExternalAction?: () => Promise<boolean>): void {
     if (!this.canWrite() || !this.embeddings || fact.embedding) return;
     const embedText = buildEntityGraphEmbeddingText(fact);
     if (!embedText) return;
     const client = this.embeddings;
     const task = (async () => {
-      const vectors = await client.embed([embedText], AbortSignal.timeout(8_000));
+      const vectors = await client.embed([embedText], AbortSignal.timeout(8_000), undefined, authorizeExternalAction);
       const vec = vectors[0];
       if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIMENSIONS || !vec.every(Number.isFinite)) {
         return;
@@ -490,6 +492,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
    */
   async writeBackFromObjectiveProfile(
     input: WriteObjectiveProfileInput,
+    authorizeExternalAction?: () => Promise<boolean>,
   ): Promise<SharedFactWriteOutcome | null> {
     if (!this.canWrite()) return null;
     const now = input.now ?? new Date();
@@ -508,7 +511,8 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
         details: sanitized.details,
       };
     }
-    return this.persistEntityGraphFact(sanitized.fact, sanitized.strippedPiiCount, sanitized.strippedReasons, now);
+    return this.persistEntityGraphFact(sanitized.fact, sanitized.strippedPiiCount, sanitized.strippedReasons, now,
+      authorizeExternalAction);
   }
 
   private async persistEntityGraphFact(
@@ -516,6 +520,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     strippedPiiCount: number,
     strippedReasons: readonly string[],
     now: Date,
+    authorizeExternalAction?: () => Promise<boolean>,
   ): Promise<SharedFactWriteOutcome> {
     try {
       const res = await this.entityGraphRepo.upsertEntityGraphFact(fact, { nowMs: now.getTime() });
@@ -528,7 +533,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
           details: 'The repository declined an expired or lower-priority observation.',
         };
       }
-      this.scheduleAsyncEmbeddingUpdate(res.fact);
+      this.scheduleAsyncEmbeddingUpdate(res.fact, authorizeExternalAction);
       return {
         stored: true,
         degraded: false,
@@ -576,7 +581,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     channelExternalRefs?: readonly string[];
     companyAttributes?: Record<string, unknown> | null;
     now?: Date;
-  }): Promise<SharedFactWriteOutcome | null> {
+  }, authorizeExternalAction?: () => Promise<boolean>): Promise<SharedFactWriteOutcome | null> {
     if (!this.canWrite()) return null;
     if (input.extraction.fetchMethod === 'skipped' || input.extraction.pagesFetched.length === 0) {
       return null;
@@ -622,7 +627,8 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
       return { stored: false, degraded: false, reason: sanitized.reason, details: sanitized.details };
     }
     if (this.dedicatedEntityGraphRepo) {
-      return this.persistEntityGraphFact(sanitized.fact, sanitized.strippedPiiCount, sanitized.strippedReasons, now);
+      return this.persistEntityGraphFact(sanitized.fact, sanitized.strippedPiiCount, sanitized.strippedReasons, now,
+        authorizeExternalAction);
     }
     const outcome = await this.factStore.putFromRaw(sharedPayload, { now, ttlDays: this.defaultTtlDays });
     if (outcome.stored) {

@@ -1,4 +1,5 @@
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
+import { employeeRunStopped, recoveryScoringStopped } from '../discovery/employee-run-protection';
 import { scoringBuyerRoleStatus } from '../discovery/buyer-role-scope';
 import { verifiedBuyerProofFor } from '../discovery/buyer-verification';
 import { buyerRunId } from '../discovery/delivery-binding';
@@ -73,6 +74,8 @@ export interface QualifyRunInput {
    * 手工/删除触发的重评分没有它，绝不伪造 run 级历史归属。
    */
   discoveryRunId?: string;
+  /** Rejudge commands have a separate identity. Follow their causation for protection only. */
+  sourceRejudgeId?: string;
 }
 
 export interface ContactPathLookupInput extends QualifyRunInput {
@@ -227,9 +230,9 @@ async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: stri
       });
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError) || attempt >= 3) throw error;
-      // A raw SQL deadlock also aborts the entire page (scores, outbox and receipt).
-      const deadlock = error.code === 'P2010' && error.meta?.code === '40P01';
-      if (!deadlock && !['P2034', 'P2002', 'P2025'].includes(error.code)) throw error;
+      // A concurrent registration can invalidate the snapshot while the run lock waits.
+      const conflict = error.code === 'P2010' && (error.meta?.code === '40P01' || error.meta?.code === '40001');
+      if (!conflict && !['P2034', 'P2002', 'P2025'].includes(error.code)) throw error;
       // The transaction has rolled back. Let the competing writers finish before
       // taking another snapshot, and stagger simultaneous scoring retries.
       const backoffMs = 60 * 2 ** (attempt - 1);
@@ -258,21 +261,37 @@ type ScoredPage = {
   needsContactCompanyIds?: string[];
 };
 
+const SCORE_STOPPED = 'score-stopped' as const;
+
+async function scoringStopped(tx: Prisma.TransactionClient, args: QualifyRunInput, lock = false) {
+  const { workspaceId, icpId, discoveryRunId, sourceRejudgeId } = args;
+  if (discoveryRunId !== undefined) {
+    if (sourceRejudgeId !== undefined) return true;
+    return employeeRunStopped(tx, { workspaceId, icpId, runId: discoveryRunId }, lock);
+  }
+  return sourceRejudgeId !== undefined && recoveryScoringStopped(tx, { workspaceId, icpId, sourceRejudgeId }, lock);
+}
+
 function scoreOnce<T extends ScoredPage | { complete: true }>(
-  prisma: PrismaService, workspaceId: string, attempt: string | undefined,
+  prisma: PrismaService, args: QualifyRunInput, attempt: string | undefined,
   step: number | 'complete', write: (tx: Prisma.TransactionClient) => Promise<T | null>,
-): Promise<T | null> {
-  if (!attempt) return scoreBatchTransaction(prisma, workspaceId, write);
-  return scoreBatchTransaction(prisma, workspaceId, async (tx) => {
-    const identity = { workspaceId, endpoint: 'qualify/score/v1', key: JSON.stringify([attempt, step]) };
-    const receipt = await tx.idempotencyKey.findUnique({
-      where: { workspaceId_endpoint_key: identity }, select: { response: true },
-    });
-    if (receipt) return (receipt.response as { result: T | null }).result;
+): Promise<T | null | typeof SCORE_STOPPED> {
+  const { workspaceId } = args;
+  return scoreBatchTransaction<T | null | typeof SCORE_STOPPED>(prisma, workspaceId, async (tx) => {
+    const identity = attempt && { workspaceId, endpoint: 'qualify/score/v1', key: JSON.stringify([attempt, step]) };
+    if (identity) {
+      const receipt = await tx.idempotencyKey.findUnique({
+        where: { workspaceId_endpoint_key: identity }, select: { response: true },
+      });
+      if (receipt) return (receipt.response as { result: T | null }).result;
+    }
+    // Check each new page, the final outbox and single-company refreshes under the
+    // original run lock before taking any company or lead lock. Never receipt a refusal.
+    if (await scoringStopped(tx, args, true)) return SCORE_STOPPED;
     const result = await write(tx);
     // This unique insert and the scoring/outbox writes share the same transaction.
     // A concurrent loser rolls back and rereads the winner in scoreBatchTransaction.
-    await tx.idempotencyKey.create({ data: { ...identity, response: { result } } });
+    if (identity) await tx.idempotencyKey.create({ data: { ...identity, response: { result } } });
     return result;
   });
 }
@@ -301,53 +320,51 @@ export function createQualifyActivities(deps: {
       const companyId = target?.companyId;
       const batchSize = args.batchSize ?? 100;
       const attempt = companyId ? undefined : scoringAttempt(args);
-      // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
-      // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
-      const { icpForScoring, discoveryRunId, fromJobs, icpAttributes, requiresSpecification } = await deps.prisma.withWorkspace(
-        args.workspaceId,
-        async (tx) => {
-          const icp = args.discoveryRunId
-            ? await loadRunIcp(tx, { workspaceId: args.workspaceId, icpId: args.icpId, runId: args.discoveryRunId })
-            : await tx.icpDefinition.findUnique({
-              where: { id: args.icpId },
-              include: { rules: true, roles: true },
-            });
-          if (!icp) throw new Error(`icp ${args.icpId} not found`);
-          if (!args.discoveryRunId && icp.status !== 'ACTIVE') throw new Error(`icp is ${icp.status}; qualify requires ACTIVE`);
-          const icpAttrs =
-            icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
-              ? (icp.companyAttributes as Record<string, unknown>)
-              : {};
-          const run = args.discoveryRunId ? await tx.discoveryRun.findUnique({
-            where: { id: args.discoveryRunId, workspaceId: args.workspaceId, icpId: args.icpId },
-            select: { id: true, stats: true, companyJobs: { take: 1, select: { id: true } } },
-          }) : null;
-          // 流式任务即使召回为空也不得回退到整个空间。手工重评和没有任务行的旧流程沿用原范围。
-          if (args.discoveryRunId && !run) throw new Error('QUALIFY_RUN_SCOPE_MISMATCH');
-          const streaming = run?.stats && typeof run.stats === 'object' && 'streaming' in run.stats;
-          return {
-            icpAttributes: icpAttrs,
-            requiresSpecification: readProductRequirements(icpAttrs).length > 0,
-            icpForScoring: {
-              rules: icp.rules.map(
-                (r): RuleLike => ({
-                  id: r.id,
-                  kind: r.kind as RuleLike['kind'],
-                  field: r.field,
-                  operator: r.operator,
-                  value: r.value,
-                  weight: r.weight,
-                }),
-              ),
-              triggerSignals: Array.isArray(icp.triggerSignals) ? (icp.triggerSignals as string[]) : [],
-              committeeRoles: icp.roles.map((r) => ({ role: r.role, title: r.title })),
-              strictSizeGate: icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true,
-            },
-            discoveryRunId: run?.id ?? null,
-            fromJobs: !!streaming || !!run?.companyJobs.length,
-          };
-        },
-      );
+      // Only an uncommitted, admitted page needs the profile. A late retry can
+      // read its receipts even if the original profile has since been withdrawn.
+      const loadProfile = async (tx: Prisma.TransactionClient) => {
+        const icp = args.discoveryRunId
+          ? await loadRunIcp(tx, { workspaceId: args.workspaceId, icpId: args.icpId, runId: args.discoveryRunId })
+          : await tx.icpDefinition.findUnique({
+            where: { id: args.icpId },
+            include: { rules: true, roles: true },
+          });
+        if (!icp) throw new Error(`icp ${args.icpId} not found`);
+        if (!args.discoveryRunId && icp.status !== 'ACTIVE') throw new Error(`icp is ${icp.status}; qualify requires ACTIVE`);
+        const icpAttrs =
+          icp.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
+            ? (icp.companyAttributes as Record<string, unknown>)
+            : {};
+        const run = args.discoveryRunId ? await tx.discoveryRun.findUnique({
+          where: { id: args.discoveryRunId, workspaceId: args.workspaceId, icpId: args.icpId },
+          select: { id: true, stats: true, companyJobs: { take: 1, select: { id: true } } },
+        }) : null;
+        // 流式任务即使召回为空也不得回退到整个空间。手工重评和没有任务行的旧流程沿用原范围。
+        if (args.discoveryRunId && !run) throw new Error('QUALIFY_RUN_SCOPE_MISMATCH');
+        const streaming = run?.stats && typeof run.stats === 'object' && 'streaming' in run.stats;
+        return {
+          icpAttributes: icpAttrs,
+          requiresSpecification: readProductRequirements(icpAttrs).length > 0,
+          icpForScoring: {
+            rules: icp.rules.map(
+              (r): RuleLike => ({
+                id: r.id,
+                kind: r.kind as RuleLike['kind'],
+                field: r.field,
+                operator: r.operator,
+                value: r.value,
+                weight: r.weight,
+              }),
+            ),
+            triggerSignals: Array.isArray(icp.triggerSignals) ? (icp.triggerSignals as string[]) : [],
+            committeeRoles: icp.roles.map((r) => ({ role: r.role, title: r.title })),
+            strictSizeGate: icpAttrs.strict_size_gate === true || icpAttrs.hard_size_gate === true,
+          },
+          discoveryRunId: run?.id ?? null,
+          fromJobs: !!streaming || !!run?.companyJobs.length,
+        };
+      };
+      let profile: Awaited<ReturnType<typeof loadProfile>> | undefined;
 
       // 第五门：每 qualify run 重建一次制裁索引（worker 长驻进程与每日名单刷新间保持新鲜；
       // DISABLED 时空索引→screen 恒 not_screened→no-op，不阻断）。
@@ -374,7 +391,9 @@ export function createQualifyActivities(deps: {
       };
       const needsContactCompanyIds = new Set<string>();
       for (;;) {
-        const page = await scoreOnce<ScoredPage>(deps.prisma, args.workspaceId, attempt, batchNo, async (tx) => {
+        const page = await scoreOnce<ScoredPage>(deps.prisma, args, attempt, batchNo, async (tx) => {
+          profile ??= await loadProfile(tx);
+          const { icpForScoring, discoveryRunId, fromJobs, icpAttributes, requiresSpecification } = profile;
           // Job rows can outlive a removed company. Page over surviving companies only.
           const jobs = !companyId && fromJobs && discoveryRunId
             ? await tx.$queryRaw<Array<{ id: string }>>`
@@ -687,6 +706,7 @@ export function createQualifyActivities(deps: {
           });
           return pageResult;
         });
+        if (page === SCORE_STOPPED) return { scored, queues, needsContactCompanyIds: [] };
         if (!page) break;
         scored += page.count;
         for (const [queue, count] of Object.entries(page.queues)) queues[queue] = (queues[queue] ?? 0) + count;
@@ -696,7 +716,7 @@ export function createQualifyActivities(deps: {
         cursor = page.lastId;
       }
       if (companyId) return { scored, queues, needsContactCompanyIds: [...needsContactCompanyIds] };
-      await scoreOnce<{ complete: true }>(deps.prisma, args.workspaceId, attempt, 'complete', async (tx) => {
+      const completion = await scoreOnce<{ complete: true }>(deps.prisma, args, attempt, 'complete', async (tx) => {
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,
@@ -747,7 +767,7 @@ export function createQualifyActivities(deps: {
         }
         return { complete: true };
       });
-      return { scored, queues, needsContactCompanyIds: [...needsContactCompanyIds] };
+      return { scored, queues, needsContactCompanyIds: completion === SCORE_STOPPED ? [] : [...needsContactCompanyIds] };
     },
   };
 
@@ -776,6 +796,7 @@ export function createQualifyActivities(deps: {
     }
 
     const setup = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      if (await scoringStopped(tx, args)) return { stopped: true } as const;
       const contactSource = deps.websiteProfile
         ? { status: 'ENABLED' }
         : await tx.dataProvider.findUnique({
@@ -790,6 +811,9 @@ export function createQualifyActivities(deps: {
         icpHomeCountry: targetCountryCodes({ filters: { country: icp?.targetMarkets } })[0] ?? '',
       };
     });
+    if (setup && 'stopped' in setup) {
+      return { attempted: 0, found: 0, rescored: 0, skippedControlOrPolicy: 1, stoppedByControlLimit: true };
+    }
     if (!setup) {
       return { attempted: 0, found: 0, rescored: 0, skippedControlOrPolicy: 0, stoppedByControlLimit: false };
     }
@@ -863,6 +887,13 @@ export function createQualifyActivities(deps: {
         });
 
       let profile: Awaited<ReturnType<WebsiteProfileProvider['profile']>> = null;
+      // Do not hold a run lock across provider I/O. The callback below rechecks
+      // the original run before each external request, including model calls.
+      if (await deps.prisma.withWorkspace(args.workspaceId, tx => scoringStopped(tx, args))) {
+        skippedControlOrPolicy += 1;
+        stoppedByControlLimit = true;
+        break;
+      }
       try {
         profile = await provider.profile(
           {
@@ -937,7 +968,9 @@ export function createQualifyActivities(deps: {
       });
       if (written > 0) {
         found += 1;
-        await scoring.scoreCandidates(
+        // A late response still owns its observation and cooldown. A new score
+        // needs a separate admission even when the response already committed.
+        const result = await scoring.scoreCandidates(
           {
             workspaceId: args.workspaceId,
             icpId: args.icpId,
@@ -946,7 +979,7 @@ export function createQualifyActivities(deps: {
           },
           { companyId: targetCompanyId },
         );
-        rescored += 1;
+        rescored += result.scored;
       }
       safeActivityHeartbeat({
         stage: 'done',
@@ -971,6 +1004,7 @@ export function createQualifyActivities(deps: {
     };
     if (verified && !await currentStreamingGrant(deps.prisma, args)) return restricted();
     const lead = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      if (await employeeRunStopped(tx, args)) return null;
       if (verified && !await streamingL2Allowed(tx, args, 'refresh')) return null;
       const job = await tx.discoveryCompanyJob.findFirst({
         where: {
@@ -985,6 +1019,9 @@ export function createQualifyActivities(deps: {
     });
     if (!lead) return verified ? restricted() : undefined;
     await scoring.scoreCandidates({ ...args, discoveryRunId: args.runId }, { companyId: args.companyId, marker });
+    if (await deps.prisma.withWorkspace(args.workspaceId, tx => employeeRunStopped(tx, args))) {
+      return verified ? restricted() : undefined;
+    }
     if (!deps.leadService) throw new Error('L2_LEAD_SERVICE_REQUIRED');
     if (verified && !await currentStreamingGrant(deps.prisma, args)) return restricted();
     await deps.leadService.refreshAcceptedContacts(args.workspaceId, lead.id, args.runId);

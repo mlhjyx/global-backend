@@ -170,11 +170,12 @@ export class EmbeddingsClient implements OnModuleInit {
     purpose: EmbeddingQueryPurpose,
     signal?: AbortSignal,
     workspaceId?: string,
+    authorizeExternalAction?: () => Promise<boolean>,
   ): Promise<number[] | undefined> {
     const input = this.model === HARRIER_EMBEDDING_MODEL
       ? `Instruct: ${HARRIER_QUERY_INSTRUCTIONS[purpose]}\nQuery: ${text}`
       : text;
-    const [vector] = await this.embed([input], signal, workspaceId);
+    const [vector] = await this.embed([input], signal, workspaceId, authorizeExternalAction);
     return vector;
   }
 
@@ -182,6 +183,7 @@ export class EmbeddingsClient implements OnModuleInit {
     texts: string[],
     signal?: AbortSignal,
     workspaceId?: string,
+    authorizeExternalAction?: () => Promise<boolean>,
   ): Promise<number[][]> {
     if (texts.length === 0) return [];
     if (this.model === HARRIER_EMBEDDING_MODEL) {
@@ -241,6 +243,10 @@ export class EmbeddingsClient implements OnModuleInit {
       return await this.semaphore.withTenantSlot(
         workspaceId,
         async () => {
+          // Check the original caller after queueing. Never retain a tenant's
+          // authorization on this shared client or in the shared fact.
+          signal?.throwIfAborted();
+          if (authorizeExternalAction && await authorizeExternalAction() !== true) return [];
           let res: Response;
           try {
             if (signal?.aborted) {

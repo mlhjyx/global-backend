@@ -7,6 +7,7 @@ import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { websiteRetryStopped } from '../discovery/employee-run-protection';
 import { detectImportedBuyerInTx } from '../discovery/imported-buyer';
 import { extractObjectiveCompanyProfile } from '../discovery/streaming/objective-company-extractor';
 import { extractCompanyWebsiteStreaming } from '../discovery/streaming/raw-http-extractor';
@@ -94,7 +95,7 @@ export function createWebsiteBlockedRetryActivities(
             input.workspaceId,
             input.companyId,
           );
-          if (!allowed) {
+          if (!allowed || await websiteRetryStopped(tx, input)) {
             return { kind: 'suppressed' as const };
           }
           const company = await tx.canonicalCompany.findFirst({
@@ -159,8 +160,9 @@ export function createWebsiteBlockedRetryActivities(
           : undefined;
       const runId = `blocked-retry:${input.commandId}`;
       const authorizeExternalAction = () =>
-        deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-          companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
+        deps.prisma.withWorkspace(input.workspaceId, async (tx) =>
+          await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
+          !await websiteRetryStopped(tx, input),
         );
 
       let ensured: Awaited<ReturnType<typeof ensureCompanyWebOriginViaBroker>>;
@@ -270,7 +272,8 @@ export function createWebsiteBlockedRetryActivities(
           const observedAtIso =
             extraction.overviewPage?.fetchedAt ?? new Date(nowFn()).toISOString();
           revision = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
-            if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) {
+            if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) ||
+                await websiteRetryStopped(tx, input, true)) {
               return { rejudgeQueued: false, rejudgeReason: 'suppressed' };
             }
             const readCompany = () => tx.canonicalCompany.findFirst({

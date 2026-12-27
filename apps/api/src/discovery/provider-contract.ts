@@ -132,6 +132,9 @@ export type DirectoryListingScan = Readonly<{
 }>;
 
 export interface DiscoveryOptions {
+  /** Activity-local check of a denied send for this exact source and protected run.
+   * A match permits returning prior evidence only. It never authorizes a new call. */
+  isEmployeeProtectionDenial?(error: unknown): boolean;
   /** Called only for a unique direct association catalog entry accepted by current source policy. */
   prepareAssociationDirectoryScan?(entry: DirectoryApprovedScanEntry): Promise<DirectoryListingScan | 'busy' | undefined>;
   /** Trusted Activity input from the same workspace, scan generation and currently admitted source.

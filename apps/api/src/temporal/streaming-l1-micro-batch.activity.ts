@@ -282,7 +282,7 @@ function scheduleNonBlockingSharedFactsWriteback(
         extraction: task.extraction,
         isImportedBuyer: task.isImportedBuyer,
         companyAttributes: task.companyAttributes,
-      });
+      }, task.authorize);
     } finally {
       release();
     }
@@ -669,8 +669,8 @@ export async function processStreamingL1MicroBatchHelper(
     : ['RUNNING'];
 
   const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true, icpId: true, stats: true, createdAt: true } });
-    if (!run || run.icpId !== args.icpId || !allowedRunStatuses.some(status => status === run.status)) return null;
+    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true, phases: true, icpId: true, stats: true, createdAt: true } });
+    if (!run || !streamingWorkAllowed(run) || run.icpId !== args.icpId || !allowedRunStatuses.some(status => status === run.status)) return null;
     const stats = isPlainRecord(run.stats) ? run.stats : {};
     const inherited = new Set([
       ...Array.isArray(stats.streamingResumedCompanyIds) ? stats.streamingResumedCompanyIds : [],
@@ -712,7 +712,13 @@ export async function processStreamingL1MicroBatchHelper(
           verdictDeep: null, lastErrorCode: null, canonicalCompanyId: { in: registered.map(c => c.id) } },
         select: { canonicalCompanyId: true }, orderBy: { canonicalCompanyId: 'asc' },
       });
-      if (restored.length) await lockStreamingL1Write(tx, args.workspaceId, args.runId);
+      if (restored.length) {
+        await lockStreamingL1Write(tx, args.workspaceId, args.runId);
+        const current = await tx.discoveryRun.findUnique({
+          where: { id: args.runId, workspaceId: args.workspaceId }, select: { status: true, phases: true },
+        });
+        if (current?.status !== 'RUNNING' || !streamingWorkAllowed(current)) return null;
+      }
       const changes: RunEventInput[] = [];
       for (const { canonicalCompanyId } of restored) {
         if (!await companyMayUseExternalProcessing(tx, args.workspaceId, canonicalCompanyId)) continue;

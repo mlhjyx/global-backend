@@ -1,4 +1,5 @@
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
+import { confirmedEmployeeStop, employeeStopProjection } from '../discovery/employee-run-protection';
 import { enforceSourceSuspensions } from '../discovery/public-source-policy';
 import { representativeLeadWhere, REPRESENTATIVE_LEAD_SQL } from '../lead/lead-query-hygiene';
 import type { DiscoveryDeliveryTarget } from '../discovery/delivery-target';
@@ -29,7 +30,7 @@ import { Prisma, type PrismaClient } from '@prisma/client';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
-import { ProviderHttpError } from '../model-gateway/providers/provider-output-error';
+import { ExternalActionDeniedError, ProviderHttpError } from '../model-gateway/providers/provider-output-error';
 import { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
   MAX_COMPANY_DISCOVERY_ADAPTERS,
@@ -94,7 +95,7 @@ import { isPublicHttpTransportFailure } from '../adapters/guarded-http';
 import {
   BudgetOperationReplayError,
 } from '../tools/budget-store';
-import type { ExecutionBroker } from '../tools/tool-contract';
+import { ExternalToolActionDeniedError, type ExecutionBroker } from '../tools/tool-contract';
 import { ToolDurableResultProjectionError } from '../tools/tool-broker';
 import { ModelDurableResultProjectionError } from '../model-gateway/router-model-gateway';
 import {
@@ -370,6 +371,18 @@ type ProviderExecution = {
   durableReceipts: Array<{ producerId: string; receipt: DurableExecutionReceipt }>;
 };
 
+// Some adapters turn a denied call into an empty result, or return records
+// from an earlier page. A confirmed stop always leaves the query open. Keep
+// real earlier records and charges, but never bill the empty fallback.
+export function protectedProviderSettlement(
+  dispatched: readonly PromiseSettledResult<ProviderExecution>[],
+  stoppedInAdapter: ReadonlySet<number>,
+) {
+  const confirmed = dispatched.map((item, index) => item.status === 'fulfilled' &&
+    (!stoppedInAdapter.has(index) || item.value.r.records.length > 0 || item.value.r.costCents > 0));
+  return { pending: stoppedInAdapter.size > 0, confirmed };
+}
+
 /**
  * What a provider whose operation cannot be replayed contributes to a query: no records, no
  * cost and, for a provider with governed lineage, an empty lineage, so the query's receipt
@@ -458,6 +471,7 @@ function discoveryQueryOperation(workspaceId: string, runId: string, operationKe
 
 interface LockedDiscoveryRunReceiptState {
   id: string;
+  protected: boolean;
   plan_id: string;
   stats: unknown;
   status: string;
@@ -472,9 +486,10 @@ async function lockDiscoveryRunReceiptState(
   // Registry reservations and the stale-run finalizer append events while
   // holding this lock. Event-only inserts need KEY SHARE on their parent run.
   const rows = await transaction.$queryRaw<LockedDiscoveryRunReceiptState[]>(
-    Prisma.sql`SELECT id::text, plan_id::text, stats, status, task_ref, execution_contract_version
-      FROM discovery_run
-      WHERE id = ${args.runId}::uuid
+    Prisma.sql`SELECT id::text, plan_id::text, stats, status, task_ref, execution_contract_version,
+        ${employeeStopProjection} AS protected
+      FROM public.discovery_run r
+      WHERE id = ${args.runId}::uuid AND workspace_id = public.current_workspace_id()
       FOR NO KEY UPDATE`,
   );
   const row = rows[0];
@@ -489,7 +504,7 @@ export async function reserveCompaniesHouseRegistryProfile(
   tx: Prisma.TransactionClient, scope: { workspaceId: string; runId: string; planId: string }, companyNumber: string,
 ): Promise<'reserved' | 'duplicate' | 'limit' | 'closed'> {
   const run = await lockDiscoveryRunReceiptState(tx, scope);
-  if (run.status !== 'RUNNING') return 'closed';
+  if (run.protected || run.status !== 'RUNNING') return 'closed';
   const { workspaceId, runId } = scope;
   const claims = await tx.runEvent.findMany({
     where: { workspaceId, runId, type: REGISTRY_PROFILE_RESERVED_EVENT },
@@ -515,6 +530,32 @@ function executionResult(receipt: DiscoveryQueryReceipt): DiscoveryQueryExecutio
 }
 
 const DISCOVERY_RAW_INGEST_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
+
+// The v2 ACK requires RUNNING, including when a cancellation or a heartbeat
+// timeout has already released Temporal's activity slot. Check under the same
+// run lock as claim/commit. A claim is not proof of a send. Its original DB
+// timestamp bounds the wait even after a crash, retry or worker replacement.
+export async function protectedQueryPending(
+  tx: Prisma.TransactionClient, { workspaceId, runId }: { workspaceId: string; runId: string },
+): Promise<boolean> {
+  const windowMs = DISCOVERY_LEASE_UNIT_MS.query +
+    DISCOVERY_RAW_INGEST_TX_OPTIONS.maxWait + DISCOVERY_RAW_INGEST_TX_OPTIONS.timeout;
+  const [row] = await tx.$queryRaw<{ pending: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM public.execution_operation op
+      WHERE op.workspace_id = ${workspaceId}::uuid AND op.workspace_id = public.current_workspace_id()
+        AND op.producer = 'discovery.execute_query' AND op.subject_id = ${runId}::uuid
+        AND op.attempt_id = ${runId}::uuid AND op.state = 'IN_FLIGHT'
+        AND op.request_sha256 = op.operation_key
+        AND op.created_at > statement_timestamp() - ${windowMs}::integer * interval '1 millisecond'
+    ) AS pending`;
+  return row?.pending !== false;
+}
+
+export function protectedQueryPendingFailure() {
+  return ApplicationFailure.nonRetryable('DISCOVERY_PROTECTED_QUERY_PENDING', 'DISCOVERY_PROTECTED_QUERY_PENDING');
+}
+
 const DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS = Object.freeze({
   maxWait: 10_000,
   timeout: 90_000,
@@ -1022,6 +1063,9 @@ export function createDiscoveryActivities(deps: {
           }
           return { receipt, completion: readQueryCompletion(existing.resultJson) };
         }
+        // A committed result can be replayed. Neither an in-flight claim nor
+        // an unstarted query can become a new attempt or an abandonment.
+        if (run.protected) throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
         if (existing) {
           throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_OPERATION_UNRESOLVED', 'DISCOVERY_QUERY_OPERATION_UNRESOLVED');
         }
@@ -1142,7 +1186,9 @@ export function createDiscoveryActivities(deps: {
       const { industryTerms, countryTerms } = queryTaxonomyTerms(productIntent.confirmed_products.length
         ? { ...enriched, industry: productTopics(productIntent), sub_industry: undefined }
         : enriched);
-      const taxonomy = adapters.length > 0 ? deps.taxonomy : undefined;
+      const taxonomy = adapters.length > 0 ? deps.taxonomy?.forDiscovery(() =>
+        deps.prisma.withWorkspace(context.workspaceId, tx =>
+          runAllowsExternal(tx, context.workspaceId, context.runId))) : undefined;
       let taxonomyFallback = false;
       if (taxonomy) {
         const resolveOptions: TaxonomyResolveOptions = {
@@ -1319,8 +1365,14 @@ export function createDiscoveryActivities(deps: {
       const persistPages = (dispositions?: readonly RawResultDisposition[]) => directoryAttempt
         ? persistDirectoryPageAttempts(deps.prisma, directoryAttempt, directoryPages, dispositions, retentionDaysForDirectory)
         : undefined;
+      const stoppedBeforeSend = new Set<number>();
+      const stoppedInAdapter = new Set<number>();
+      const isEmployeeProtectionDenial = (index: number, error: unknown) => stoppedInAdapter.has(index) && (
+        (error instanceof ToolPolicyDenied && error.reason === 'suppression_action_gate') ||
+        error instanceof ExternalToolActionDeniedError || error instanceof ExternalActionDeniedError
+      );
       const dispatched: PromiseSettledResult<ProviderExecution>[] = await Promise.allSettled(
-        adapters.map(a => withAcquisitionTarget({ source: a.key }, async () => {
+        adapters.map((a, index) => withAcquisitionTarget({ source: a.key }, async () => {
           const companiesHouse = a.key === 'companies_house_registry';
           const seller = companiesHouse && subjectId ? await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
             tx.companyProfile.findFirst({
@@ -1331,10 +1383,22 @@ export function createDiscoveryActivities(deps: {
             producerId: string;
             receipt: DurableExecutionReceipt;
           }> = [];
-          const authorizeExternalAction = () => deps.prisma.withWorkspace(args.workspaceId, tx =>
-            runAllowsExternal(tx, args.workspaceId, args.runId, a.key));
-          await deps.prisma.withWorkspace(args.workspaceId, tx =>
-            assertProviderDispatch(tx, args.workspaceId, args.runId, a.key));
+          const authorizeExternalAction = () => deps.prisma.withWorkspace(args.workspaceId, async tx => {
+            const allowed = await runAllowsExternal(tx, args.workspaceId, args.runId, a.key);
+            if (!allowed && await confirmedEmployeeStop(tx, args.workspaceId, args.runId)) stoppedInAdapter.add(index);
+            return allowed;
+          });
+          await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+            try {
+              await assertProviderDispatch(tx, args.workspaceId, args.runId, a.key);
+            } catch (error) {
+              // At this point the adapter has definitely not been invoked.
+              // Never apply this exception to an in-flight or unknown wire.
+              if (error instanceof ApplicationFailure && error.type === 'DISCOVERY_EXECUTION_CONTEXT_INVALID' &&
+                  await confirmedEmployeeStop(tx, args.workspaceId, args.runId)) stoppedBeforeSend.add(index);
+              throw error;
+            }
+          });
           const r = await a.discoverCompanies(marketRouting.queryFor(a.key, q), {
             ...ctx, authorizeExternalAction,
             ...((a.key === 'directory' || a.key === 'model_web_search' || companiesHouse) && activity
@@ -1347,6 +1411,7 @@ export function createDiscoveryActivities(deps: {
             },
           }, {
             captureProviderResults: true,
+            isEmployeeProtectionDenial: error => isEmployeeProtectionDenial(index, error),
             blockedDomains,
             knownExternalIds,
             knownDomains,
@@ -1381,9 +1446,21 @@ export function createDiscoveryActivities(deps: {
       const settled: PromiseSettledResult<ProviderExecution>[] = dispatched.map((result, index) =>
         lostProviders.includes(index) ? unreplayableProviderExecution(adapters[index]!) : result,
       );
+      const { pending, confirmed: confirmedProviders } = protectedProviderSettlement(dispatched, stoppedInAdapter);
+      let stopped = pending;
       try {
-        for (const result of settled) {
+        for (const [index, result] of settled.entries()) {
           if (result.status === 'rejected' && isExecutionControlError(result.reason)) {
+            const error = result.reason;
+            if (stoppedBeforeSend.has(index) && error instanceof ApplicationFailure &&
+                error.type === 'DISCOVERY_EXECUTION_CONTEXT_INVALID') {
+              stopped = true;
+              continue;
+            }
+            // A later page can be denied with exactly the same error as the
+            // first send. Keep the query unresolved in both cases. Only an
+            // observed denial on this source may take this branch.
+            if (isEmployeeProtectionDenial(index, error)) continue;
             // UNKNOWN physical-call/ACK state is a control failure: throw it and
             // never issue another provider wire from this Activity. An unavailable model
             // upstream makes the next attempt wait instead of retrying within seconds, or start
@@ -1402,6 +1479,9 @@ export function createDiscoveryActivities(deps: {
             });
           }
         }
+        if (stopped && !confirmedProviders.some(Boolean)) {
+          throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
+        }
       } catch (error) {
         await persistPages();
         throw error;
@@ -1412,7 +1492,7 @@ export function createDiscoveryActivities(deps: {
         item.value.r.directoryCardTraces === undefined);
       const directoryCards = captureDirectoryCards && !legacyDirectoryQuery;
       const captureDirectoryCardDetails = directoryCards && directoryMemberContactAddressEnabled();
-      if (directoryCards) await scan?.stage();
+      if (directoryCards && !pending) await scan?.stage();
       const modelExtractions = sumModelExtractions(
         settled.map((item) =>
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
@@ -1427,6 +1507,7 @@ export function createDiscoveryActivities(deps: {
         if (lockedRun.status !== 'RUNNING') {
           throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
         }
+        if (stopped && !lockedRun.protected) throw discoveryControlFailure('DISCOVERY_EXECUTION_CONTEXT_INVALID');
         // All query writers and abandonment take the run lock first.
         const liveClaim = await transaction.executionOperation.findFirst({
           where: { ...operation, id: admission.claimId, state: 'IN_FLIGHT', requestSha256: queryKey },
@@ -1457,7 +1538,14 @@ export function createDiscoveryActivities(deps: {
         }> = [];
         for (const [index, item] of settled.entries()) {
           const row = sourceLoss(loss, sourceClass, adapters[index]!.key);
+          // For an unresolved query only the original fulfilled responses
+          // supply facts. No synthetic zero for a skipped or unknown source.
+          if (pending && !confirmedProviders[index]) continue;
           if (item.status === 'rejected') {
+            if (stoppedBeforeSend.has(index)) {
+              countLoss(row, 'skipped', 'STREAMING_STOPPED');
+              continue;
+            }
             if (item.reason instanceof SourceDisabledBeforeDispatch) {
               countLoss(row, 'skipped', 'SOURCE_DISABLED');
               continue;
@@ -1621,19 +1709,6 @@ export function createDiscoveryActivities(deps: {
           usageQuantity: acceptedCount,
           costCents: totalCost,
         });
-        const stats = mergeDiscoveryQueryDiagnostics(
-          mergeDiscoveryQueryReceipt(lockedRun.stats, receipt),
-          receipt,
-          settled,
-        );
-        // mergeDiscoveryQueryReceipt enforces exactly one entry per frozen ordinal.
-        const progressStats = recordStreamingL0QuerySettlement(
-          stats, Object.keys(stats.perQuery as Record<string, unknown>).length, new Date().toISOString(),
-        );
-        await transaction.discoveryRun.update({
-          where: { id: args.runId },
-          data: { stats: { ...progressStats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
-        });
         if (providerYields.length > 0) {
           await transaction.usageLedger.create({
             data: {
@@ -1644,6 +1719,7 @@ export function createDiscoveryActivities(deps: {
               refType: 'discovery_run',
               refId: args.runId,
               meta: {
+                ...(pending ? { settlement: 'confirmed_providers_only' } : {}),
                 queryKey: receipt.queryKey,
                 queryOrdinal: receipt.queryOrdinal,
                 sourceClass: receipt.sourceClass,
@@ -1659,6 +1735,23 @@ export function createDiscoveryActivities(deps: {
             },
           });
         }
+        // Only this claim's original writer can enter this transaction.
+        // Partial evidence and usage commit together. Leave IN_FLIGHT, the
+        // per-query receipt, scan cursor and domain ACK untouched for review.
+        if (pending) return null;
+        const stats = mergeDiscoveryQueryDiagnostics(
+          mergeDiscoveryQueryReceipt(lockedRun.stats, receipt),
+          receipt,
+          settled,
+        );
+        // mergeDiscoveryQueryReceipt enforces exactly one entry per frozen ordinal.
+        const progressStats = recordStreamingL0QuerySettlement(
+          stats, Object.keys(stats.perQuery as Record<string, unknown>).length, new Date().toISOString(),
+        );
+        await transaction.discoveryRun.update({
+          where: { id: args.runId },
+          data: { stats: { ...progressStats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
+        });
         const completion: QueryCompletion = {
           ...(leaseStop ? { skippedForLease: true } : receipt.providers.length === 0 ? { skipReason: skipReason() } : {}),
           ...(unreplayable ? { unreplayable: true } : {}),
@@ -1718,6 +1811,7 @@ export function createDiscoveryActivities(deps: {
       await persistDiscoveryProviderResults(deps.prisma, {
         workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal, sourceClass,
       }, captures);
+      if (!executionResultWithReceipt) throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
       return executionResultWithReceipt;
     },
 
@@ -3479,6 +3573,7 @@ export function createDiscoveryActivities(deps: {
             'DISCOVERY_RUN_ALREADY_FINALIZED',
           );
         }
+        if (lockedRun.protected && await protectedQueryPending(tx, args)) throw protectedQueryPendingFailure();
         const finalStats = finalizeDiscoveryRunStats(
           lockedRun.stats,
           args.stats,
@@ -3533,7 +3628,7 @@ export function createDiscoveryActivities(deps: {
         // LeadsScored 从未在真实数据上跑过。评分是确定性的、不调 provider、不花预算，所以不需要仍然
         // 有效的授权；plan 仍留 READY，DiscoveryRunCompleted 照旧带 status=FAILED。
         if (
-          args.icpId &&
+          !lockedRun.protected && args.icpId &&
           (args.status !== 'FAILED' ||
             (await fitStageJudged(tx, { runId: args.runId, icpId: args.icpId }, finalStats)))
         ) {
@@ -3609,6 +3704,9 @@ export function createDiscoveryActivities(deps: {
           return;
         }
         if (locked.status !== 'RUNNING') return;
+        // The sweep counts a normal return as finalized. An early sweep must
+        // report a deferred record for a later pass, not publish a false end.
+        if (locked.protected && await protectedQueryPending(tx, row)) throw protectedQueryPendingFailure();
         const storedStats = isPlainRecord(locked.stats) ? locked.stats : {};
         const finalStats: Record<string, unknown> = {
           ...storedStats,
@@ -3654,7 +3752,7 @@ export function createDiscoveryActivities(deps: {
             } as Prisma.InputJsonValue,
           },
         });
-        if (row.icpId && (await fitStageJudged(tx, { runId: row.runId, icpId: row.icpId }, finalStats))) {
+        if (!locked.protected && row.icpId && (await fitStageJudged(tx, { runId: row.runId, icpId: row.icpId }, finalStats))) {
           await tx.outboxEvent.create({
             data: {
               workspaceId: row.workspaceId,
@@ -3701,6 +3799,7 @@ export function createDiscoveryActivities(deps: {
       if (!/^(?:0|[1-9][0-9]?|100)$/u.test(percent)) throw new Error('DISCOVERY_MAX_ABANDONED_QUERY_PERCENT_INVALID');
       const proof = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
         const run = await lockDiscoveryRunReceiptState(tx, { runId: args.runId, planId: context.planId });
+        if (run.protected) throw ApplicationFailure.nonRetryable('STREAMING_STOPPED', 'DiscoveryStreamingStopped');
         if (run.status !== 'RUNNING') throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
         const stats = isPlainRecord(run.stats) ? run.stats : {};
         const pendingRaw: PendingRawSource[] = [];
