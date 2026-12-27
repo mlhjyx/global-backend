@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { classify, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
+import { classify, executionPlan, eventIdentity, verifyJourney, fingerprint, checkBuild } from '../candidate-check.mjs';
 
 const base = 'a'.repeat(40);
 const head = 'b'.repeat(40);
@@ -49,13 +49,7 @@ test('a successful process cannot substitute a prior or incomplete journey', () 
     { finishedAt: new Date(1100).toISOString() }, { finishedAt: new Date(6100).toISOString() }]) {
     assert.throws(() => verifyJourney({ ...receipt, ...invalid }, ctx));
   }
-  const web = { ...ctx, repository: 'gain-saas', artifacts: { serverSha256: 'c'.repeat(64), webSha256: 'd'.repeat(64) } };
-  const ui = { ...receipt, repository: web.repository, browser: '123.4.5.6',
-    artifacts: { ...web.artifacts, servedIndexSha256: web.artifacts.webSha256 },
-    passed: ['served-spa', 'anonymous-denied', 'employee-login', 'project-update', 'project-reload', 'logout-denied', 'no-page-errors'] };
-  verifyJourney(ui, web);
-  assert.throws(() => verifyJourney({ ...ui, artifacts: { ...ui.artifacts, servedIndexSha256: 'b'.repeat(64) } }, web));
-  assert.throws(() => verifyJourney({ ...ui, browser: '' }, web));
+  assert.throws(() => verifyJourney({ ...receipt, repository: 'gain-saas' }, { ...ctx, repository: 'gain-saas' }));
 });
 
 test('changes in a nested bundle invalidate an unchanged entrypoint', t => {
@@ -75,4 +69,17 @@ test('a changed checkout or pre-existing output cannot satisfy a new build', () 
   assert.throws(() => checkBuild(initial, { ...initial, head: source }, { app: 1200 }, 1100));
   assert.throws(() => checkBuild(initial, { ...initial, dirty: true }, { app: 1200 }, 1100));
   assert.throws(() => checkBuild(initial, initial, { app: 1200, web: 990 }, 1100));
+});
+
+test('plan before building and distinguish a compiled artifact from a business result', () => {
+  for (const mode of ['ci', 'candidate', 'full']) {
+    assert.deepEqual(executionPlan(['docs/guide/intro.md'], mode), { scope: 'documentation', journey: false });
+  }
+  for (const paths of [[], ['scripts/check.mjs'], ['AGENTS.md'], ['docs/skills.md'], ['docs/governance/ci-baselines/test.json'],
+    ['README.md', 'packages/shared/index.ts'], ['.github/workflows/ci.yml'], ['pnpm-lock.yaml']]) {
+    assert.deepEqual(executionPlan(paths, 'ci'), { scope: 'runtime', journey: false });
+    assert.deepEqual(executionPlan(paths, 'candidate'), { scope: 'runtime', journey: false });
+    assert.deepEqual(executionPlan(paths, 'full'), { scope: 'runtime', journey: true });
+  }
+  assert.throws(() => executionPlan([], 'typo'));
 });

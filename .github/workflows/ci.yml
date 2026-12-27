@@ -45,7 +45,7 @@ jobs:
           else
             while IFS= read -r -d '' path; do
               case "$path" in
-                docs/governance/app-user-table-privileges.json | docs/governance/ci-baselines/g5-rls-catalog.json | \
+                docs/governance/app-user-table-privileges.json | docs/governance/ci-baselines/g2-migration-integrity.json | docs/governance/ci-baselines/g5-rls-catalog.json | \
                 packages/db/* | infra/postgres/* | apps/api/src/prisma/* | */prisma/schema.prisma | */prisma/migrations/*)
                   run_db=true ;;
               esac
@@ -89,16 +89,19 @@ jobs:
       - name: Check candidate evidence and reject stale or incomplete test receipts
         run: node --test scripts/regression/candidate-check.test.mjs
 
-      - name: Build the candidate and verify the isolated journey
+      - name: Verify the exact revision and build affected applications
         id: candidate
         run: node scripts/candidate-check.mjs --ci
 
+      - name: Verify repository and documentation links
+        run: node scripts/check-repository.mjs "$(git rev-parse HEAD^1)"
+
       - name: Verify source, dependency and contract declarations
+        if: steps.candidate.outputs.scope != 'documentation'
         shell: bash
         run: |
           set -euo pipefail
           BASE=$(git rev-parse HEAD^1)
-          node scripts/check-repository.mjs "$BASE"
           node --experimental-strip-types --test scripts/regression/discovery-stop.test.mjs
           node --test scripts/regression/document-signing.test.mjs
           node --test scripts/regression/employee-lead-read.test.mjs
@@ -115,17 +118,21 @@ jobs:
           node --import tsx scripts/metrics/check-catalog.mjs
 
       - name: Verify model task registry and runtime catalogs
+        if: steps.candidate.outputs.scope != 'documentation'
         run: |
           node scripts/check-model-task-registry.mjs --base HEAD^1
           node scripts/check-skill-catalogs.mjs --base HEAD^1
 
       - name: ESLint
+        if: steps.candidate.outputs.scope != 'documentation'
         run: pnpm --filter @global/api lint
 
       - name: Unsafe raw SQL gate（G17）
+        if: steps.candidate.outputs.scope != 'documentation'
         run: node scripts/governance-unsafe-raw-sql.mjs verify --base HEAD^1
 
       - name: Export OpenAPI
+        if: steps.candidate.outputs.scope != 'documentation'
         run: node apps/api/dist/main.js --export-openapi
         env:
           NODE_ENV: test
@@ -134,13 +141,14 @@ jobs:
           DATA_PROCESSOR_JURISDICTION: EU
 
       - name: Check OpenAPI drift
+        if: steps.candidate.outputs.scope != 'documentation'
         run: |
           path=packages/contracts/openapi/openapi.json
           git ls-files --error-unmatch "$path"
           git diff --exit-code HEAD -- "$path"
 
       - name: Read base OpenAPI from the PR merge commit
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
+        if: ${{ steps.candidate.outputs.scope != 'documentation' && !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -152,7 +160,7 @@ jobs:
           git show HEAD^1:packages/contracts/openapi/openapi.json > openapi-diff/base.json
 
       - name: oasdiff breaking
-        if: ${{ !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
+        if: ${{ steps.candidate.outputs.scope != 'documentation' && !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
         shell: bash
         env:
           OASDIFF_INTERNAL: "1"
