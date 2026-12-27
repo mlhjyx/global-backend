@@ -49,6 +49,14 @@ const streamingActivities = proxyActivities<
   retry: { maximumAttempts: 2, initialInterval: '5s', backoffCoefficient: 2 },
 });
 
+// A protected query can still settle for 15m40s after its first claim.
+// Each cleanup attempt needs that whole window plus time to publish the end.
+// Keep the existing activity type, command order and business call timeouts.
+const cleanup = proxyActivities<Pick<StreamingDiscoveryActivities, 'finalizeStreamingRun'>>({
+  startToCloseTimeout: '17 minutes',
+  heartbeatTimeout: '5 minutes',
+  retry: { maximumAttempts: 2, initialInterval: '5s', backoffCoefficient: 2 },
+});
 
 /** Legacy replay only. Current runs lock verified buyers in the selection activity. */
 export function selectTopKStreamingCompanies(
@@ -669,7 +677,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     });
 
     await CancellationScope.nonCancellable(async () => {
-      await streamingActivities.finalizeStreamingRun({
+      await cleanup.finalizeStreamingRun({
         ...authority,
         runId: input.runId,
         planId: input.planId,
@@ -699,7 +707,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     const cancelled = isStreamingCancellation(error);
     const failure = cancelled ? undefined : describeDiscoveryRunFailure(currentStage, error);
     await CancellationScope.nonCancellable(async () => {
-      await streamingActivities.finalizeStreamingRun({
+      await cleanup.finalizeStreamingRun({
         ...authority,
         runId: input.runId,
         planId: input.planId,

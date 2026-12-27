@@ -258,6 +258,7 @@ export const searxngSearchTool: Tool<
         ctx?.workspaceId,
         ctx?.signal,
         ctx?.onDomainLookupPhase,
+        ctx && beforeExternalRequest(ctx),
       );
       return { data: { results: durableSearxResults(results, input.summaryDomain, ctx.searchJudgeEvidence ? ctx.searchJudgeProductAnchors ?? [] : undefined) }, costCents: 0 };
     } catch (error) {
@@ -431,7 +432,7 @@ export const socialSearchTool: Tool<
       { q: input.q, language: input.language, market: input.market },
       input.pages ?? 1,
       30_000,
-      ctx?.workspaceId, ctx.signal,
+      ctx?.workspaceId, ctx.signal, undefined, beforeExternalRequest(ctx),
     );
     return { data: { results: personProfileSearxResults(results) }, costCents: 0 };
   },

@@ -1,5 +1,6 @@
 import { duplicateBuyerWhere, lockBuyerProjection } from '../lead/lead-query-hygiene';
 import { recoveryEventId, recoveryLead, recoverySnapshot } from './website-recovery-rejudge';
+import { recoveryScoringStopped } from '../discovery/employee-run-protection';
 import { readCustomerCommand } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import type { Prisma } from '@prisma/client';
@@ -297,6 +298,7 @@ async function mergedWhileQueued(tx: Prisma.TransactionClient, input: RejudgeCom
 // while the workflow is queued or while the model is running.
 async function recoveryStillCurrent(tx: Prisma.TransactionClient, input: RejudgeCompanyActivityInput) {
   if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return null;
+  if (await recoveryScoringStopped(tx, { ...input, sourceRejudgeId: input.rejudgeId }, true)) return null;
   await tx.$queryRaw`SELECT id FROM public.lead WHERE workspace_id = ${input.workspaceId}::uuid
     AND canonical_company_id = ${input.companyId}::uuid AND icp_id = ${input.icpId}::uuid FOR UPDATE`;
   const target = await recoveryLead(tx, input);
@@ -367,6 +369,7 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
       const authorizeCompany = () => websiteRecovery
         ? deps.prisma.withWorkspace(input.workspaceId, async (tx) =>
           await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId) &&
+          !await recoveryScoringStopped(tx, { ...input, sourceRejudgeId: input.rejudgeId }) &&
           (await recoveryLead(tx, input)).reason === 'eligible')
         : deps.prisma.withWorkspace(input.workspaceId, async tx =>
           !await mergedWhileQueued(tx, input) &&
@@ -522,6 +525,7 @@ export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
      */
     async enqueueRejudgeQualify(input: RejudgeQualifyInput): Promise<void> {
       await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
+        if (await recoveryScoringStopped(tx, { ...input, sourceRejudgeId: input.rejudgeId }, true)) return;
         await tx.outboxEvent.create({
           data: {
             workspaceId: input.workspaceId,

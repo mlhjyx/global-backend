@@ -1002,6 +1002,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     }
     return fetchWith429Backoff(url, init, {
       ...(ctx?.skipGatewayRateLimitBackoff ? { maxRetries: 0 } : {}),
+      authorizeRetry: ctx?.authorizeExternalAction,
       beforeSend: ctx?.beforeModelWire,
       fetchAttempt: () => this.observeFetch(url, init),
     });

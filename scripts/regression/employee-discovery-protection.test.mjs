@@ -10,6 +10,17 @@ import { SignedDiscoveryAdmissionAuthority } from '../../apps/api/dist/discovery
 import { DiscoveryProtectionController } from '../../apps/api/dist/discovery/discovery-protection.controller.js';
 import { DiscoveryAdmissionController } from '../../apps/api/dist/discovery/discovery-admission.controller.js';
 import { RuntimeWorkAdmissionGuard } from '../../apps/api/dist/runtime/runtime-work-admission.guard.js';
+import { fetchWith429Backoff } from '../../apps/api/dist/model-gateway/providers/provider-wire-helpers.js';
+import { ExternalActionDeniedError } from '../../apps/api/dist/model-gateway/providers/provider-output-error.js';
+import { EmbeddingsClient } from '../../apps/api/dist/infra-clients/embeddings.client.js';
+import { createQualifyActivities } from '../../apps/api/dist/temporal/qualify.activities.js';
+import { protectedProviderSettlement } from '../../apps/api/dist/temporal/discovery.activities.js';
+import { GooglePlacesDiscoveryProvider } from '../../apps/api/dist/discovery/providers/google-places.provider.js';
+import { PublicWebDiscoveryProvider } from '../../apps/api/dist/discovery/providers/public-web.provider.js';
+import { ToolPolicyDenied } from '../../apps/api/dist/tools/tool-policy-denied.js';
+import { createStreamingDiscoveryActivities } from '../../apps/api/dist/temporal/discovery.streaming.activities.js';
+import { qualifyWorkflowArgs } from '../../apps/api/dist/relay/event-payload-helpers.js';
+import { websiteRetryStopped, recoveryScoringStopped } from '../../apps/api/dist/discovery/employee-run-protection.js';
 
 const require = createRequire(new URL('../../apps/api/package.json', import.meta.url));
 const { Reflector } = require('@nestjs/core');
@@ -259,4 +270,261 @@ test('expiry during the write aborts the transaction before a receipt can be com
   await assert.rejects(f.controller.register(ctx, original.runId), invalid);
   assert.equal(f.writes.length, 1);
   assert.equal(f.stored().recorded, null);
+});
+
+test('a model retry checks again after each 429 delay, before counting or sending another call', async () => {
+  let approvals = 0, sent = 0, observed = 0;
+  await assert.rejects(fetchWith429Backoff('https://fixture.invalid', {}, {
+    baseDelayMs: 1, maxDelayMs: 1, maxRetries: 3,
+    beforeSend: () => { observed++; },
+    authorizeRetry: async () => ++approvals === 1,
+    fetchAttempt: async () => { sent++; return new Response('', { status: 429 }); },
+  }), ExternalActionDeniedError);
+  assert.deepEqual({ approvals, sent, observed }, { approvals: 2, sent: 2, observed: 2 });
+});
+
+test('the embedding queue never reuses the permission from a previous slot', async t => {
+  let admitted = false;
+  const client = Object.assign(Object.create(EmbeddingsClient.prototype), {
+    model: 'synthetic', backendMode: 'local', endpointKind: 'gateway', apiKey: id(),
+    baseUrl: 'https://fixture.invalid', dim: 2,
+    semaphore: { async withTenantSlot(ws, fn) {
+      assert.equal(ws, workspace);
+      admitted = true;
+      return fn();
+    } },
+  });
+  const transport = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ data: [{ index: 0, embedding: [1, 0] }] }));
+  const blocked = async () => !admitted;
+  assert.equal(await client.embedQuery('query', 'buyer_company', undefined, workspace, blocked), undefined);
+  assert.deepEqual(await client.embed(['deferred'], undefined, workspace, blocked), []);
+  assert.equal(transport.mock.callCount(), 0);
+  assert.deepEqual(await client.embed(['independent'], undefined, workspace, async () => true), [[1, 0]]);
+  assert.equal(transport.mock.callCount(), 1);
+});
+
+test('a queued score is stopped in the original tenant transaction before reading or writing any buyer', async () => {
+  const checks = [];
+  const prisma = { withWorkspace: (ws, fn) => {
+    assert.equal(ws, workspace);
+    return fn({ async $queryRaw(parts, ...params) {
+      checks.push([parts.join(' '), params]);
+      return [{ stopped: true }];
+    } });
+  } };
+  const acts = createQualifyActivities({ prisma });
+  const { icpId, runId } = original;
+  const input = qualifyWorkflowArgs({ workspaceId: workspace, aggregateId: icpId, payload: { runId } });
+  const result = await acts.scoreCandidates(input);
+  assert.equal(result.scored, 0);
+  assert.deepEqual(result.needsContactCompanyIds, []);
+  assert.equal(checks.length, 1);
+  assert.match(checks[0][0], /public.discovery_run/);
+  assert.ok(checks[0][1].includes(runId) && checks[0][1].includes(workspace));
+});
+
+test('delayed website work and its recovery score retain the same source across metering suffixes', async () => {
+  const { icpId, runId } = original;
+  const companyId = id(), commandId = id(), rejudgeId = id();
+  const retry = { workspaceId: workspace, icpId, companyId, commandId };
+  const input = qualifyWorkflowArgs({ workspaceId: workspace, aggregateId: icpId, payload: { rejudgeId } });
+  assert.equal(input.sourceRejudgeId, rejudgeId);
+  assert.equal(input.discoveryRunId, undefined);
+  const cause = { eventId: rejudgeId, causationId: commandId, payload: { rejudgeId,
+    workspaceId: workspace, icpId, websiteRecovery: true, batches: [{ index: 0, companyIds: [companyId] }] } };
+  let source = runId;
+  const tx = {
+    outboxEvent: {
+      findMany: async () => [cause],
+      findFirst: async ({ where }) => where.eventId === commandId && where.workspaceId === workspace
+        ? { producer: 'discovery.classify_trade_role', correlationId: source,
+          payload: { workspaceId: workspace, companyId, icpId, sourceRunId: source } }
+        : null,
+    },
+    $queryRaw: async (_parts, ...args) => [{ stopped: args.includes(runId) }],
+  };
+  for (const suffix of ['', ':rltail-1', ':rlasync-2']) {
+    source = runId + suffix;
+    assert.equal(await websiteRetryStopped(tx, retry), true);
+    assert.equal(await recoveryScoringStopped(tx, input), true);
+  }
+  source = id();
+  assert.equal(await recoveryScoringStopped(tx, input), false);
+  assert.equal(await websiteRetryStopped(tx, { ...retry, workspaceId: id() }), true);
+  cause.causationId = null;
+  assert.equal(await recoveryScoringStopped(tx, input), true);
+});
+
+test('only absent qualification references may use the independent scoring path', () => {
+  const event = { workspaceId: workspace, aggregateId: original.icpId };
+  assert.deepEqual(qualifyWorkflowArgs({ ...event, payload: {} }), { workspaceId: workspace, icpId: original.icpId });
+  for (const payload of [null, [], { runId: '' }, { runId: 4 }, { rejudgeId: null },
+    { rejudgeId: id(), runId: original.runId }]) {
+    assert.throws(() => qualifyWorkflowArgs({ ...event, payload }), /QUALIFY_OUTBOX_SOURCE_INVALID/);
+  }
+});
+
+test('website retries resolve the original even for an unlabelled broker and never guess a manual grant', async () => {
+  const companyId = id(), commandId = id(), manualId = id();
+  const retry = { workspaceId: workspace, commandId, companyId };
+  let source = original.runId, producer = 'web-origin-broker', reads = 0;
+  const manual = { eventId: id(), aggregateId: original.icpId, causationId: null,
+    payload: { workspaceId: workspace, icpId: original.icpId, rejudgeId: manualId,
+      refreshWebsiteProfile: true, batches: [{ index: 0, companyIds: [companyId] }] } };
+  const tx = {
+    outboxEvent: {
+      findFirst: async () => ({ producer, correlationId: source, payload: { workspaceId: workspace, companyId, sourceRunId: source } }),
+      findMany: async () => [manual],
+    },
+    $queryRaw: async (_parts, ...values) => {
+      reads++;
+      return values.includes(original.runId) ? [{ stopped: true }] : [];
+    },
+  };
+  assert.equal(await websiteRetryStopped(tx, retry), true);
+  assert.equal(reads, 1);
+  for (source of ['unknown', 'unexpected', id(), companyId, original.runId + ':other']) {
+    assert.equal(await websiteRetryStopped(tx, retry), true);
+  }
+  producer = 'discovery.classify_trade_role';
+  source = manualId;
+  assert.equal(await websiteRetryStopped(tx, retry), false);
+  manual.payload.refreshWebsiteProfile = false;
+  assert.equal(await websiteRetryStopped(tx, retry), true);
+  manual.payload.refreshWebsiteProfile = true;
+  manual.payload.batches[0].companyIds = [id()];
+  assert.equal(await websiteRetryStopped(tx, retry), true);
+});
+
+test('independent contact retries keep their company and producer including clipped accounting keys', async () => {
+  const companyId = id(), retry = { workspaceId: workspace, commandId: id(), companyId };
+  const sourceKeys = [
+    'discovery.run:company:' + companyId + ':' + 'b'.repeat(64),
+    'recrawl:rl-test:' + companyId + ':' + id(),
+    'recrawl:' + 'a'.repeat(68) + ':' + companyId + ':' + id(),
+  ];
+  for (const key of sourceKeys) {
+    const check = async (sourceRunId, producer = 'contact.find_decision_makers') => websiteRetryStopped({
+      outboxEvent: { findFirst: async () => ({ producer, correlationId: sourceRunId,
+        payload: { workspaceId: workspace, companyId, sourceRunId } }) },
+    }, retry);
+    const stored = key.slice(0, 120);
+    assert.equal(await check(stored), false);
+    assert.equal(await check(stored.slice(0, -1)), true);
+    assert.equal(await check(stored.replace(companyId, id())), true);
+    assert.equal(await check(stored, 'web-origin-broker'), true);
+  }
+});
+
+test('a stopped adapter cannot turn an unsent query into a successful empty result', () => {
+  const returned = (records, costCents) => ({ status: 'fulfilled', value: { r: { records, costCents } } });
+  const empty = returned([], 0);
+  const rejected = { status: 'rejected', reason: new Error('no receipt') };
+  const page = returned([{ externalId: 'first-page' }], 0);
+  const paidEmpty = returned([], 4);
+  assert.deepEqual(protectedProviderSettlement([empty], new Set()), { pending: false, confirmed: [true] });
+  assert.deepEqual(protectedProviderSettlement([empty], new Set([0])), { pending: true, confirmed: [false] });
+  assert.deepEqual(protectedProviderSettlement([paidEmpty, empty, rejected, page, paidEmpty], new Set([1, 3, 4])),
+    { pending: true, confirmed: [true, false, false, true, true] });
+  assert.deepEqual(protectedProviderSettlement([rejected, empty], new Set([0])),
+    { pending: true, confirmed: [false, true] });
+});
+
+const partialQuery = {
+  sourceClass: 'industry_data', keywords: ['pumps', 'valves', 'machinery'],
+  filters: { country: 'IT', cities: ['Milano', 'Roma', 'Torino'] }, limit: 20,
+};
+
+test('a denied later cell retains only returned Places records and charges, including paid empty responses', async () => {
+  const denial = new ToolPolicyDenied('google_places.discover', 'suppression_action_gate');
+  const context = { workspaceId: workspace, runId: original.runId };
+  for (const withCompany of [true, false]) {
+    let calls = 0;
+    const places = withCompany
+      ? [{ placeId: 'syntheticE05places01', name: 'Industrial Pumps Srl', countryCode: 'IT', websiteUri: 'https://pump.example/' }]
+      : [];
+    const provider = new GooglePlacesDiscoveryProvider({
+      env: {}, maxQueriesPerQuery: 3, broker: { async invoke(tool) {
+        assert.equal(tool, 'google_places.discover');
+        if (++calls > 1) throw denial;
+        return { data: { places }, costCents: 4 };
+      } },
+    });
+    const result = await provider.discoverCompanies(partialQuery, context, {
+      isEmployeeProtectionDenial: error => error === denial, captureProviderResults: true,
+    });
+    assert.equal(calls, 2);
+    assert.equal(result.records.length, Number(withCompany));
+    assert.equal(result.costCents, 4);
+    assert.equal(result.resultCapture.stage, 'PLACES_PARTIAL');
+    calls = 0;
+    await assert.rejects(provider.discoverCompanies(partialQuery, context), error => error === denial);
+    assert.equal(calls, 2);
+  }
+});
+
+test('interrupted web search retains the reported charge without starting company extraction', async () => {
+  const denial = new ToolPolicyDenied('serper.search', 'suppression_action_gate');
+  const context = { workspaceId: workspace, runId: original.runId };
+  let calls = 0;
+  const provider = new PublicWebDiscoveryProvider({
+    gateway: {}, broker: { async invoke() {
+      if (++calls > 1) throw denial;
+      return { data: { results: [{ title: 'Synthetic hit', url: 'https://pump.example/' }] }, costCents: 1 };
+    } },
+  });
+  const result = await provider.discoverCompanies(partialQuery, context, { isEmployeeProtectionDenial: error => error === denial });
+  assert.equal(calls, 2);
+  assert.deepEqual(result.records, []);
+  assert.equal(result.costCents, 1);
+  assert.equal(result.diagnostics.partial, true);
+  calls = 0;
+  await assert.rejects(provider.discoverCompanies(partialQuery, context, { isEmployeeProtectionDenial: () => false }),
+    error => error === denial);
+  assert.equal(calls, 2);
+});
+
+test('a protected finalizer releases the run before waiting and never publishes over a settled outcome', async (t) => {
+  const { runId, icpId, planId } = original;
+  const input = { workspaceId: workspace, runId, icpId, planId, status: 'CANCELLED', summary: {} };
+  const command = require('./dist/temporal/customer-command.repository.js');
+  const activity = require('./dist/temporal/activity-heartbeat.js');
+  t.mock.method(command, 'loadDiscoveryOperationContext', async () => ({}));
+  let inTransaction = false, closed = false;
+  const steps = [];
+  const tx = {
+    async $queryRaw(parts, ...values) {
+      const sql = parts.join(' ');
+      assert.equal(inTransaction, true);
+      assert(values.includes(workspace) && values.includes(runId));
+      if (sql.includes('FOR NO KEY UPDATE')) { steps.push('lock'); return [{ id: runId }]; }
+      if (sql.includes('execution_operation')) {
+        assert.match(sql, /statement_timestamp\(\)/);
+        assert.match(sql, /IN_FLIGHT/);
+        assert(values.includes(940000));
+        steps.push('pending');
+        return [{ pending: true }];
+      }
+      return [{ stopped: true }];
+    },
+    discoveryRun: { findUnique: async () => ({
+      status: closed ? 'PARTIAL' : 'RUNNING', phases: { stopRequestedAt: 'recorded' },
+    }) },
+  };
+  const prisma = { async withWorkspace(ws, fn) {
+    assert.equal(ws, workspace);
+    inTransaction = true;
+    try { return await fn(tx); } finally { inTransaction = false; steps.push('released'); }
+  } };
+  const acts = createStreamingDiscoveryActivities({ prisma, fitCache: {}, singleflight: {}, sharedFactsHook: {} });
+  await assert.rejects(acts.finalizeStreamingRun(input), error =>
+    error.nonRetryable === true && error.type === 'DISCOVERY_PROTECTED_QUERY_PENDING');
+  assert.deepEqual(steps.splice(0), ['lock', 'pending', 'released']);
+  t.mock.method(activity, 'currentActivityContext', () => ({
+    heartbeat({ stage }) { assert.equal(stage, 'await_query_receipt'); steps.push('heartbeat'); },
+    async sleep() { assert.equal(inTransaction, false); steps.push('wait'); closed = true; },
+  }));
+  await acts.finalizeStreamingRun(input);
+  assert.deepEqual(steps, ['lock', 'pending', 'released', 'heartbeat', 'wait', 'lock', 'released']);
 });

@@ -13,6 +13,7 @@ import { lookup } from 'node:dns/promises';
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
 import type { ResolvedAddress } from './net-guard';
 import type { ObserveDomainLookupPhase } from '../runtime/domain-lookup-timing';
+import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 
 export type SearxCategory =
   | 'general'
@@ -264,12 +265,18 @@ export async function searxSearch(
   signal?: AbortSignal,
   observeLookup?: ObserveDomainLookupPhase,
   strictResponse = false,
+  beforeRequest?: () => Promise<void>,
 ): Promise<SearxResponse> {
   const params = searchParams(query);
 
   observeLookup?.('adapterQueue');
   return semaphore.withTenantSlot(workspaceId, async () => {
     signal?.throwIfAborted();
+    // The broker's check predates this tenant queue and any previous page.
+    if (beforeRequest) {
+      await beforeRequest();
+      signal?.throwIfAborted();
+    }
     observeLookup?.('searxng');
     let json: Partial<SearxResponse> & { unresponsive_engines?: unknown };
     const timeout = AbortSignal.timeout(timeoutMs);
@@ -432,15 +439,17 @@ export async function searxSearchPaged(
   workspaceId?: string,
   signal?: AbortSignal,
   observeLookup?: ObserveDomainLookupPhase,
+  beforeRequest?: () => Promise<void>,
 ): Promise<SearxResult[]> {
   const out: SearxResult[] = [];
   const seen = new Set<string>();
   for (let p = 1; p <= pages; p++) {
     let resp: SearxResponse;
     try {
-      resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal, observeLookup);
+      resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal, observeLookup, false, beforeRequest);
     } catch (error) {
       signal?.throwIfAborted();
+      if (isTerminalExternalActionPolicyDenied(error)) throw error;
       if (
         p === 1 &&
         out.length === 0 &&

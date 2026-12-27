@@ -1454,7 +1454,8 @@ async function discoverCompanyContacts(
       }))].slice(0, 5);
       if (directoryPages.length && !domains.includes(domain)) domains.push(domain);
       if (domains.length && await authorizeExternalAction()) {
-        const mx = await Promise.all(domains.map(async (host) => await websiteDomainHasMx(host) ? host : null));
+        const mx = await Promise.all(domains.map(async (host) =>
+          await authorizeExternalAction() && await websiteDomainHasMx(host) ? host : null));
         adapterDiagnostics.websitePublishedEmails = new Set(published.map(({ email }) => email)).size;
         directoryDomainHasMx = mx.includes(domain);
         adapterDiagnostics.websiteMxDomains = mx.filter(Boolean).length;

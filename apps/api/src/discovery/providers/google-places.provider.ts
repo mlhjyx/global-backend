@@ -237,6 +237,12 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
         totalCostCents += Number.isSafeInteger(res.costCents) && res.costCents > 0 ? res.costCents : 0;
         degraded = res.degraded === true;
       } catch (err) {
+        // A denied grid cell has no confirmed result. Return just the cells
+        // already processed, including a paid response with no places.
+        if ((dedup.size || totalCostCents) && opts?.isEmployeeProtectionDenial?.(err) && !collector.isForwardingFailure(err)) {
+          partialCapture = true;
+          break;
+        }
         if (
           collector.isForwardingFailure(err) ||
           isDiscoveryCompanyLineageInvalid(err) ||

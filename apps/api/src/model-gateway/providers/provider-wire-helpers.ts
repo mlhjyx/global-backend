@@ -1,4 +1,5 @@
 import type { ReasoningEffort } from '../types';
+import { ExternalActionDeniedError } from './provider-output-error';
 
 /**
  * Wire-level helpers for OpenAICompatibleProvider:
@@ -237,13 +238,31 @@ async function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise
 export async function fetchWith429Backoff(
   url: string,
   init: RequestInit,
-  opts: { maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number; beforeSend?: () => void; fetchAttempt?: typeof fetch } = {},
+  opts: {
+    maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number;
+    authorizeRetry?: () => Promise<boolean>;
+    beforeSend?: () => void; fetchAttempt?: typeof fetch;
+  } = {},
 ): Promise<Response> {
   const maxRetries = opts.maxRetries ?? DEFAULT_429_MAX_RETRIES;
   const baseDelayMs = opts.baseDelayMs ?? DEFAULT_429_BASE_DELAY_MS;
   const maxDelayMs = opts.maxDelayMs ?? DEFAULT_429_MAX_DELAY_MS;
   let attempt = 0;
   for (;;) {
+    // The gateway authorized the first attempt. Recheck after every 429 wait,
+    // before observing or sending another physical request.
+    if (attempt > 0 && opts.authorizeRetry) {
+      init.signal?.throwIfAborted();
+      let allowed: boolean;
+      try {
+        allowed = await opts.authorizeRetry();
+      } catch (cause) {
+        init.signal?.throwIfAborted();
+        throw new ExternalActionDeniedError(undefined, { cause });
+      }
+      init.signal?.throwIfAborted();
+      if (allowed !== true) throw new ExternalActionDeniedError();
+    }
     if (opts.beforeSend) {
       init.signal?.throwIfAborted();
       opts.beforeSend();

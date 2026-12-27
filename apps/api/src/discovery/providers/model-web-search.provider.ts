@@ -236,12 +236,13 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     };
   }
 
-  private searcher(ctx: ExecutionContext): (q: string, market?: SearchMarket) => Promise<readonly WebSearchToolHit[]> {
-    const broker = this.deps.broker!;
+  private searcher(
+    ctx: ExecutionContext, invoke: ExecutionBroker['invoke'],
+  ): (q: string, market?: SearchMarket) => Promise<readonly WebSearchToolHit[]> {
     const mode = this.executor();
     if (mode === 'serper') {
       return async (q, market) => {
-        const res = await broker.invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
+        const res = await invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
           'serper.search',
           { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
@@ -252,7 +253,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     }
     if (mode === 'brave') {
       return async (q, market) => {
-        const res = await broker.invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
+        const res = await invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
           'brave.search',
           { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
@@ -263,7 +264,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     }
     if (mode === 'exa') {
       return async (q, market) => {
-        const res = await broker.invoke<{ mode: 'search'; query: string; market?: SearchMarket }, SearchProviderOutput>(
+        const res = await invoke<{ mode: 'search'; query: string; market?: SearchMarket }, SearchProviderOutput>(
           'exa.search',
           { mode: 'search', query: q, ...(market && { market }) },
           this.toolCtx(ctx),
@@ -273,7 +274,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     return async (q, market) => {
-      const res = await broker.invoke<{ q: string; market?: SearchMarket }, SearxngSearchOutput>(
+      const res = await invoke<{ q: string; market?: SearchMarket }, SearxngSearchOutput>(
         'searxng.search',
         { q, ...(market && { market }) },
         this.toolCtx(ctx),
@@ -282,10 +283,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     };
   }
 
-  private async readSearchSource(hit: WebSearchToolHit, ctx: ExecutionContext, ukRegistryAllowed: boolean): Promise<SearchPageEvidence | null> {
+  private async readSearchSource(
+    hit: WebSearchToolHit, ctx: ExecutionContext, ukRegistryAllowed: boolean, invoke: ExecutionBroker['invoke'],
+  ): Promise<SearchPageEvidence | null> {
     const from = hostOf(hit.url);
     if (!from || isPersonProfileUrl(hit.url)) return null;
-    const result = await this.deps.broker!.invoke<{ url: string; maxChars: number; ukRegistrationEvidence?: true }, {
+    const result = await invoke<{ url: string; maxChars: number; ukRegistrationEvidence?: true }, {
       url: string; text: string; contentHash: string;
     }>('crawl4ai.fetch', { url: hit.url, maxChars: 12_000, ...(ukRegistryAllowed ? { ukRegistrationEvidence: true } : {}) }, this.toolCtx(ctx));
     const page = result.data;
@@ -305,9 +308,11 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       : null;
   }
 
-  private async checkUkRegistry(companyNumber: string, ctx: ExecutionContext): Promise<SearchRegistryEvidence | null> {
+  private async checkUkRegistry(
+    companyNumber: string, ctx: ExecutionContext, invoke: ExecutionBroker['invoke'],
+  ): Promise<SearchRegistryEvidence | null> {
     const { onDurableReceipt: _noAuxiliaryCompanyReceipt, ...toolContext } = this.toolCtx(ctx);
-    const result = await this.deps.broker!.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
+    const result = await invoke<CompaniesHouseInput, CompaniesHouseOutput>(
       'companies_house.search',
       { op: 'search', query: companyNumber, limit: 5, boundedRegistryDiscovery: true },
       toolContext,
@@ -443,7 +448,16 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     let verifiedSources: readonly SearchEvidence[];
     const markets = searchMarketContextEnabled(this.env) ? resolveSearchMarkets(query) : [];
     const ukRegistryAllowed = evidenceAllowed && (markets.some(market => market.countryISO2 === 'GB') || this.marketHint(query) === 'GB');
-    const searcher = this.searcher(ctx);
+    // Exploratory tool hits cannot attest a company. Only a confirmed stop needs
+    // the charges already returned by this invocation's broker, never model spend.
+    let returnedCostCents = 0;
+    const broker = this.deps.broker;
+    const invoke: ExecutionBroker['invoke'] = async <I, O>(tool: string, input: I, toolContext: ToolContext) => {
+      const result = await broker.invoke<I, O>(tool, input, toolContext);
+      if (Number.isSafeInteger(result.costCents) && result.costCents > 0) returnedCostCents += result.costCents;
+      return result;
+    };
+    const searcher = this.searcher(ctx, invoke);
     const baseModelContext = this.modelCtx(ctx);
     const searchModelContext = markets.length
       ? { ...baseModelContext, promptTrace: { marketLocalized: true as const } } : baseModelContext;
@@ -485,10 +499,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
             return rows;
           },
           ...(evidenceAllowed
-            ? { readSource: (hit: WebSearchToolHit) => optionalEvidence(signal, () => this.readSearchSource(hit, ctx, ukRegistryAllowed)) }
+            ? { readSource: (hit: WebSearchToolHit) => optionalEvidence(signal, () => this.readSearchSource(hit, ctx, ukRegistryAllowed, invoke)) }
             : {}),
           ...(ukRegistryAllowed
-            ? { lookupRegistry: (number: string) => optionalEvidence(signal, () => this.checkUkRegistry(number, ctx)) }
+            ? { lookupRegistry: (number: string) => optionalEvidence(signal, () => this.checkUkRegistry(number, ctx, invoke)) }
             : {}),
         },
         {
@@ -516,7 +530,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       );
     } catch (error) {
       signal?.throwIfAborted();
-      if (isExecutionControlError(error)) throw error;
+      if (isExecutionControlError(error)) {
+        if (returnedCostCents > 0 && opts?.isEmployeeProtectionDenial?.(error)) {
+          return { ...this.emptyLineage(), costCents: returnedCostCents };
+        }
+        throw error;
+      }
       if (error instanceof SearxngLookupUnavailable) {
         console.warn(
           `[model_web_search] explore failed: searxng upstream unavailable (kind=${error.kind}, reason=${(error.upstreamReason ?? error.message).slice(0, 120)})`,
@@ -561,12 +580,11 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     } catch (error) {
       signal?.throwIfAborted();
       const settledReason = settledModelFailureReason(error);
-      if (
-        collector.isForwardingFailure(error) ||
-        isDiscoveryCompanyLineageInvalid(error) ||
-        (settledReason === undefined && isExecutionControlError(error))
-      ) {
-        throw error;
+      if (collector.isForwardingFailure(error) || isDiscoveryCompanyLineageInvalid(error)) throw error;
+      let costCents = 0;
+      if (settledReason === undefined && isExecutionControlError(error)) {
+        if (!returnedCostCents || !opts?.isEmployeeProtectionDenial?.(error)) throw error;
+        costCents = returnedCostCents;
       }
       // 网关已结算出不可用答案（无持久结果）：记 failed，血缘仍然有效（记录数为 0）。
       // 其余失败结果未知——finish([]) 后血缘为 undefined，执行面 fail-closed。
@@ -575,7 +593,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       const observation = collector.finish([]);
       return {
         records: [],
-        costCents: 0,
+        costCents,
         lineage: buildDiscoveryCompanyResultLineage({
           providerKey: PROVIDER_KEY,
           recordCount: 0,

@@ -23,6 +23,13 @@ export async function runBypassStreamingContactEnrichment(
     .update(`streaming-contact-enrichment:v1:${workspaceId}:${runId}:${companyId}`)
     .digest('hex');
   const [claim] = await database.withWorkspace(workspaceId, (tx) => tx.$queryRaw<{ id: string }[]>`
+    WITH active_run AS MATERIALIZED (
+      SELECT r.id FROM public.discovery_run r
+      WHERE r.workspace_id = ${workspaceId}::uuid AND r.workspace_id = public.current_workspace_id()
+        AND r.id = ${runId}::uuid AND r.status IN ('RUNNING', 'DONE', 'PARTIAL')
+        AND NULLIF(btrim(r.phases->>'stopRequestedAt'), '') IS NULL
+      FOR NO KEY UPDATE
+    )
     UPDATE public.discovery_company_job j
     SET contact_enrichment_operation_ref = ${operationRef},
         contact_enrichment_started_at = date_trunc('milliseconds', clock_timestamp()),
@@ -30,11 +37,7 @@ export async function runBypassStreamingContactEnrichment(
     WHERE j.workspace_id = ${workspaceId}::uuid AND j.run_id = ${runId}::uuid
       AND j.canonical_company_id = ${companyId}::uuid AND j.verdict_deep = 'match'
       AND j.contact_enrichment_operation_ref IS NULL
-      AND EXISTS (
-        SELECT 1 FROM public.discovery_run r
-        WHERE r.workspace_id = j.workspace_id AND r.id = j.run_id
-          AND r.status IN ('RUNNING', 'DONE', 'PARTIAL')
-      )
+      AND j.run_id IN (SELECT id FROM active_run)
       AND EXISTS (
         SELECT 1 FROM public.canonical_company c
         WHERE c.workspace_id = j.workspace_id AND c.id = j.canonical_company_id AND c.status <> 'SUPPRESSED'
