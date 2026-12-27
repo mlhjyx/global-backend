@@ -114,11 +114,18 @@ export async function checkAdmission(
   const { workspaceId, planId, confirmationId } = binding;
   const latest = await latestConfirmation(tx, workspaceId, plan);
   if (!latest || latest.id !== confirmationId || latest.digestVersion !== 2) scopeConflict('CONFIRMATION_STALE');
+  if (latest.employeeEvidenceRef != null &&
+      (latest.confirmedBy !== ctx.userId || latest.confirmedBy !== binding.requestedBy)) throw managedTaskForbidden();
   const { scope, routes } = await confirmedScope(tx, ctx, plan, latest, preview);
   const queries = plan.queries as unknown as PlanQueryShape[];
   if (queries.length > STATELESS_TASK_HARD_LIMITS.maxPlanQueries) scopeConflict('INVALID_PLAN');
   const coverage = await eligibleQueries(tx, providers, queries, routes);
-  return { ...coverage, icp: scope.icp, snapshot: (runId: string) => createRunIcpSnapshot({
+  // The SaaS preview checks the original confirmation, never a newly computed display digest.
+  const employeeConfirmationEvidence = preview && latest.employeeEvidenceRef != null ? {
+    reference: latest.employeeEvidenceRef, confirmationAttemptId: latest.confirmationAttemptId,
+    action: latest.action, expectedVersion: latest.expectedVersion, seenScopeDigest: latest.seenScopeDigest,
+  } : undefined;
+  return { ...coverage, employeeConfirmationEvidence, icp: scope.icp, snapshot: (runId: string) => createRunIcpSnapshot({
     workspaceId, planId, runId, confirmationId, executionScopeDigest: scope.executionScopeDigest,
     icp: scope.icp, documentClaimDependencyDigests: scope.claims, sourceDegradations: coverage.sourceDegradations,
   }) };

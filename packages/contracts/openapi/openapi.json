@@ -12095,6 +12095,44 @@
                         },
                         "queryCount": {
                           "type": "integer"
+                        },
+                        "employeeConfirmationEvidence": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "description": "仅供受管服务核对新执行的原确认。已有运行或历史缺证时省略。",
+                          "required": [
+                            "reference",
+                            "confirmationAttemptId",
+                            "action",
+                            "expectedVersion",
+                            "seenScopeDigest"
+                          ],
+                          "properties": {
+                            "reference": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "confirmationAttemptId": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "action": {
+                              "type": "string",
+                              "enum": [
+                                "confirm",
+                                "reconfirm"
+                              ]
+                            },
+                            "expectedVersion": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 2147483646
+                            },
+                            "seenScopeDigest": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            }
+                          }
                         }
                       }
                     }
@@ -36981,6 +37019,11 @@
           "confirmationAttemptId": {
             "type": "string",
             "format": "uuid"
+          },
+          "employeeEvidenceRef": {
+            "type": "string",
+            "format": "uuid",
+            "description": "SaaS 内部生成的 UUIDv4，仅用于核对原确认，不授予执行权限。"
           }
         },
         "required": [

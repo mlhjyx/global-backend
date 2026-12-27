@@ -169,7 +169,9 @@ export class DiscoveryService {
       if (prior && 'rejectedCode' in prior) scopeConflict(prior.rejectedCode, undefined, prior.details);
       if (prior) return { confirmationId: binding.confirmationId, runId: prior.id, status: prior.status };
       const checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority, true);
-      return { confirmationId: binding.confirmationId, sourceDegradations: checked.sourceDegradations, queryCount: checked.queries.length };
+      return { confirmationId: binding.confirmationId, sourceDegradations: checked.sourceDegradations,
+        queryCount: checked.queries.length,
+        ...(checked.employeeConfirmationEvidence ? { employeeConfirmationEvidence: checked.employeeConfirmationEvidence } : {}) };
     }, { isolationLevel: 'RepeatableRead' });
   }
 

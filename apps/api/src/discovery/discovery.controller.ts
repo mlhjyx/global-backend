@@ -490,6 +490,16 @@ export class DiscoveryController {
     runId: { type: 'string', format: 'uuid' }, status: { type: 'string' },
     confirmationId: { type: 'string', format: 'uuid' }, sourceDegradations: { type: 'array', items: { type: 'string' } },
     queryCount: { type: 'integer' },
+    employeeConfirmationEvidence: {
+      type: 'object', additionalProperties: false, description: '仅供受管服务核对新执行的原确认。已有运行或历史缺证时省略。',
+      required: ['reference', 'confirmationAttemptId', 'action', 'expectedVersion', 'seenScopeDigest'],
+      properties: {
+        reference: { type: 'string', format: 'uuid' }, confirmationAttemptId: { type: 'string', format: 'uuid' },
+        action: { type: 'string', enum: ['confirm', 'reconfirm'] },
+        expectedVersion: { type: 'integer', minimum: 1, maximum: 2147483646 },
+        seenScopeDigest: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      },
+    },
   } })
   async previewExecution(@Ctx() ctx: RequestContext, @Param('planId', ParseUUIDPipe) planId: string,
     @Body() dto: ExecuteQueryPlanDto) {
