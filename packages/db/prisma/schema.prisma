@@ -3423,6 +3423,7 @@ model DiscoveryPlanConfirmation {
   sellerCompanyId       String   @map("seller_company_id") @db.Uuid
   confirmedBy           String   @map("confirmed_by")
   confirmationAttemptId String   @map("confirmation_attempt_id") @db.Uuid
+  employeeEvidenceRef   String?  @map("employee_evidence_ref") @db.Uuid
   action                String
   expectedVersion       Int      @map("expected_version")
   confirmedVersion      Int      @map("confirmed_version")

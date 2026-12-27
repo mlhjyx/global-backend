@@ -14,6 +14,7 @@ import {
   IsOptional,
   IsString,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 
@@ -290,6 +291,9 @@ export class ConfirmScopeDto {
   @Matches(/^[0-9a-f]{64}$/) seenScopeDigest!: string;
   @ApiProperty({ format: 'uuid' })
   @IsUUID() confirmationAttemptId!: string;
+  @ApiPropertyOptional({ format: 'uuid', description: 'SaaS 内部生成的 UUIDv4，仅用于核对原确认，不授予执行权限。' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsUUID('4') employeeEvidenceRef?: string;
 }
 
 export class ConfirmationSummaryDto {

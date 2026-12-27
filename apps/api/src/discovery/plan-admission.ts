@@ -15,6 +15,7 @@ export type ManagedBinding = {
   attemptId: string; requestSha256: string; taskRef: { taskId: string; taskRunId: string };
 };
 type AdmissionMode = 'preview' | 'dispatch';
+export const EMPLOYEE_EVIDENCE_REF_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 // Server-only transaction port for a workbench-signed task binding.
 export abstract class ManagedAdmissionAuthority {
@@ -109,16 +110,33 @@ export async function confirmedScope(
 export async function checkAdmission(
   tx: Tx, ctx: RequestContext, plan: DiscoveryQueryPlan, binding: ManagedBinding,
   providers: DiscoveryProviderRegistry, authority: ManagedAdmissionAuthority, preview = false,
+  employeeEvidenceHeader?: unknown,
 ) {
   if (authority.isStrictWorkspace?.(ctx.workspaceId) === false) throw managedAdmissionUnavailable();
   const { workspaceId, planId, confirmationId } = binding;
   const latest = await latestConfirmation(tx, workspaceId, plan);
   if (!latest || latest.id !== confirmationId || latest.digestVersion !== 2) scopeConflict('CONFIRMATION_STALE');
+  // Only fresh admissions reach this point. Older callers cannot check the employee's original permission.
+  const reference = latest.employeeEvidenceRef;
+  if (reference != null && (latest.confirmedBy !== ctx.userId || latest.confirmedBy !== binding.requestedBy ||
+      !EMPLOYEE_EVIDENCE_REF_PATTERN.test(reference))) throw managedTaskForbidden();
+  if (preview) {
+    if ((reference != null || employeeEvidenceHeader !== undefined) && employeeEvidenceHeader !== '1')
+      throw managedTaskForbidden();
+  } else if (employeeEvidenceHeader !== (reference ?? undefined)) {
+    // A historical confirmation must never acquire evidence at dispatch.
+    throw managedTaskForbidden();
+  }
   const { scope, routes } = await confirmedScope(tx, ctx, plan, latest, preview);
   const queries = plan.queries as unknown as PlanQueryShape[];
   if (queries.length > STATELESS_TASK_HARD_LIMITS.maxPlanQueries) scopeConflict('INVALID_PLAN');
   const coverage = await eligibleQueries(tx, providers, queries, routes);
-  return { ...coverage, icp: scope.icp, snapshot: (runId: string) => createRunIcpSnapshot({
+  // The SaaS preview checks the original confirmation, never a newly computed display digest.
+  const employeeConfirmationEvidence = preview && reference != null ? {
+    reference, confirmationAttemptId: latest.confirmationAttemptId,
+    action: latest.action, expectedVersion: latest.expectedVersion, seenScopeDigest: latest.seenScopeDigest,
+  } : undefined;
+  return { ...coverage, employeeConfirmationEvidence, icp: scope.icp, snapshot: (runId: string) => createRunIcpSnapshot({
     workspaceId, planId, runId, confirmationId, executionScopeDigest: scope.executionScopeDigest,
     icp: scope.icp, documentClaimDependencyDigests: scope.claims, sourceDegradations: coverage.sourceDegradations,
   }) };

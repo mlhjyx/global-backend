@@ -62,4 +62,8 @@
 
 [长期回归](../../scripts/regression/discovery-stop.test.mjs)直接调用现有生产逻辑，仅用虚构材料。执行 `node --experimental-strip-types --test scripts/regression/discovery-stop.test.mjs`。本地 full 和 CI 都执行，fast 仅作快速检查。新增长期用例须有明确不变量、正常与失败对照、能使测试失败的反例，并同步登记到仓库检查、本地 full 和 CI。普通临时探针仍留在任务证据目录，不整目录放行。脚本和规则不得依赖个人目录。
 
+[受管调查的原确认与执行预览](../../scripts/regression/employee-confirmation-evidence.test.mjs)调用已构建的确认、准入与执行服务，使用合成身份和事务。运行 `node --test scripts/regression/employee-confirmation-evidence.test.mjs`。只在首次确认时保存可选的 SaaS 内部引用。同号重放和旧记录不得补写。带引用的新准入须核对原确认人、实际用户与请求发起人。原确认回执不返回该引用，只有通过受管任务核验的新执行预览向 SaaS 返回原依据。引用本身不授予执行权。发布时先迁移引擎库，再切兼容引擎，最后按同版本合同切换 SaaS。真实迁移、历史数据、数据库隔离及跨服务一致性须另外核验。
+
+新版 SaaS 以 `X-Employee-Evidence-Version: 1` 请求受管执行预览，正式执行携带 `X-Employee-Evidence-Ref`。引擎仅在新准入时核实这两处单值请求头。带有员工证据的原确认必须同时满足原身份、任务权限和对应的校验要求。旧键已受理和已拒绝的回执按原流程核对。原业务摘要与执行快照不变。切换前暂停相关新增写入，排空旧实例与在途请求后再验证恢复。
+
 [优先复核热点](../../apps/api/src/temporal/discovery.streaming.activities.ts)在多条业务路径间共享。修改前查最近提交、同文件在途工作和上下游，指定唯一写入人。文件超过 1000 行仅作筛查提示。修改高频共享逻辑时先固定行为，评估能否用现有接口或独立模块缩小改动范围，禁止为行数而搬代码。涉及核心路径的独审必须比对原始目标和最终差异，并保留退回与复验记录。

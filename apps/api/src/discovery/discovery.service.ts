@@ -153,7 +153,7 @@ export class DiscoveryService {
 
   async previewExecution(ctx: RequestContext, planId: string, confirmationId: string, attemptId: string,
     taskRef: { taskId: string; taskRunId: string }, revision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
-    deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string) {
+    deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string, employeeEvidenceVersion?: unknown) {
     requireManagedAttempt(confirmationId, attemptId, taskRef);
     prepareDiscoveryExecutionMetadata(planId, attemptId, revision, taskRef);
     const { requestSha256 } = discoveryExecutionDigest(ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, revision, deliveryTarget, resumeRunId);
@@ -168,8 +168,10 @@ export class DiscoveryService {
       const prior = await priorAttempt(tx, ctx, plan.id, binding.attemptId, requestSha256, binding.confirmationId);
       if (prior && 'rejectedCode' in prior) scopeConflict(prior.rejectedCode, undefined, prior.details);
       if (prior) return { confirmationId: binding.confirmationId, runId: prior.id, status: prior.status };
-      const checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority, true);
-      return { confirmationId: binding.confirmationId, sourceDegradations: checked.sourceDegradations, queryCount: checked.queries.length };
+      const checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority, true, employeeEvidenceVersion);
+      return { confirmationId: binding.confirmationId, sourceDegradations: checked.sourceDegradations,
+        queryCount: checked.queries.length,
+        ...(checked.employeeConfirmationEvidence ? { employeeConfirmationEvidence: checked.employeeConfirmationEvidence } : {}) };
     }, { isolationLevel: 'RepeatableRead' });
   }
 
@@ -183,6 +185,7 @@ export class DiscoveryService {
     confirmationId?: string,
     deliveryTarget?: DiscoveryDeliveryTarget,
     resumeRunId?: string,
+    employeeEvidenceRef?: unknown,
   ) {
     requireManagedAttempt(confirmationId, attemptId, taskRef);
     if (ctx.discoveryV3Task && !confirmationId) throw managedTaskForbidden();
@@ -214,7 +217,7 @@ export class DiscoveryService {
       let activeIcp: { companyId: string; companyAttributes: Prisma.JsonValue };
       if (binding && authority) {
         try {
-          checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority);
+          checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority, false, employeeEvidenceRef);
         } catch (error) {
           return recordRejection(tx, binding, plan.icpId, error, ctx.discoveryV3Task?.dispatchNotAfter);
         }

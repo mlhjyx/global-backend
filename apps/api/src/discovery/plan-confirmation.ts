@@ -117,6 +117,7 @@ export async function recordConfirmation(tx: Tx, ctx: RequestContext, planId: st
   const key = { workspaceId: ctx.workspaceId, planId, confirmationAttemptId };
   const prior = await tx.discoveryPlanConfirmation.findFirst({ where: key });
   if (prior) {
+    // Replaying a receipt can neither attach missing evidence nor replace the original reference.
     if (prior.confirmedBy !== ctx.userId || prior.action !== action || prior.expectedVersion !== expectedVersion ||
         prior.seenScopeDigest !== seenScopeDigest || ![1, 2].includes(prior.digestVersion)) scopeConflict('CONFIRMATION_BINDING_CONFLICT', plan.version);
     return receipt(prior);
@@ -132,6 +133,7 @@ export async function recordConfirmation(tx: Tx, ctx: RequestContext, planId: st
   });
   return receipt(await tx.discoveryPlanConfirmation.create({ data: {
     ...key, seenScopeDigest, executionScopeDigest: scope.executionScopeDigest, summary: scope.summary, action, expectedVersion, confirmedVersion: next.version, confirmedStatus: next.status,
+    employeeEvidenceRef: input.employeeEvidenceRef,
     confirmedBy: ctx.userId, digestVersion: 2, icpId: plan.icpId, sellerCompanyId: scope.summary.sellerCompanyId,
   } }));
 }
