@@ -51,8 +51,7 @@ import { queryTaxonomyTerms, queryableIndustryNodes } from '../discovery/query-t
 import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
-import { parseConfiguredLawfulBasis } from './backlog.activities';
-import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
+import { parseConfiguredLawfulBasis, stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { artifactSubjectSkipReason } from '../tools/artifact-subject-denial';
 import {
   judgeFitCompany,

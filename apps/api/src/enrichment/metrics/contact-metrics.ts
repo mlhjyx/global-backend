@@ -2,8 +2,7 @@ import { REPRESENTATIVE_LEAD_SQL } from '../../lead/lead-query-hygiene';
 import type { PrismaClient } from '@prisma/client';
 
 /**
- * P1-17：联系人工程指标（计划 §2.3.12，G10）——周报脚本与 CONTACT_WEEKLY_REPORT
- * Schedule 共用的计算层。
+ * P1-17：联系人工程指标（计划 §2.3.12，G10）的周报计算层。
  *
  * 口径纪律：
  *  - 全部指标按**窗口**（since..until）或**当前快照**计算，SQL 只读；
@@ -15,7 +14,7 @@ import type { PrismaClient } from '@prisma/client';
  *
  * 告警按计划 §2.3.12 三条：VALID 覆盖率连续下降、验证错误率、获客成本超限。
  * 评估是纯函数（输入为两周/三周聚合），渠道接线（通知）留给后续切片——
- * 当前输出进周报正文与 Schedule 的返回值。
+ * 当前输出进周报正文。
  */
 
 export interface ContactMetricsWindow {
@@ -425,7 +424,7 @@ export function evaluateContactWeeklyAlerts(input: {
 }
 
 // ---------------------------------------------------------------------------
-// 周报快照（contact_metrics_snapshot，平台表）：Schedule 每周写一行，
+// 周报快照（contact_metrics_snapshot，平台表）：周报脚本可按统计窗口写入。
 // 「连续 2 周下降」用最近 3 条快照的覆盖率序列判定。
 // ---------------------------------------------------------------------------
 
@@ -521,7 +520,7 @@ export function renderContactWeeklyReportMarkdown(
 
   return `# 联系人工程周报（${current.window.since.slice(0, 10)} → ${current.window.until.slice(0, 10)}）
 
-> 生成：\`scripts/contact-weekly-report.mts\` / CONTACT_WEEKLY_REPORT Schedule（计划 §2.3.12，G10）。
+> 生成：\`scripts/contact-weekly-report.mts\`（计划 §2.3.12，G10）。
 > 口径：分母为 0 一律 n/a——「没有样本」不是「0%」。
 
 ## 覆盖

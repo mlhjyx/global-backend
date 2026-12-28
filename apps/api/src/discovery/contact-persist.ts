@@ -486,8 +486,7 @@ export interface PersistDiscoveredContactsArgs {
 }
 
 /**
- * 联系人发现结果的共享持久化（被 DiscoveryService.discoverContacts 与
- * discoverContactsBacklog 复用——写入语义必须一致，故抽出）：
+ * 联系人发现结果的共享持久化：
  *  - Suppression 前置（PRD 12.6 最小化：被禁邮箱直接不入库）；
  *  - **解析前置**（选项 B 待办 2）：resolvePersonIdentity 先问「本公司是否已有同一人」——
  *    命中 → 并入现有联系人（不新建，补空不覆盖 + 写 identity.merge 证据）；未中 → 按

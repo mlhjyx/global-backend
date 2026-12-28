@@ -1,8 +1,7 @@
 /**
  * R7-A（2026-11-04，设计 §6.4）：客户侧周期 sweep 的 API 内调度器。
  *
- * 平台迁移（2026-10-31）后，客户侧周期任务全部停摆：`ensurePlatformSchedules` 在 src 里没有
- * 调用方，且 `temporal-customer-client` 机器身份在平台集群上没有 ScheduleService 权限。
+ * 平台迁移（2026-10-31）后，`temporal-customer-client` 机器身份在平台集群上没有 ScheduleService 权限。
  * 这个调度器只用**被允许的 StartWorkflowExecution**：
  *   - 每个 sweep 按周期分桶，workflowId = `<scheduleId>-<period>`，REJECT_DUPLICATE 天然去重/防叠跑；
  *   - 启动时先补跑一次（catch-up），之后每 `SWEEP_SCHEDULER_TICK`（默认 1m）检查一次；

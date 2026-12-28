@@ -22,6 +22,27 @@ export const LAWFUL_BASIS_KINDS: readonly LawfulBasisKind[] = [
   'legal_obligation',
 ];
 
+/** Read the optional lawful basis from provider configuration. */
+export function parseConfiguredLawfulBasis(
+  config: unknown,
+): LawfulBasis | undefined {
+  if (!config || typeof config !== 'object') return undefined;
+  const raw = (config as Record<string, unknown>).lawfulBasis;
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.basis !== 'string' ||
+    !(LAWFUL_BASIS_KINDS as readonly string[]).includes(record.basis)
+  ) {
+    return undefined;
+  }
+  return {
+    basis: record.basis as LawfulBasisKind,
+    ...(typeof record.ref === 'string' ? { ref: record.ref } : {}),
+    ...(typeof record.note === 'string' ? { note: record.note } : {}),
+  };
+}
+
 export interface EmailVerificationPolicy {
   /** 无 lawfulBasis 时是否允许探测人名邮箱（默认 true；显式设 false|0|no|off 关闭）。 */
   allowPersonalWithoutBasis: boolean;

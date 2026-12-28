@@ -105,6 +105,8 @@ API 按周期生成工作流 ID，通过 `REJECT_DUPLICATE` 防止同一周期�
 
 周期环境变量未设置或仅含空白时使用默认周期。设为 `off`、`false`、`0` 或 `no` 会跳过对应任务。其他非法值也会跳过派发，并按任务和配置值各记录一次告警。
 
+客户 Worker 已注销 `externalIntentSweepWorkflow`、`contactWeeklyReportWorkflow`、`backlogSweepWorkflow`、`domainResolutionWorkflow` 和 `recallAuditWorkflow`。合入前，运维须在所有受影响的 Temporal 命名空间停用残留 Schedule 和其他触发入口，并在旧 Worker 上排空这五类工作流的在途执行。联系人工程周报和召回审计仍可通过[周报脚本](../../apps/api/scripts/contact-weekly-report.mts)和[召回审计脚本](../../scripts/frames/recall-audit.mjs)生成。
+
 如需临时关闭全部周期调度，可设置 `SWEEP_SCHEDULER_ENABLED=off`。
 
 ## 运行制品与就绪检查
