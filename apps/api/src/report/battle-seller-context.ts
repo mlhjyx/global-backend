@@ -342,7 +342,6 @@ export async function loadBattleSellerContext(
   }
   const rawTx = tx as unknown as {
     companyProfile?: { findUnique?: (q: unknown) => Promise<BattleSellerProfileLike | null> };
-    site?: { findFirst?: (q: unknown) => Promise<BattleSellerSiteLike | null> };
   };
 
   const seller =
@@ -358,18 +357,9 @@ export async function loadBattleSellerContext(
         })
       : null;
 
-  const site =
-    typeof rawTx.site?.findFirst === 'function'
-      ? await rawTx.site.findFirst({
-          where: { companyProfileId: args.companyId },
-          select: { name: true, profile: true },
-          orderBy: { updatedAt: 'desc' },
-        })
-      : null;
-
   // A bare profile, ICP marketing text, or raw catalogue is not approval to use a fact.
-  const sellerName = pickForeignSellerName(seller, site);
-  return { sellerName, sellerProductSummary: null, sellerInboundFooter: buildSellerInboundFooter(sellerName, seller, site) };
+  const sellerName = pickForeignSellerName(seller, null);
+  return { sellerName, sellerProductSummary: null, sellerInboundFooter: buildSellerInboundFooter(sellerName, seller, null) };
 }
 
 export function battleProductSummary(context: DraftSeller | null): string | null {

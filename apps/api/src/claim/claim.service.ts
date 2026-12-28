@@ -535,6 +535,16 @@ export class ClaimService {
       let verificationProof: unknown;
       let approvedType = claim.type;
       if (target === 'APPROVED') {
+        // A keyed non-document Claim required exact Site evidence. Retired Site
+        // evidence cannot authorize approval through the website/manual path.
+        if (!documentClaim && (claim.originKey !== null || claim.factKey !== null)) {
+          throw new ConflictException({
+            error: {
+              code: 'CLAIM_BRIDGE_REQUIRED',
+              message: 'Claim approval requires evidence from the retired Site pipeline',
+            },
+          });
+        }
         if (requiresTypeReview(claim.sourceType, claim.type)) {
           if (expectedVersion == null || !isWebsiteClaimType(options?.reviewedType) || documentClaim ||
               claim.factKey !== null || claim.originKey !== null) {
@@ -576,33 +586,6 @@ export class ClaimService {
             binding,
           );
         } else {
-          if (claim.originKey !== null || claim.factKey !== null) {
-            const exactBridge =
-              claim.originKey !== null && claim.factKey !== null
-                ? await tx.$queryRaw<Array<{ id: string }>>`
-                    SELECT bridge."id"
-                    FROM "brand_profile_claim_bridge" bridge
-                    JOIN "brand_profile_evidence_ref" ref
-                      ON ref."id" = bridge."evidence_ref_id"
-                     AND ref."workspace_id" = bridge."workspace_id"
-                     AND ref."site_id" = bridge."site_id"
-                     AND ref."brand_profile_id" = bridge."brand_profile_id"
-                    WHERE bridge."claim_id" = ${claim.id}::uuid
-                      AND bridge."workspace_id" = ${claim.workspaceId}::uuid
-                      AND bridge."company_profile_id" = ${claim.companyId}::uuid
-                      AND ref."fact_key" = ${claim.factKey}
-                    LIMIT 1
-                  `
-                : [];
-            if (exactBridge.length === 0) {
-              throw new ConflictException({
-                error: {
-                  code: 'CLAIM_BRIDGE_REQUIRED',
-                  message: 'origin-keyed claim has no surviving exact Site evidence bridge',
-                },
-              });
-            }
-          }
           verificationProof = {
             ...buildClaimApprovalProof({ ...claim, type: approvedType }, nextVersion, {
               verifiedBy: ctx.userId,
