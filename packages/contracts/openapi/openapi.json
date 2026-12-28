@@ -362,8 +362,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "workspace_budget_authority": {
                           "oneOf": [
@@ -425,8 +449,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "platform_budget_authority": {
                           "oneOf": [
@@ -488,8 +536,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "platform_automation": {
                           "type": "object",
@@ -662,6 +734,28 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
                           ],
                           "deprecated": true,
@@ -727,8 +821,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "platform_target_lookup": {
                           "oneOf": [
@@ -790,8 +908,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "dev_fast_lane": {
                           "oneOf": [
@@ -1192,8 +1334,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "outbox_relay": {
                           "oneOf": [
@@ -1372,6 +1538,28 @@
                                   "type": "string",
                                   "enum": [
                                     "not_proven"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
                                   ]
                                 },
                                 "code": {
@@ -1635,6 +1823,28 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
                           ],
                           "deprecated": true,
@@ -1700,6 +1910,28 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
                           ],
                           "deprecated": true,
@@ -1756,6 +1988,28 @@
                                   "type": "string",
                                   "enum": [
                                     "not_proven"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
                                   ]
                                 },
                                 "code": {
@@ -2007,8 +2261,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "workspace_budget_authority": {
                           "oneOf": [
@@ -2070,8 +2348,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "platform_budget_authority": {
                           "oneOf": [
@@ -2133,8 +2435,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "platform_automation": {
                           "type": "object",
@@ -2307,6 +2633,28 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
                           ],
                           "deprecated": true,
@@ -2372,8 +2720,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "platform_target_lookup": {
                           "oneOf": [
@@ -2435,8 +2807,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "dev_fast_lane": {
                           "oneOf": [
@@ -2837,8 +3233,32 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
-                          ]
+                          ],
+                          "deprecated": true,
+                          "description": "Compatibility field for existing clients. This dependency is no longer probed."
                         },
                         "outbox_relay": {
                           "oneOf": [
@@ -3017,6 +3437,28 @@
                                   "type": "string",
                                   "enum": [
                                     "not_proven"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
                                   ]
                                 },
                                 "code": {
@@ -3280,6 +3722,28 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
                           ],
                           "deprecated": true,
@@ -3345,6 +3809,28 @@
                                   "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
                                 }
                               }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
                             }
                           ],
                           "deprecated": true,
@@ -3401,6 +3887,28 @@
                                   "type": "string",
                                   "enum": [
                                     "not_proven"
+                                  ]
+                                },
+                                "code": {
+                                  "type": "string",
+                                  "minLength": 2,
+                                  "maxLength": 128,
+                                  "pattern": "^[A-Z][A-Z0-9_]{1,127}$"
+                                }
+                              }
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "status",
+                                "code"
+                              ],
+                              "properties": {
+                                "status": {
+                                  "type": "string",
+                                  "enum": [
+                                    "retired"
                                   ]
                                 },
                                 "code": {
@@ -3553,7 +4061,7 @@
         "tags": [
           "System"
         ],
-        "description": "接流就绪检查：逐项给出数据库、Temporal control plane、worker、平台准入等组件状态；任一项不 ok 时整体不 ready（503）并列出原因。"
+        "description": "接流就绪检查。数据库、Temporal control plane、客户 Worker、运行准入等在役必需组件全部为 ok 时返回 200。任一在役必需组件为 failed 或 not_proven 时返回 503，并在响应中给出原因码。退役字段标记为 retired，仅供兼容读回。"
       }
     },
     "/api/v1/whoami": {

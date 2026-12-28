@@ -1,10 +1,12 @@
 # 制裁名单刷新与新鲜度门
 
-引擎内置三份官方制裁名单源：`ofac_sdn`、`ofac_consolidated` 和 `eu_fsf`。平时由引擎自动按天刷新，也保留了一条独立的手工运营刷新命令用于排障、预演和单源补刷。名单刷新与启用筛查门是两个独立操作。
+引擎内置三份官方制裁名单源：`ofac_sdn`、`ofac_consolidated` 和 `eu_fsf`。自动刷新默认关闭，可在 API 上显式启用。手工运营刷新命令可用于排障、预演和单源补刷。名单刷新与启用筛查门是两个独立操作。
 
-## 1. 自动每日刷新（常态运行）
+## 1. 启用自动刷新
 
-API 进程内的 [SweepSchedulerService](../../apps/api/src/temporal/sweep-scheduler.service.ts) 默认每 24 小时按周期分桶启动一次 `sanctionsRefreshWorkflow`（可通过 `SANCTIONS_REFRESH_EVERY` 调整周期，受 `SWEEP_SCHEDULER_ENABLED` 总开关控制），由客户 Temporal Worker 执行，仅刷新已启用来源。全部关闭时重建索引后返回零源。开启部分来源时仍要求三源覆盖，无法确认完整水位会报告 `SANCTIONS_COVERAGE_INCOMPLETE`。
+在 API 进程设置 `SANCTIONS_REFRESH_ENABLED=1|true|on|yes` 后，[SweepSchedulerService](../../apps/api/src/temporal/sweep-scheduler.service.ts) 才会按周期分桶启动 `sanctionsRefreshWorkflow`。周期默认 24 小时，可用 `SANCTIONS_REFRESH_EVERY` 调整，设为 `off`、`false`、`0` 或 `no` 会停派。派发仍受 `SWEEP_SCHEDULER_ENABLED` 总开关控制。
+
+客户 Temporal Worker 执行刷新时要求有效的 `SANCTIONS_REFRESH_DATABASE_URL`，只刷新已启用来源。来源全部关闭时重建索引后返回零源。开启部分来源时仍要求三源覆盖，无法确认完整水位会报告 `SANCTIONS_COVERAGE_INCOMPLETE`。
 
 ## 2. 手工运营刷新命令
 

@@ -20,7 +20,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/health/build':
     '非敏感的构建身份回执：build_sha、镜像 digest、attestation 摘要。用来确认线上跑的到底是哪个提交。',
   'GET /api/v1/health/ready':
-    '接流就绪检查：逐项给出数据库、Temporal control plane、worker、平台准入等组件状态；任一项不 ok 时整体不 ready（503）并列出原因。',
+    '接流就绪检查。数据库、Temporal control plane、客户 Worker、运行准入等在役必需组件全部为 ok 时返回 200。任一在役必需组件为 failed 或 not_proven 时返回 503，并在响应中给出原因码。退役字段标记为 retired，仅供兼容读回。',
   'GET /api/v1/whoami':
     '回显 token 解析出的身份与服务端派生的权限（userId / workspaceId / roles / scopes）。前端可用它决定页面可见性。需要 ops:read。',
   'GET /api/v1/health/clock':
