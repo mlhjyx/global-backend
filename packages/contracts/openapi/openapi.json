@@ -33260,7 +33260,7 @@
         "x-required-scopes": [
           "acquisition:read"
         ],
-        "description": "只读查询当前工作空间的实体数量与存储用量全景：单次 withWorkspace(RLS) 事务内聚合 company_profile（未删）、seller_document（未删及配额上限）、icp_definition、discovery_run、canonical_company、canonical_contact、asset/asset_variant、site_release（未删），并经只读 SECURITY DEFINER RPC 汇总 generic_operation_artifact 计数与字节数。需要 acquisition:read。"
+        "description": "只读查询当前工作空间的实体数量与存储用量：单次 withWorkspace(RLS) 事务内聚合 company_profile（未删）、seller_document（未删及配额上限）、icp_definition、discovery_run、canonical_company、canonical_contact，并经只读 SECURITY DEFINER RPC 汇总 generic_operation_artifact 计数与字节数。建站功能退役后，siteAssets 与 siteReleases 保留原有响应结构，各项均返回 0。需要 acquisition:read。"
       }
     },
     "/api/v1/internal/workspaces/{id}/purge": {
