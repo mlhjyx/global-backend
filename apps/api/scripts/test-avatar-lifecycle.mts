@@ -265,12 +265,12 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       );
     // An additional source page is independent of the photo page.
     const { encryptPii, PII_PURPOSE } = await import('../src/compliance/pii-crypto');
-    const addBinding = (sourceUrl: string, status: string, owner = company.id, rejected: string[] = []) =>
+    const addBinding = (sourceUrl: string, status: string, owner = company.id, rejected: string[] = [], target = contactId) =>
       local((tx) =>
         tx.fieldEvidence.create({
           data: {
             workspaceId,
-            entityId: contactId,
+            entityId: target,
             entityType: 'contact',
             field: 'person.page_binding',
             sourceUrl,
@@ -871,6 +871,121 @@ test('website observation through encrypted avatar approval, scoped read, expiry
     await local((tx) => tx.canonicalContact.delete({ where: { id: contactId } }));
     assert.equal((await rows()).length, 0);
     assert.equal(await fixture.sql('SELECT count(*) FROM contact_avatar'), '0');
+    await t.test('first Exa observation reaches the same encrypted, reviewed contact photo without another search', async () => {
+      const { exaSearch } = await import('../src/adapters/search-providers');
+      const { createSocialExaPeopleTool } = await import('../src/tools/search-provider-tools');
+      const { ToolRegistry } = await import('../src/tools/tool-registry');
+      const { ToolBroker } = await import('../src/tools/tool-broker');
+      const { RateLimiter } = await import('../src/execution-limits/rate-limiter');
+      const { SocialPresenceContactAdapter } = await import('../src/discovery/providers/social-presence.provider');
+      const employer = await local((tx) => tx.canonicalCompany.create({
+        data: { workspaceId, name: 'Example Robotics', domain: 'example.org', dedupeKey: 'example.org', country: 'US' },
+      }));
+      const profile = 'https://www.linkedin.com/in/avery-test-fixture';
+      const photo = 'https://media.licdn.com/dms/image/v2/fixture/profile-displayphoto-shrink_200_200/0/123?e=2147483647&v=beta&t=synthetic-signature';
+      const registry = new ToolRegistry();
+      let searches = 0;
+      registry.register(createSocialExaPeopleTool({
+        resolveApiKey: () => 'offline',
+        exaSearch: (input, deps) => exaSearch(input, {
+          ...deps, baseUrl: 'https://exa.invalid',
+          fetchImpl: async () => {
+            searches++;
+            return Response.json({ results: [{
+              url: profile, image: photo,
+              title: 'Avery Test - Procurement Director - Example Robotics',
+              highlights: ['Procurement Director at Example Robotics'],
+              entities: [{ type: 'person', properties: { name: 'Avery Test' } }],
+            }] });
+          },
+        }),
+      }));
+      const broker = new ToolBroker({ registry, limiter: new RateLimiter(), traceRecorder: () => {} });
+      process.env.CONTACT_AVATAR_EXA_ENABLED = 'true';
+      process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([
+        ...JSON.parse(grants),
+        { ...JSON.parse(grants)[0], origin: 'https://example.org' },
+        { ...JSON.parse(grants)[0], source: 'exa', origin: 'https://media.licdn.com' },
+      ]);
+      await fixture.sql(`
+        INSERT INTO source_policy(id,domain,source_type,access_mode,robots_status,terms_status,
+          personal_data,allowed_purpose,crawl_delay_ms,retention_days,review_status,updated_at)
+        SELECT gen_random_uuid(),host,'social','crawl','ALLOWS','REVIEWED_OK',
+          true,'["enrichment"]'::jsonb,0,7,'APPROVED',now()
+        FROM unnest(ARRAY['linkedin.com','media.licdn.com','example.org']) AS host;
+      `);
+      const live = await new SocialPresenceContactAdapter({ broker }).discoverContacts(employer, { workspaceId });
+      assert.equal(searches, 1);
+      assert.equal(live.contacts.length, 1);
+      assert.equal(live.contacts[0]?.avatarCandidate?.imageUrl, photo);
+      assert.doesNotMatch(JSON.stringify(live), /synthetic-signature|licdn\.com/u);
+      const save = () => local((tx) => persistDiscoveredContacts(tx, {
+        workspaceId, company: employer, adapterKey: 'social_presence', contacts: live.contacts, suppressedEmails: new Set(),
+      }));
+      assert.equal((await save()).created, 1);
+      const where = { workspaceId, companyId: employer.id };
+      const candidate = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where }));
+      assert.equal(candidate.status, 'QUEUED');
+      assert.equal(candidate.source, 'exa');
+      assert.match(candidate.sourceCipher!, /^enc:v2:/u);
+      await save();
+      assert.equal(await local((tx) => tx.contactAvatar.count({ where })), 1);
+      const id = candidate.contactId;
+      // The same contact also has an older, authorized website portrait.
+      const page = 'https://example.org/about';
+      const fallback = 'https://example.org/avery.jpg';
+      await addBinding(page, 'CURRENT', employer.id, [], id);
+      assert.equal(await local((tx) => rememberCandidate(tx, workspaceId, employer.id, id, {
+        fullName: live.contacts[0]!.fullName,
+        avatarCandidate: { source: 'website', evidence: 'named_image', pageUrl: page, imageUrl: fallback },
+      }, new Date(candidate.observedAt.getTime() - 1000))), true);
+      const getLinks = () => local((tx) => avatarLinks(tx, admin, [id]));
+      const getPhoto = () => controller.get(admin, id, candidate.id);
+      const route = { contactId: id, version: candidate.id };
+      assert.equal(await processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, photo);
+        return bytes;
+      }), 'REVIEW');
+      assert.equal(await processNext(prisma, workspaceId, async () => assert.fail('unnecessary second download')), 'IDLE');
+      assert.equal((await getLinks()).size, 0);
+      await assert.rejects(getPhoto(), missing);
+      const checked = await controller.preview(reviewer, id, candidate.id);
+      await controller.approve(reviewer, id, candidate.id, { confirmed: true });
+      assert.equal((await getLinks()).get(id), '/api/contact-avatars/' + id + '/' + candidate.id);
+      assert.deepEqual(await getPhoto(), checked);
+      const stored = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where: { ...where, id: candidate.id } }));
+      assert.match(stored.thumbnail!, /^enc:v2:/u);
+      if (http) {
+        assert.deepEqual(await http(200, workspaceId, 'saas-admin', '', undefined, route), checked);
+        await http(404, otherWorkspaceId, 'saas-admin', '', undefined, route);
+      }
+      assert.equal(await processNext(prisma, workspaceId, async () => assert.fail('approved photo supersedes fallback')), 'IDLE');
+      await assert.rejects(controller.get({ ...admin, workspaceId: otherWorkspaceId }, id, candidate.id), missing);
+      // A newer URL that cannot be fetched never displaces the approved image.
+      const missingImage = photo.replace('/fixture/', '/missing/');
+      assert.equal(await local((tx) => rememberCandidate(tx, workspaceId, employer.id, id, {
+        ...live.contacts[0]!,
+        avatarCandidate: { ...live.contacts[0]!.avatarCandidate!, imageUrl: missingImage },
+      }, new Date())), true);
+      let attempted: string | undefined;
+      assert.equal(await processNext(prisma, workspaceId, async (url) => {
+        attempted = url;
+        throw Error('photo no longer available');
+      }), 'FAILED');
+      assert.equal(attempted, missingImage);
+      assert.deepEqual(await getPhoto(), checked);
+      await local((tx) => tx.contactPoint.deleteMany({ where: { workspaceId, contactId: id, type: 'linkedin' } }));
+      assert.equal((await getLinks()).size, 0);
+      await assert.rejects(getPhoto(), missing);
+      if (http) await http(404, workspaceId, 'saas-admin', '', undefined, route);
+      assert.equal(await cleanupAvatars(prisma, workspaceId), 1);
+      assert.equal(await processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, fallback);
+        return bytes;
+      }), 'REVIEW');
+      assert.equal((await getLinks()).size, 0);
+      assert.equal(searches, 1);
+    });
   } finally {
     await prisma.$disconnect();
   }
@@ -929,7 +1044,8 @@ async function avatarHttp(t: TestContext, contactId: string, version: string) {
   app.setGlobalPrefix('api/v1');
   await app.listen(0, '127.0.0.1');
   const origin = await app.getUrl();
-  return async (code: number, workspace = workspaceId, role = 'saas-admin', suffix = '', body?: unknown) => {
+  return async (code: number, workspace = workspaceId, role = 'saas-admin', suffix = '', body?: unknown,
+    route = { contactId, version }) => {
     const token =
       role &&
       (await new SignJWT({ workspace_id: workspace, roles: [role] })
@@ -941,7 +1057,7 @@ async function avatarHttp(t: TestContext, contactId: string, version: string) {
         .setIssuedAt()
         .setExpirationTime('3m')
         .sign(privateKey));
-    const response = await fetch(origin + '/api/v1/contact-avatars/' + contactId + '/' + version + suffix, {
+    const response = await fetch(origin + '/api/v1/contact-avatars/' + route.contactId + '/' + route.version + suffix, {
       method: body ? 'POST' : 'GET',
       redirect: 'error',
       signal: AbortSignal.timeout(8000),

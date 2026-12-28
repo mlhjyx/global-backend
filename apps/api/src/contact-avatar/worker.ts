@@ -48,10 +48,18 @@ export async function processNext(
   if (!fetchImage && !broker) throw Error('AVATAR_BROKER_REQUIRED');
   const claimed = await prisma.withWorkspace(workspaceId, async (tx) => {
     const [next] = await tx.$queryRaw<{ id: string }[]>`
-      SELECT id FROM public.contact_avatar
-      WHERE workspace_id=${workspaceId}::uuid AND status='QUEUED' AND expires_at>now()
-        AND (retry_at IS NULL OR retry_at<=now())
-      ORDER BY observed_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`;
+      SELECT pending.id FROM public.contact_avatar pending
+      WHERE pending.workspace_id=${workspaceId}::uuid AND pending.status='QUEUED' AND pending.expires_at>now()
+        AND (pending.retry_at IS NULL OR pending.retry_at<=now())
+        -- Prefer an existing Exa observation for this person only. Keep the
+        -- website fallback available if the photo fails or is rejected.
+        AND (pending.source='exa' OR NOT EXISTS (
+          SELECT 1 FROM public.contact_avatar preferred
+          WHERE preferred.workspace_id=pending.workspace_id AND preferred.contact_id=pending.contact_id
+            AND preferred.source='exa' AND preferred.status IN ('QUEUED','REVIEW','APPROVED')
+            AND preferred.expires_at>now()
+        ))
+      ORDER BY pending.observed_at,pending.id LIMIT 1 FOR UPDATE OF pending SKIP LOCKED`;
     if (!next) return null;
     const row = await tx.contactAvatar.update({
       where: { id: next.id },
