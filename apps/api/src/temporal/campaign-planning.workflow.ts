@@ -12,9 +12,11 @@ import type {
   CampaignPlanningActivities,
 } from './campaign-planning.activities';
 import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+  isCampaignPlanOperationKey,
+  legacyCampaignPlanAccountKey,
+  type CampaignPlanActivityOperation,
+  type LegacyCampaignPlanBinding,
+} from './campaign-plan-operation';
 
 // 只读装配是几次 DB 读：快、幂等。
 const assembleActs = proxyActivities<CampaignPlanningActivities>({
@@ -56,7 +58,7 @@ const reportActs = proxyActivities<CampaignPlanningActivities>({
   },
 });
 
-export interface CampaignPlanningWorkflowInput {
+interface CampaignPlanningWorkflowFields {
   workspaceId: string;
   campaignId: string;
   jobId: string;
@@ -69,11 +71,13 @@ export interface CampaignPlanningWorkflowInput {
   /** M2.2：人工拒绝后的重生成——上一版被拒计划与拒绝理由（截断 500 字）。 */
   previousPlan?: unknown;
   replanReason?: { code: 'HUMAN_DECLINE'; detail?: string };
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
 }
 
-const EXECUTION_CONTRACT_VERSION = 2 as const;
+export type CampaignPlanningWorkflowInput = CampaignPlanningWorkflowFields &
+  (
+    | { executionContractVersion: 2; executionBudget: LegacyCampaignPlanBinding }
+    | { executionContractVersion: 3; operationAccountKey: string }
+  );
 /** 闭集错误码：全大写 token（类型/控制码）；类名等混合大小写一律不落到 job。 */
 const FAILURE_CODE = /^[A-Z][A-Z0-9_]{0,63}$/u;
 
@@ -125,7 +129,7 @@ export async function campaignPlanningWorkflow(
       typeof campaignId !== 'string' ||
       typeof jobId !== 'string' ||
       typeof objective !== 'string' ||
-      input.executionContractVersion !== EXECUTION_CONTRACT_VERSION
+      (input.executionContractVersion !== 2 && input.executionContractVersion !== 3)
     ) {
       invalidInput();
     }
@@ -138,13 +142,15 @@ export async function campaignPlanningWorkflow(
     ) {
       invalidInput();
     }
-    try {
-      parseExecutionBudgetBinding(input.executionBudget, {
-        scopeKey: workspaceId,
-        purpose: 'campaign.plan',
-        subjectType: 'campaign',
-      });
-    } catch {
+    let operation: CampaignPlanActivityOperation;
+    if (input.executionContractVersion === 2) {
+      if (!legacyCampaignPlanAccountKey(workspaceId, input.executionBudget)) invalidInput();
+      // Replaying a v2 start must schedule the same activity arguments,
+      // including the original binding and field name recorded in history.
+      operation = { executionBudget: input.executionBudget };
+    } else if (isCampaignPlanOperationKey(input.operationAccountKey, campaignId)) {
+      operation = { operationAccountKey: input.operationAccountKey };
+    } else {
       invalidInput();
     }
 
@@ -185,7 +191,7 @@ export async function campaignPlanningWorkflow(
         workspaceId,
         jobId,
         bundle,
-        executionBudget: input.executionBudget,
+        ...operation,
         round,
         ...(replan !== undefined ? { replan } : {}),
       });

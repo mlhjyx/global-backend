@@ -6,6 +6,7 @@ import { assertManualBuyer } from './manual-buyer-access';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -21,11 +22,9 @@ import { storedScreeningBlocks } from '../sanctions/sanctions-screening.service'
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
-import {
-  ExecutionBudgetAuthorityService,
-} from '../execution-budget/execution-budget-authority.service';
-import { operationIdentity } from '../execution-limits/operation-identity';
-import { executeGrantedModelTask } from '../execution-budget/granted-model-task';
+import { ExecutionBudgetGrantError } from '../execution-limits/execution-budget-grant-error';
+import { operationIdentity, operationKey, type OperationIdentity } from '../execution-limits/operation-identity';
+import { isScopeUuid } from '../execution-limits/task-call-scope';
 import {
   applyDomainAckConsumerTransaction,
   domainAggregateIdForReceipt,
@@ -94,6 +93,20 @@ function draftChanged() {
   });
 }
 
+function outreachDraftOperationKey(workspaceId: string, identity: OperationIdentity): string {
+  if (!isScopeUuid(workspaceId) || typeof identity.subjectId !== 'string' || !identity.subjectId.trim()) {
+    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
+  }
+  try {
+    return operationKey(identity);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    throw new BadRequestException({
+      error: { code: 'VALIDATION_ERROR', message: 'Invalid outreach draft operation key.' },
+    });
+  }
+}
+
 @Injectable()
 export class OutreachDraftService {
   private readonly draftEvidence: OutreachDraftEvidence;
@@ -103,7 +116,6 @@ export class OutreachDraftService {
     evidence: ContentEvidenceService,
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry: LangfuseRuntimeTelemetryService,
-    private readonly authority: ExecutionBudgetAuthorityService,
   ) {
     this.draftEvidence = new OutreachDraftEvidence(evidence);
   }
@@ -118,26 +130,21 @@ export class OutreachDraftService {
   async generate(
     ctx: RequestContext,
     leadId: string,
-    compactJws?: string,
     opts?: GenerateOutreachDraftOptions,
   ): Promise<OutreachDraftRow> {
     if (opts?.preview === true) {
-      return this.preview(ctx, leadId, compactJws, {
+      return this.preview(ctx, leadId, {
         operation: 'POST /leads/:leadId/outreach-drafts',
         attemptId: opts.attemptId,
       });
     }
 
     const requestBody = opts?.attemptId !== undefined ? { attemptId: opts.attemptId } : undefined;
-    const draftScope = this.authority.prepareDraft({
-      compactJws,
-      identity: ctx,
-      scope: operationIdentity({
-        operation: 'POST /leads/:leadId/outreach-drafts',
-        leadId,
-        ...(requestBody ? { body: requestBody } : {}),
-      }),
-    });
+    const runId = outreachDraftOperationKey(ctx.workspaceId, operationIdentity({
+      operation: 'POST /leads/:leadId/outreach-drafts',
+      leadId,
+      ...(requestBody ? { body: requestBody } : {}),
+    }));
 
     const loaded = await this.loadDraftContext(ctx, leadId);
     if (!loaded) {
@@ -170,7 +177,7 @@ export class OutreachDraftService {
       });
     }
 
-    const generated = await this.runDraftModel(ctx, draftScope, loaded, 'generate');
+    const generated = await this.runDraftModel(ctx, runId, loaded, 'generate');
     const { language, subject, body, bodyZh, usedFacts, model, durableReceipt, translationStatus } = generated;
     const draftId = durableReceipt
       ? domainAggregateIdForReceipt(durableReceipt, PRODUCER_ID)
@@ -240,7 +247,6 @@ export class OutreachDraftService {
   async preview(
     ctx: RequestContext,
     leadId: string,
-    compactJws?: string,
     opts?: {
       operation?: 'POST /leads/:leadId/outreach-drafts' | 'POST /leads/:leadId/outreach-drafts/preview';
       attemptId?: string;
@@ -259,11 +265,7 @@ export class OutreachDraftService {
             leadId,
             ...(opts?.attemptId !== undefined ? { body: { attemptId: opts.attemptId } } : {}),
           });
-    const draftScope = this.authority.prepareDraft({
-      compactJws,
-      identity: ctx,
-      scope,
-    });
+    const runId = outreachDraftOperationKey(ctx.workspaceId, scope);
 
     const loaded = await this.loadDraftContext(ctx, leadId);
     if (!loaded) {
@@ -283,7 +285,7 @@ export class OutreachDraftService {
       });
     }
 
-    const generated = await this.runDraftModel(ctx, draftScope, loaded, 'preview');
+    const generated = await this.runDraftModel(ctx, runId, loaded, 'preview');
     await this.prisma.withWorkspace(ctx.workspaceId, (tx) => this.recheckDraft(tx, ctx, loaded, 'preview'));
     return Object.freeze({
       id: randomUUID(),
@@ -397,11 +399,10 @@ export class OutreachDraftService {
 
   private async runDraftModel(
     ctx: RequestContext,
-    draftScope: ReturnType<ExecutionBudgetAuthorityService['prepareDraft']>,
+    runId: string,
     loaded: NonNullable<Awaited<ReturnType<OutreachDraftService['loadDraftContext']>>>,
     mode: 'generate' | 'preview',
   ) {
-    const binding = this.authority.bindDraft(draftScope);
     const { lead, buyer, footer, preparedSeller } = loaded;
     const buyerFacts = buyerOutreachFacts(buyer);
     const facts: OutreachFact[] = [
@@ -416,24 +417,23 @@ export class OutreachDraftService {
       throw new Error('outreach.first_contact_draft task contract is missing');
     }
 
-    const result = await executeGrantedModelTask<OutreachModelOutput>({
-      workspaceId: ctx.workspaceId,
-      binding,
-      durableResultSchema: DURABLE_RESULT_SCHEMA,
-      execute: (budgetContext) =>
-        executeStructuredTaskWithRuntime<OutreachModelOutput>(
-          this.gateway,
-          {
-            task: contract.id,
-            prompt: outreachDraftPrompt(facts, language),
-            system: contract.description,
-            model: contract.model,
-            schema: contract.outputSchema,
-          },
-          { workspaceId: ctx.workspaceId, userId: ctx.userId, ...budgetContext },
-          { telemetry: this.runtimeTelemetry },
-        ),
-    });
+    const result = await executeStructuredTaskWithRuntime<OutreachModelOutput>(
+      this.gateway,
+      {
+        task: contract.id,
+        prompt: outreachDraftPrompt(facts, language),
+        system: contract.description,
+        model: contract.model,
+        schema: contract.outputSchema,
+      },
+      {
+        workspaceId: ctx.workspaceId,
+        userId: ctx.userId,
+        runId,
+        durableResultSchema: DURABLE_RESULT_SCHEMA,
+      },
+      { telemetry: this.runtimeTelemetry },
+    );
 
     const out = result.data;
     const subject = typeof out.subject === 'string' ? out.subject.trim() : '';

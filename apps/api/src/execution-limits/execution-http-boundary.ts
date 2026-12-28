@@ -1,4 +1,5 @@
-import { HttpException, HttpStatus } from '@nestjs/common';
+import { applyDecorators, HttpException, HttpStatus } from '@nestjs/common';
+import { ApiResponse } from '@nestjs/swagger';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
 import { EnrichmentSafetyError } from '../enrichment/safety/enrichment-safety.contract';
 import {
@@ -23,6 +24,17 @@ export const EXECUTION_ERROR_SCHEMA: SchemaObject = {
     },
   },
 };
+
+export function ApiExecutionErrors(
+  conflictDescription = 'Execution conflicts with the current operation state.',
+): MethodDecorator {
+  return applyDecorators(
+    ApiResponse({ status: 400, description: 'Invalid request.', schema: EXECUTION_ERROR_SCHEMA }),
+    ApiResponse({ status: 403, description: 'Execution scope denied.', schema: EXECUTION_ERROR_SCHEMA }),
+    ApiResponse({ status: 409, description: conflictDescription, schema: EXECUTION_ERROR_SCHEMA }),
+    ApiResponse({ status: 503, description: 'Execution temporarily unavailable.', schema: EXECUTION_ERROR_SCHEMA }),
+  );
+}
 
 function executionBudgetGrantHttpException(
   error: ExecutionBudgetGrantError,

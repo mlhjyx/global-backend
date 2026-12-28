@@ -43,7 +43,6 @@ import { ModelRuntimeModule } from './model-runtime';
 import { RuntimeModule } from './runtime/runtime.module';
 import { RuntimeClockModule } from './runtime/runtime-clock.module';
 import { RuntimeWorkAdmissionGuard } from './runtime/runtime-work-admission.guard';
-import { ExecutionBudgetModule } from './execution-budget/execution-budget.module';
 import { CampaignPlanModule } from './campaign-plan/campaign-plan.module';
 import { WorkspaceModule } from './workspace/workspace.module';
 import { OpsModule } from './ops/ops.module';
@@ -64,7 +63,6 @@ import { PatentsModule } from './patents/patents.module';
     RuntimeClockModule,
     AuthModule,
     ModelGatewayModule,
-    ExecutionBudgetModule,
     CampaignPlanModule,
     ModelRuntimeModule,
     TemporalModule,

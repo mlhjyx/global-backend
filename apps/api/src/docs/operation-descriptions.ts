@@ -32,7 +32,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
 
   // ── Campaign ──────────────────────────────────────────────────────────────
   'POST /api/v1/internal/campaign-plans/draft':
-    '服务间（gain-saas 控制面，x-service-token + 一次性 execution-budget Grant）：触发一次受限 Campaign 规划 job。异步：202 只表示工作流已启动；计划经内部回调落 gain-saas 的 DRAFT revision，本端点不执行任何外部动作。同一 jobId 重复触发按 Temporal WorkflowId 去重；Grant 一次性，重触发须新 jobId + 新 Grant。',
+    'gain-saas 控制面使用 x-service-token 触发受限 Campaign 规划。202 表示工作流已启动，计划经内部回调存入 gain-saas 的 DRAFT revision。本端点不执行外部动作。同一 jobId 的重复请求按 Temporal WorkflowId 去重，发起新规划须使用新 jobId。',
 
   // ── Signals ───────────────────────────────────────────────────────────────
   'GET /api/v1/companies/{companyId}/signals':

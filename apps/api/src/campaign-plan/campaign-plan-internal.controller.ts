@@ -2,7 +2,6 @@ import {
   BadRequestException,
   Body,
   Controller,
-  Headers,
   HttpCode,
   Post,
   UseGuards,
@@ -15,21 +14,20 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { envelope, type Enveloped } from '../common/envelope';
-import { ExecutionBudgetAuthorityService } from '../execution-budget/execution-budget-authority.service';
-import { operationIdentity } from '../execution-limits/operation-identity';
 import {
-  asExecutionBudgetHttpBoundary,
-  EXECUTION_BUDGET_GRANT_HEADER,
-} from '../execution-budget/execution-budget-grant.decorator';
+  ApiExecutionErrors,
+  asExecutionHttpBoundary,
+  EXECUTION_ERROR_SCHEMA,
+} from '../execution-limits/execution-http-boundary';
+import { operationIdentity, operationKey } from '../execution-limits/operation-identity';
 import { CampaignPlanServiceTokenGuard } from './campaign-plan-service-token.guard';
 import { CampaignPlanLauncher } from './campaign-plan.launcher';
 
 /**
  * M2.1：gain-saas 控制面触发受限 Campaign 规划（设计 §3/§4.2）。
  *
- * 服务身份（x-service-token）+ 一次性预算 Grant（X-Execution-Budget-Grant，purpose
- * `campaign.plan`，subject = campaign，请求哈希绑定 jobId）；验证通过后消费 Grant、
- * 启动 `campaignPlanningWorkflow`，本端点自身不产计划、不写任何业务表。
+ * 校验服务身份（x-service-token）后启动 `campaignPlanningWorkflow`。
+ * 持久键绑定 campaignId 与 jobId，本端点自身不产计划、不写任何业务表。
  */
 
 const UUID =
@@ -192,10 +190,7 @@ export function campaignPlanEffectiveReplans(requested: number | undefined): num
 @Controller('internal/campaign-plans')
 @UseGuards(CampaignPlanServiceTokenGuard)
 export class CampaignPlanInternalController {
-  constructor(
-    private readonly authority: ExecutionBudgetAuthorityService,
-    private readonly launcher: CampaignPlanLauncher,
-  ) {}
+  constructor(private readonly launcher: CampaignPlanLauncher) {}
 
   @Post('draft')
   @HttpCode(202)
@@ -203,7 +198,7 @@ export class CampaignPlanInternalController {
     operationId: 'requestCampaignPlanDraft',
     summary: '服务身份触发一次受限 Campaign 规划（异步 job，gain-saas 控制面专用）',
     description:
-      '供 gain-saas 控制面调用：创建与工作区和 job 绑定的执行凭据，' +
+      '供 gain-saas 控制面调用：按工作区和 job 去重，' +
       '启动 campaignPlanningWorkflow 后在回调中把原始计划 JSON 交付 gain-saas 落 DRAFT revision。' +
       '本端点不执行任何外部动作，也不在本侧计算 plan_hash。',
   })
@@ -212,10 +207,11 @@ export class CampaignPlanInternalController {
     required: true,
     description: 'gain-saas 控制面服务令牌（env CAMPAIGN_PLAN_INTERNAL_SERVICE_TOKEN）',
   })
-  @ApiHeader({
-    name: EXECUTION_BUDGET_GRANT_HEADER.toLowerCase(),
-    required: false,
-    description: '旧版 SaaS 执行预算请求头，用于兼容已有调用方。',
+  @ApiExecutionErrors()
+  @ApiResponse({
+    status: 401,
+    description: 'Missing or invalid service token.',
+    schema: EXECUTION_ERROR_SCHEMA,
   })
   @ApiBody({
     required: true,
@@ -263,27 +259,20 @@ export class CampaignPlanInternalController {
   })
   async requestDraft(
     @Body() body: unknown,
-    @Headers(EXECUTION_BUDGET_GRANT_HEADER.toLowerCase()) grant?: string,
   ): Promise<Enveloped<{ jobId: string }>> {
     const parsed = parseCampaignPlanDraftBody(body);
-    const scope = operationIdentity({
+    const operationAccountKey = operationKey(operationIdentity({
       operation: 'POST /campaigns/:campaignId/plan-drafts',
       campaignId: parsed.campaignId,
       body: { jobId: parsed.jobId },
-    });
-    const binding = await asExecutionBudgetHttpBoundary(async () => {
-      const verified = this.authority.prepareDraft({
-        compactJws: grant,
-        identity: { workspaceId: parsed.workspaceId },
-        scope,
-      });
-      return this.authority.bindDraft(verified);
-    });
-    await this.launcher.launch({
-      ...parsed,
-      maxReplans: campaignPlanEffectiveReplans(parsed.maxReplans),
-      executionBudget: binding,
-    });
+    }));
+    await asExecutionHttpBoundary(() =>
+      this.launcher.launch({
+        ...parsed,
+        maxReplans: campaignPlanEffectiveReplans(parsed.maxReplans),
+        operationAccountKey,
+      }),
+    );
     return envelope({ jobId: parsed.jobId });
   }
 }
