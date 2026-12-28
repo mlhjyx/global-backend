@@ -44,7 +44,7 @@ import {
   type CompanyOverviewPage,
   type CompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import type { CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import {

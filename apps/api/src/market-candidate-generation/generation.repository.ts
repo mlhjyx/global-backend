@@ -1,6 +1,6 @@
 import { eligibleWebsiteType } from '../claim/website-claim-types';
 import type { MarketCandidateGenerationAttempt } from '@prisma/client';
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../execution-limits/execution-control-error";
 import { Prisma, type MarketCandidateGeneration } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import {

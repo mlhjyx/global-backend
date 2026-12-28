@@ -1,5 +1,5 @@
 import { recordAcquisitionDeadline } from '../../runtime/acquisition-call-observation';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import type { DomainLookupTiming, SearchSummaryUnavailableDiagnostic } from '../../runtime/domain-lookup-timing';
 
 type TimedStage = 'domain' | 'fetch' | 'extract';

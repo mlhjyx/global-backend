@@ -28,7 +28,7 @@ import {
   type SkillResolver,
 } from '../../skills/skill-runtime';
 import type { RuntimeStructuredModelResult } from '../../model-runtime/structured-task-runtime-bridge';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import {
   aggregateJudgment,
   type AggregationResult,

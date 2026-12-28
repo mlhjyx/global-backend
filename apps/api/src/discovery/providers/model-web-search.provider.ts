@@ -13,7 +13,7 @@ import { resolveCrossChannelFallbackModels } from '../../model-gateway/model-fal
 import { currentDiscoveryV3OperationScope } from '../../durable-results/discovery-v3-operation-scope';
 import { executeStructuredTaskWithRuntime } from '../../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import {
   runModelWebSearch,

@@ -1,5 +1,5 @@
 import { ActivityFailure, ApplicationFailure, TimeoutFailure, isCancellation } from '@temporalio/workflow';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import type { ExhaustedQuery } from '../discovery/discovery-query-loss';
 
 export const QUERY_ABANDONMENT_PATCH = 'discovery-query-abandonment-v1';

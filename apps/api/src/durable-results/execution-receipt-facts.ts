@@ -1,7 +1,7 @@
 import { observedToolMicrousd } from "../tools/tool-cost-microusd";
 import { assertMicrousd } from "../tools/microusd";
 import type { ModelResult } from "../model-gateway/types";
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../execution-limits/execution-control-error";
 import type { ToolResult } from "../tools/tool-contract";
 import {
   parseDurableExecutionReceiptFacts,

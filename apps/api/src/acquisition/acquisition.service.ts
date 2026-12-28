@@ -9,7 +9,7 @@ import { BudgetExceededError } from '../tools/budget-store';
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { boundedPlatformAcquisitionFetchLimit } from '../platform-authority/platform-execution-contract';

@@ -3,7 +3,7 @@ import { isCrawlTimeoutError } from "../adapters/web-crawler";
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from "../execution-budget/execution-control-error";
+} from "../execution-limits/execution-control-error";
 import {
   ExternalToolActionDeniedError,
   type ToolContext,

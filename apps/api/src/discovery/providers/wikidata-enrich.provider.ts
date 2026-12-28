@@ -10,7 +10,7 @@ import type { RawEntity, WikidataEntitySummary } from '../../adapters/wikidata';
 import type { WikidataEntityInput, WikidataEntityOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { pickBestByName } from '../name-match';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 
 const PARSER_VERSION = 'wikidata-enrich/v1';
 const ACCEPT_THRESHOLD = 0.72; // 低于此不贴（宁缺毋滥）

@@ -2,7 +2,7 @@ import { types } from "node:util";
 import { Prisma } from "@prisma/client";
 import { DELETION_SUBJECT_TYPES } from "../../compliance/deletion.types";
 import { isCanonicalArtifactUuid } from "./artifact.types";
-import { ExecutionControlError } from "../../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../../execution-limits/execution-control-error";
 
 export const GENERIC_OPERATION_ARTIFACT_SUBJECT_INVALID =
   "GENERIC_OPERATION_ARTIFACT_SUBJECT_INVALID" as const;

@@ -25,7 +25,7 @@ import { scopeIndependentEnrichment } from '../enrichment-identity';
 import { entriesFromStoredAttributes } from '../evidence-bundle';
 import { scrubModelInputText } from './objective-company-extractor';
 import { L1StageTimeout, type L1Stages } from './l1-stages';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import { RateLimitStoreUnavailableError } from '../../execution-limits/redis-rate-limit-store';
 import type { HttpFirstCachePort } from '../../adapters/http-first-fetch';

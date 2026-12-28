@@ -1,4 +1,4 @@
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../execution-limits/execution-control-error";
 export type PlatformEgressExecution =
   | Readonly<{ kind: "tool"; toolId: string; toolVersion: string }>
   | Readonly<{ kind: "model"; modelOp: "generateText" | "generateStructured" | "reviewVision" | "embed";

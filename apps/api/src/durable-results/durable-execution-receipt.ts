@@ -1,5 +1,5 @@
 import { types } from 'node:util';
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 
 export type DurableExecutionResultStrategy =
   | 'typed_projection'

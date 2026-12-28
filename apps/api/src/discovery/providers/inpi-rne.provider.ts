@@ -8,7 +8,7 @@ import {
   ExecutionContext,
   ProviderContactRecord,
 } from '../provider-contract';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { MAX_CONTACTS_PER_DISCOVERY_ADAPTER } from '../execution-envelope';
 import { pickBestByName } from '../name-match';
 import { normalizePersonName } from '../person-name';

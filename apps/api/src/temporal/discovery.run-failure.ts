@@ -1,4 +1,4 @@
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 
 /**
  * Stages of a discovery run that can stop it with an error the stage does not

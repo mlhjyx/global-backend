@@ -38,7 +38,7 @@ import type { DurableExecutionReceipt } from '../durable-results/durable-executi
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import { sanitizeStoredCompanyFieldEvidence } from '../discovery/canonical-company-attributes';
 
 const DEFAULT_CADENCE_MS = 24 * 60 * 60 * 1000; // 网站变更日级足够（研究：招聘/新闻日级、广告库月级）

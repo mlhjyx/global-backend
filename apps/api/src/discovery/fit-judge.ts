@@ -15,7 +15,7 @@ import {
   STATIC_SKILL_RESOLVER,
   type SkillResolver,
 } from '../skills/skill-runtime';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { applyDomainAckConsumerTransaction } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { icpTradeRole } from './icp-trade-role';

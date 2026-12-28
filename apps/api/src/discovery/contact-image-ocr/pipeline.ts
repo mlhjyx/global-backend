@@ -2,7 +2,7 @@ import { sanitizeEvidenceUrl } from '../../common/evidence-ref';
 import type { LegalPageKind } from '../impressum/find-legal-pages';
 import { cleanEmail } from '../../acquisition/clean';
 import { canonicalizeSuppressionValue } from '../suppression-value';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import {
   CONTACT_IMAGE_OCR_REVIEW_REASON,
   CONTACT_IMAGE_OCR_REVIEW_STATUS,

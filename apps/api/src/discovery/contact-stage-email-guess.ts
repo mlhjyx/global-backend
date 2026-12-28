@@ -36,7 +36,7 @@ import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ac
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import { MAX_RUN_EMAIL_PROBES_PER_COMPANY } from './execution-envelope';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';

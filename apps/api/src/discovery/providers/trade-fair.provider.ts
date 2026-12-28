@@ -37,7 +37,7 @@ import {
   isDiscoveryCompanyLineageInvalid,
   type DiscoveryCompanyReceiptObservation,
 } from '../company-discovery-lineage';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import {
   logSourceDomainHealth,
   outcomeFromBlockSignal,

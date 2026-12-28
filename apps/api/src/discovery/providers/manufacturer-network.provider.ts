@@ -17,7 +17,7 @@ import type {
 } from "../provider-contract";
 import type { ExecutionBroker, ToolContext, ToolResult } from "../../tools/tool-contract";
 import { parseDurableExecutionReceipt } from "../../durable-results/durable-execution-receipt";
-import { ExecutionControlError } from "../../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../../execution-limits/execution-control-error";
 import { currentDiscoveryV3OperationScope } from "../discovery-v3-operation-scope";
 import {
   isManufacturerNetworkRevision,

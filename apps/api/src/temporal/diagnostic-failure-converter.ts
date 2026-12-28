@@ -18,7 +18,7 @@ import {
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from "../execution-budget/execution-control-error";
+} from "../execution-limits/execution-control-error";
 import {
   DIAGNOSTIC_FAILURE_MESSAGE,
   DIAGNOSTIC_FAILURE_TYPE,

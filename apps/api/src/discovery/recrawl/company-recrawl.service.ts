@@ -13,7 +13,7 @@ import {
   type CompanyChannelPhoneSourceContext,
 } from '../company-channel-phone-guard';
 import { isNumberChannelKind } from '../number-attribution';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { isStrictRoleEmail } from '../../shared-facts/green-company-fact';

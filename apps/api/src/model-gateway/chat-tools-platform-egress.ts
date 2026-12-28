@@ -1,4 +1,4 @@
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../execution-limits/execution-control-error";
 import type { AiContext } from "./types";
 
 /**

@@ -11,7 +11,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { ARTIFACT_LAYOUT, ARTIFACT_READINESS_PREFIX } from './artifact-key';
-import { ExecutionControlError } from '../../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../../execution-limits/execution-control-error';
 
 export interface ArtifactReadinessS3Client {
   send(command: object): Promise<unknown>;

@@ -22,7 +22,7 @@ import {
   BudgetExceededError,
   BudgetOperationReplayError,
 } from '../tools/budget-store';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import {
   commitCompanyEnrichmentResults,

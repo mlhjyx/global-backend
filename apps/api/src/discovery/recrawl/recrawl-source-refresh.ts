@@ -7,7 +7,7 @@ import {
   isRobotsExceptionEnabled,
 } from '../../adapters/robots-allowlist';
 import type { CrawlResult } from '../../adapters/web-crawler';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { isStrictRoleEmail } from '../../shared-facts/green-company-fact';
 import type {
   HttpGetInput,
