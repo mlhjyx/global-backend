@@ -1,13 +1,15 @@
 import { currentDiscoveryV3OperationScope } from "../durable-results/discovery-v3-operation-scope";
 import type { ExecutionBroker, ToolContext } from "../tools/tool-contract";
 import type { HttpGetInput, HttpGetOutput } from "../tools/source-tools";
-import { httpsUrl, photoGrant } from "./policy";
+import { httpsUrl, photoGrant, websiteImageGrant } from "./policy";
 
 export interface AvatarFetchContext {
   broker: ExecutionBroker;
   workspaceId: string;
   companyId: string;
   source: "website" | "exa";
+  /** Trusted page from the checked candidate, required for website images. */
+  pageUrl?: string;
   authorizeExternalAction: () => Promise<boolean>;
   signal?: AbortSignal;
 }
@@ -53,10 +55,17 @@ export async function readPublic(
 
   const timeout = AbortSignal.timeout(45_000);
   const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+  const page =
+    ctx.source === "website" && image ? httpsUrl(ctx.pageUrl ?? "") : null;
+  const sourceGrant = () =>
+    ctx.source === "website" && image
+      ? page && websiteImageGrant(ctx.workspaceId, page, parsed)
+      : photoGrant(ctx.workspaceId, ctx.source, parsed.origin);
   const authorizeExternalAction = async () =>
     !signal.aborted &&
-    !!photoGrant(ctx.workspaceId, ctx.source, parsed.origin) &&
-    (await ctx.authorizeExternalAction()) === true;
+    !!sourceGrant() &&
+    (await ctx.authorizeExternalAction()) === true &&
+    !!sourceGrant();
   const context: ToolContext = {
     workspaceId: ctx.workspaceId,
     taskContractId: "contact.find_decision_makers",

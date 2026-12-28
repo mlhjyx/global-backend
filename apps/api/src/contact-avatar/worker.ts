@@ -77,12 +77,18 @@ export async function processNext(
           workspaceId,
           companyId: row.companyId,
           source: checked.candidate.source,
+          pageUrl: checked.candidate.pageUrl,
           broker: broker!,
           signal,
           authorizeExternalAction: () =>
             prisma.withWorkspace(workspaceId, async (tx) => {
               const current = await tx.contactAvatar.findFirst({ where });
-              return !!current && !!(await checkRow(tx, current));
+              const result = current && (await checkRow(tx, current));
+              return (
+                !!result &&
+                result.candidate.imageUrl === url &&
+                result.candidate.pageUrl === checked.candidate.pageUrl
+              );
             }),
         });
     b64 = (await makeThumbnail(bytes)).toString('base64');

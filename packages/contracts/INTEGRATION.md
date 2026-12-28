@@ -152,6 +152,10 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 在独立环境先完成数据库迁移和合同配对。API 与客户侧 Worker 的 `CONTACT_AVATAR_WORKSPACES` 为逗号分隔的工作空间 UUID，只登记需要处理与清理的空间。`CONTACT_AVATAR_GRANTS` 为 JSON 数组，每条按 `workspaceId`、`source`（website 或 exa）、`origin`（精确 HTTPS 图片来源）唯一匹配，含授权依据 `ref`、`store=true`、`display=true` 与截止时间 `until`。运营人员还须事先在来源策略表 `source_policy` 为相应域名登记并通过条款、个人数据用途和抓取审查（`APPROVED`、`REVIEWED_OK`、`ALLOWS` 与 `enrichment`），通用官网种子不授予此权利。实时挖掘直接复用当次页面。历史补全仅在有有效人员证据且缺图时重新读取授权页面，现存 Markdown 缓存缺少图片与人员的位置关系。API、Worker 与 SaaS 需同时打开 `CONTACT_AVATAR_ENABLED`。自动官网补全另需 `CONTACT_AVATAR_REFRESH_ENABLED`。外部图片严格遵守来源政策与 robots 明确许可。Exa 的 `CONTACT_AVATAR_EXA_ENABLED` 只允许复用现有调用的候选，当前受限的 LinkedIn 图片仍不可用。
 
+靠邮箱或 LinkedIn 个人主页确认归属时，同站和外部图片均需保留本次匹配的加密证据。入队、获取图片和显示时核对该联系人当前的联系方式和对应值最新的来源许可。不能用猜测、无效、风险、复验超期、条款禁止、被其他联系人共用的相同地址。邮箱还需来自同一获准官网页面，个人主页地址不写入明文来源字段。联系方式被删除或撤权后，不再展示依赖该证据的旧照片。具名照片可依靠独立的官网归属证据。头像核对不授予发信权限，也不触发邮箱验证服务。
+
+官网使用独立图片域时，需在同一工作空间配置两条授权。一条授权官网自身的精确 `origin`。另一条授权图片的精确 `origin`，同时指定 `pageOrigin` 为该官网，`pathPrefix` 为该站获准使用的项目目录。例如图片域 `https://media.example.org` 可限定在 `/images/project/production/`。目录至少两级并以斜线结尾。两个来源均须有有效来源策略。照片须有个人渠道匹配证据。图片读取禁止重定向，并复查当前 robots 许可与两条授权。任一授权过期、撤回或换发时，旧候选和已存头像会失效并进入清理。
+
 历史官网补全使用 `apps/api/scripts/backfill-contact-avatars.mts`，指定 `--workspace`，可按公司或联系人筛选。默认仅试算，显式 `--apply` 才可发起受控请求和入队。Worker 启动后按已登记空间轮询，每轮最多核查 25 条、消费一个刷新批次及 5 张图片。关闭展示后到期清理继续运行。撤回来源时保留工作空间登记，先撤销对应授权并核实清理；下线前确认该空间无剩余记录再移除登记。换钥期间保留旧密钥直至重新加密完成、旧版标错记录过期。通过 `process-contact-avatars.mts --workspace` 可查看队列与到期数量，使用独立的 `--cleanup --apply` 批量清理。
 
 ## 公司渠道和图片联系方式的人工复核

@@ -231,6 +231,8 @@ export interface ContactAvatarCandidate {
   imageUrl: string;
   pageUrl: string;
   evidence: 'named_image' | 'personal_channel' | 'same_card' | 'profile_image';
+  /** Non-enumerable observation, only for rechecking image ownership. */
+  matchedChannel?: { type: 'linkedin' | 'email'; value: string };
 }
 
 export interface ProviderContactRecord {

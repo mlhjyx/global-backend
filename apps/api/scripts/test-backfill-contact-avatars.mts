@@ -107,6 +107,30 @@ function fixture(t: TestContext) {
   return { db, people, company, pages, proof, seen, policy, fetchPage, calls: () => calls };
 }
 
+test('historical rejection survives backfill and prevents a stale in-flight candidate', async (t) => {
+  const x = fixture(t);
+  const options = { workspaceId, contactId: first, apply: true };
+  const anonymous = '<article><h2>Ada Johnson</h2><p>Director</p><img src="/012.jpg"></article>';
+  const rejectEmail = () => {
+    x.proof.value = encryptPii(JSON.stringify({ companyId, status: 'CURRENT', rejected: ['email'] }), {
+      workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
+    });
+  };
+  const duringFetch = await runContactAvatarBackfill(x.db, options, async () => {
+    // Update the same proof record so that the rejected-channel contents,
+    // rather than a changed proof record ID, must invalidate the fingerprint.
+    rejectEmail();
+    return anonymous;
+  });
+  assert.equal(duringFetch.fetched, 1);
+  assert.equal(duringFetch.queued, 0);
+  const subsequent = await runContactAvatarBackfill(x.db, options, async () => anonymous);
+  assert.equal(subsequent.noCandidate, 1);
+  assert.equal(subsequent.queued, 0);
+  const named = await runContactAvatarBackfill(x.db, options, async () => html);
+  assert.equal(named.queued, 1);
+});
+
 test('scope is compulsory, dry-run is the default and malformed ranges are rejected', () => {
   assert.equal(parseAvatarBackfillArgs(['--workspace', workspaceId]).apply, false);
   for (const args of [[], ['--workspace', 'missing'], ['--workspace', workspaceId, '--max-pages', '26'],

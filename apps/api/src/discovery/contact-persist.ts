@@ -1427,6 +1427,10 @@ export async function persistDiscoveredContacts(
             : {}),
         });
       }
+    };
+    // New point evidence is written after upsert. Collect only after the
+    // channel-specific permission is visible in this transaction.
+    const observeAvatar = async (targetContactId: string): Promise<void> => {
       if (!ambiguous && c.personalData && c.avatarCandidate &&
           ((website && c.avatarCandidate.source === 'website' && binding?.status === 'CURRENT' && c.sourcePage === c.avatarCandidate.pageUrl) ||
            (args.adapterKey === 'social_presence' && c.avatarCandidate.source === 'exa'))) {
@@ -1450,6 +1454,7 @@ export async function persistDiscoveredContacts(
         (!c.phone || carriesChannel(officialMatch.person, { type: 'phone', value: c.phone }));
       if (hasAllChannels) {
         await promoteAndUpsertObservedPoints(officialMatch.contactId);
+        await observeAvatar(officialMatch.contactId);
         touched.set(officialMatch.contactId, true);
         runContactIds.add(officialMatch.contactId);
         merged += 1;
@@ -1536,6 +1541,7 @@ export async function persistDiscoveredContacts(
         await writePersonProfile(existingObserved.id);
       }
       await promoteAndUpsertObservedPoints(existingObserved.id);
+      await observeAvatar(existingObserved.id);
       if (!touched.has(existingObserved.id)) touched.set(existingObserved.id, false);
       runContactIds.add(existingObserved.id);
       const cached = people.find(person => person.id === existingObserved.id);
@@ -1660,6 +1666,7 @@ export async function persistDiscoveredContacts(
       }
     }
     if (c.personalData) await writePersonProfile(contactId);
+    await observeAvatar(contactId);
     const inferredAllowed =
       !binding || (binding.status === 'CURRENT' && !binding.rejected.includes('email'));
     const inferred =

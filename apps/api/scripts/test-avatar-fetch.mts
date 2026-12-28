@@ -17,6 +17,9 @@ const companyId = "22222222-2222-4222-8222-222222222222";
 const image =
   "https://media.licdn.com/dms/image/v2/fixture/profile-displayphoto-shrink_200_200/0/1?e=1&v=beta&t=synthetic-signature";
 const page = "https://example.com/team";
+const cdn = "https://media.example.org";
+const portrait =
+  cdn + "/images/project/production/person.jpg?w=256&q=80&auto=format";
 const html =
   '<html><body><article><img src="/staff.jpg">Ada Example</article></body></html>';
 
@@ -115,11 +118,12 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
       assert.ok(await deps.authorizeExternalAction!());
       assert.equal(opts.maxRedirects, 0);
       if (networkError) throw Error(url);
-      const body = Buffer.from(url === image ? "private-image-bytes" : html);
+      const isPhoto = url === image || url === portrait;
+      const body = Buffer.from(isPhoto ? "private-image-bytes" : html);
       return {
         status,
         ok: status === 200,
-        headers: { "content-type": url === image ? "image/jpeg" : "text/html" },
+        headers: { "content-type": isPhoto ? "image/jpeg" : "text/html" },
         body,
         text: body.toString(),
         finalUrl: redirect ? page + "/redirected" : url,
@@ -208,7 +212,10 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
   await assert.rejects(
     readPublic(image, 1000, true, { ...ctx, signal: AbortSignal.abort() }),
   );
-  assert.equal(traces.length + robotChecks + bodyReads + calls.mock.callCount(), 0);
+  assert.equal(
+    traces.length + robotChecks + bodyReads + calls.mock.callCount(),
+    0,
+  );
   assert.equal((await website()).toString(), html);
   assert.equal(calls.mock.callCount(), 1);
   assert.equal(waits, 1);
@@ -242,7 +249,7 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
   const before = bodyReads;
   await assert.rejects(photo());
   assert.equal(bodyReads, before);
-  assert.ok(calls.mock.calls.every(call => call.arguments[0] === "http.get"));
+  assert.ok(calls.mock.calls.every((call) => call.arguments[0] === "http.get"));
   assert.equal(calls.mock.callCount(), 10);
   assert.ok(traces.some((t) => t.toolId === "http.get" && t.status === "OK"));
   assert.doesNotMatch(
@@ -250,6 +257,91 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
     /synthetic-signature|private-image-bytes|profile-displayphoto/u,
   );
   status = 200;
+  const cdnCtx: AvatarFetchContext = {
+    ...ctx,
+    source: "website",
+    pageUrl: page,
+  };
+  const cdnPhoto = () => readPublic(portrait, 1000, true, cdnCtx);
+  const originalGrants = JSON.parse(process.env.CONTACT_AVATAR_GRANTS!);
+  const cdnGrant = {
+    ...originalGrants[0],
+    origin: cdn,
+    ref: "static-project-permission",
+    pageOrigin: new URL(page).origin,
+    pathPrefix: "/images/project/production/",
+  };
+  const setGrants = (...grants: unknown[]) => {
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify(grants);
+  };
+  const beforeCdn = calls.mock.callCount();
+  await assert.rejects(cdnPhoto(), /AVATAR_DENIED/u);
+  setGrants(cdnGrant);
+  await assert.rejects(cdnPhoto(), /AVATAR_DENIED/u);
+  setGrants(...originalGrants, { ...cdnGrant, workspaceId: companyId });
+  await assert.rejects(cdnPhoto(), /AVATAR_DENIED/u);
+  setGrants(...originalGrants, {
+    ...cdnGrant,
+    pageOrigin: "https://other.example.org",
+  });
+  await assert.rejects(cdnPhoto(), /AVATAR_DENIED/u);
+  setGrants(...originalGrants, { ...cdnGrant, until: "2001-01-01T00:00:00Z" });
+  await assert.rejects(cdnPhoto(), /AVATAR_DENIED/u);
+  setGrants(...originalGrants, cdnGrant);
+  await assert.rejects(
+    readPublic(
+      portrait.replace("/production/", "/production-other/"),
+      1000,
+      true,
+      cdnCtx,
+    ),
+    /AVATAR_DENIED/u,
+  );
+  await assert.rejects(
+    readPublic(portrait + "&url=https://other.example.org", 1000, true, cdnCtx),
+    /AVATAR_DENIED/u,
+  );
+  await assert.rejects(
+    readPublic(portrait + "&w=100", 1000, true, cdnCtx),
+    /AVATAR_DENIED/u,
+  );
+  await assert.rejects(
+    readPublic(
+      portrait.replace("/person.jpg", "/%2fperson.jpg"),
+      1000,
+      true,
+      cdnCtx,
+    ),
+    /AVATAR_DENIED/u,
+  );
+  await assert.rejects(
+    readPublic(portrait, 1000, true, { ...cdnCtx, pageUrl: undefined }),
+    /AVATAR_DENIED/u,
+  );
+  assert.equal(calls.mock.callCount(), beforeCdn);
+  await prime(portrait, "/images/");
+  const beforeCdnTransport = bodyReads;
+  await assert.rejects(cdnPhoto());
+  assert.equal(bodyReads, beforeCdnTransport);
+  await prime(portrait, "/private/");
+  assert.equal((await cdnPhoto()).toString(), "private-image-bytes");
+  redirect = true;
+  await assert.rejects(cdnPhoto());
+  redirect = false;
+  await assert.rejects(
+    readPublic(portrait, 1000, true, {
+      ...cdnCtx,
+      authorizeExternalAction: async () => {
+        setGrants(...originalGrants);
+        return true;
+      },
+    }),
+    /AVATAR_DENIED/u,
+  );
+  assert.doesNotMatch(
+    JSON.stringify({ traces, captured }),
+    /images\/project\/production\/person\.jpg/u,
+  );
   // A lookalike public input cannot select a private callback or change normal page results.
   const ordinary = await httpGetTool.execute(
     { url: page, respectRobots: true },

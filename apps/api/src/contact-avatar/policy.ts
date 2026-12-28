@@ -4,10 +4,15 @@ import { blindContactKeyCandidates, decryptPii, encryptPii, PII_PURPOSE } from '
 import { sourcePolicyDomainSuffixes } from '../discovery/source-policy-domain';
 import type { ContactAvatarCandidate } from '../discovery/provider-contract';
 import { normalizedLinkedinForIdentity } from '../discovery/person-binding';
+import { isValidCanonicalOrigin } from '../discovery/web-origin/web-origin-contract';
 
 export type Tx = Prisma.TransactionClient;
-export type Candidate = ContactAvatarCandidate & { fullName: string; title?: string };
-export type Grant = { ref: string; until: Date };
+export type Candidate = ContactAvatarCandidate & {
+  fullName: string;
+  title?: string;
+  pageGrantRef?: string;
+};
+export type Grant = { ref: string; until: Date; pageRef?: string };
 export const hashKey = (...values: string[]) =>
   createHash('sha256').update(JSON.stringify(values)).digest('hex');
 
@@ -33,6 +38,15 @@ export function avatarEnabled() {
 // Exact workspace + provider + origin. A general search or crawl grant is not
 // permission to copy or display a person's photograph.
 export function photoGrant(workspaceId: string, source: string, origin: string): Grant | null {
+  return lookupGrant(workspaceId, source, origin);
+}
+
+function lookupGrant(
+  workspaceId: string,
+  source: string,
+  origin: string,
+  media?: { page: URL; image: URL },
+): Grant | null {
   if (
     !avatarEnabled() ||
     !maintenanceWorkspaces().includes(workspaceId) ||
@@ -43,7 +57,16 @@ export function photoGrant(workspaceId: string, source: string, origin: string):
     const list = JSON.parse(process.env.CONTACT_AVATAR_GRANTS ?? '[]');
     if (!Array.isArray(list)) return null;
     const found = list.filter(
-      (g) => g?.workspaceId === workspaceId && g.source === source && g.origin === origin,
+      (g) =>
+        g?.workspaceId === workspaceId &&
+        g.source === source &&
+        g.origin === origin &&
+        (media
+          ? g.pageOrigin === media.page.origin &&
+            typeof g.pathPrefix === 'string' &&
+            /^(?:\/[A-Za-z0-9_-]+){2,}\/$/u.test(g.pathPrefix) &&
+            media.image.pathname.startsWith(g.pathPrefix)
+          : g.pageOrigin === undefined && g.pathPrefix === undefined),
     );
     if (found.length !== 1) return null;
     const g = found[0];
@@ -63,7 +86,7 @@ export function photoGrant(workspaceId: string, source: string, origin: string):
 }
 
 export function httpsUrl(raw: string) {
-  if (!raw || raw.length > 4096 || /[\s\\]/u.test(raw)) return null;
+  if (typeof raw !== 'string' || !raw || raw.length > 4096 || /[\s\\]/u.test(raw)) return null;
   try {
     const u = new URL(raw);
     return u.protocol === 'https:' && !u.password && !u.username && !u.hash && !u.port ? u : null;
@@ -72,17 +95,69 @@ export function httpsUrl(raw: string) {
   }
 }
 
+/** URL syntax only. The caller must independently establish ownership and both source permissions. */
+export function validWebsiteImageLocator(page: URL, image: URL): boolean {
+  if (
+    !httpsUrl(page.href) ||
+    !httpsUrl(image.href) ||
+    page.search ||
+    !isValidCanonicalOrigin(page.origin) ||
+    !isValidCanonicalOrigin(image.origin)
+  )
+    return false;
+  const external = page.origin !== image.origin;
+  if (
+    external &&
+    !/^(?:\/[A-Za-z0-9_-]+){2,}\/[A-Za-z0-9_.-]+\.(?:avif|png|webp|jpe?g)$/iu.test(image.pathname)
+  )
+    return false;
+  const seen = new Set<string>();
+  for (const [key, value] of image.searchParams) {
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (!external && key === 'x-version' && /^\d{1,12}$/u.test(value)) continue;
+    if (external && key === 'auto' && value === 'format') continue;
+    if (!/^(?:w|h|width|height|q|v)$/u.test(key) || !/^\d{1,20}$/u.test(value)) return false;
+  }
+  return true;
+}
+
+export function websiteImageGrant(workspaceId: string, page: URL, image: URL): Grant | null {
+  if (!validWebsiteImageLocator(page, image)) return null;
+  const site = photoGrant(workspaceId, 'website', page.origin);
+  if (!site || page.origin === image.origin) return site;
+  const media = lookupGrant(workspaceId, 'website', image.origin, {
+    page,
+    image,
+  });
+  return (
+    media && {
+      ...media,
+      pageRef: site.ref,
+      until: new Date(Math.min(+media.until, +site.until)),
+    }
+  );
+}
+
+export function candidateGrant(workspaceId: string, candidate: ContactAvatarCandidate): Grant | null {
+  if (!validCandidate(candidate)) return null;
+  const page = new URL(candidate.pageUrl);
+  const image = new URL(candidate.imageUrl);
+  return candidate.source === 'website'
+    ? websiteImageGrant(workspaceId, page, image)
+    : photoGrant(workspaceId, candidate.source, image.origin);
+}
+
 export function validCandidate(c: ContactAvatarCandidate): boolean {
+  if (!c) return false;
   const page = httpsUrl(c.pageUrl);
   const image = httpsUrl(c.imageUrl);
   if (!page || !image || page.search || !c.evidence) return false;
   if (c.source === 'website')
     return (
-      page.origin === image.origin &&
       ['same_card', 'personal_channel', 'named_image'].includes(c.evidence) &&
-      [...image.searchParams].every(
-        ([k, v]) => /^(?:w|h|width|height|q|v)$/u.test(k) && /^\d{1,20}$/u.test(v),
-      )
+      (page.origin === image.origin || (c.evidence === 'personal_channel' && image.href === c.imageUrl)) &&
+      validWebsiteImageLocator(page, image)
     );
   return (
     c.source === 'exa' &&

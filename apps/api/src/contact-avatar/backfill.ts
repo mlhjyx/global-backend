@@ -15,7 +15,7 @@ import {
 } from '../discovery/web-origin';
 import type { PrismaService } from '../prisma/prisma.service';
 import { avatarEnabled, hashKey, httpsUrl, permittedPaths, photoGrant, type Tx } from './policy';
-import { currentWebsitePerson, rememberCandidate } from './store';
+import { currentWebsitePerson, rememberCandidate, usableAvatarPoint } from './store';
 import { fetchAvatarPage } from './worker';
 import type { AvatarFetchContext } from './fetch';
 
@@ -100,16 +100,10 @@ async function eligible(tx: Tx, workspaceId: string, page: Page, contactId: stri
   )
     return null;
   const emails = c.contactPoints
-    .filter(
-      (p) =>
-        p.type === 'email' &&
-        p.emailType === 'personal' &&
-        p.sourceType !== 'pattern_guess' &&
-        p.verificationState !== 'INVALID',
-    )
+    .filter((p) => p.type === 'email' && usableAvatarPoint(p))
     .map((p) => p.value)
     .sort();
-  const profiles = c.contactPoints.filter((p) => p.type === 'linkedin').map((p) => p.value);
+  const profiles = c.contactPoints.filter((p) => p.type === 'linkedin' && usableAvatarPoint(p)).map((p) => p.value);
   if (profiles.length > 1) return null;
   const person: ProviderContactRecord = {
     externalId: contactId,
@@ -117,6 +111,13 @@ async function eligible(tx: Tx, workspaceId: string, page: Page, contactId: stri
     title: c.title ?? undefined,
     sourcePage: page.url,
     affiliationStatus: 'CURRENT',
+    pageBinding: {
+      digest: verified.proofId,
+      status: 'CURRENT',
+      reason: 'persisted_page_binding',
+      points: {},
+      rejected: verified.rejected,
+    },
     email: emails[0],
     additionalEmails: emails.slice(1),
     linkedin: profiles[0],

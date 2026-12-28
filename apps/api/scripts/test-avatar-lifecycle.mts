@@ -265,7 +265,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       );
     // An additional source page is independent of the photo page.
     const { encryptPii, PII_PURPOSE } = await import('../src/compliance/pii-crypto');
-    const addBinding = (sourceUrl: string, status: string, owner = company.id) =>
+    const addBinding = (sourceUrl: string, status: string, owner = company.id, rejected: string[] = []) =>
       local((tx) =>
         tx.fieldEvidence.create({
           data: {
@@ -279,7 +279,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
             allowedActions: ['display', 'match'],
             dataClass: 'red',
             fetchedAt: new Date(),
-            value: encryptPii(JSON.stringify({ companyId: owner, status }), {
+            value: encryptPii(JSON.stringify({ companyId: owner, status, rejected }), {
               workspaceId,
               purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
               deterministic: false,
@@ -555,6 +555,318 @@ test('website observation through encrypted avatar approval, scoped read, expiry
     assert.equal(await cleanupAvatars(prisma, workspaceId), 1);
     assert.equal((await rows()).length, 0);
     process.env.CONTACT_AVATAR_GRANTS = grants;
+    const cdn = 'https://media.example.org';
+    const portrait = cdn + '/images/project/production/staff.jpg?w=256&q=80&auto=format';
+    const cdnGrant = {
+      ...JSON.parse(grants)[0],
+      origin: cdn,
+      pageOrigin: new URL(pageUrl).origin,
+      pathPrefix: '/images/project/production/',
+      ref: 'media-fixture',
+    };
+    const { attachWebsiteAvatarCandidates } = await import('../src/discovery/providers/website-avatar');
+    const linkedin = 'https://www.linkedin.com/in/ada-example';
+    const addChannelEvidence = (
+      field: 'email' | 'linkedin',
+      value: string,
+      allowedActions: string[] = ['display', 'match'],
+      fetchedAt = new Date(Date.now() - 1000),
+      source = { sourceUrl: field === 'email' ? pageUrl : null, providerKey: 'decision_maker' },
+    ) =>
+      local((tx) =>
+        tx.fieldEvidence.create({
+          data: {
+            workspaceId,
+            entityId: contactId,
+            entityType: 'contact',
+            field,
+            ...source,
+            license: 'public',
+            dataClass: 'red',
+            allowedActions,
+            fetchedAt,
+            value: encryptPii(value, { workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE }),
+          },
+        }),
+      );
+    await addChannelEvidence('linkedin', linkedin);
+    const remotePerson: ProviderContactRecord = { ...person, avatarCandidate: undefined, linkedin };
+    const mediaHtml =
+      '<article><img src="' +
+      portrait +
+      '" alt="Ada Example"><h3>Ada Example</h3><p>Director</p><a href="' +
+      linkedin +
+      '">Profile</a></article>';
+    attachWebsiteAvatarCandidates(mediaHtml, pageUrl, [remotePerson]);
+    assert.equal(remotePerson.avatarCandidate?.imageUrl, portrait);
+    assert.equal(remotePerson.avatarCandidate?.evidence, 'personal_channel');
+    assert.ok(!JSON.stringify(remotePerson.avatarCandidate).includes(linkedin));
+    const saveMedia = (evidence: 'personal_channel' | 'named_image' = 'personal_channel') =>
+      local((tx) =>
+        rememberCandidate(
+          tx,
+          workspaceId,
+          company.id,
+          contactId,
+          evidence === 'personal_channel'
+            ? remotePerson
+            : {
+                ...remotePerson,
+                avatarCandidate: { ...remotePerson.avatarCandidate!, imageUrl: portrait, evidence },
+              },
+          new Date(),
+        ),
+      );
+    const createPoint = () =>
+      local((tx) =>
+        tx.contactPoint.create({
+          data: { contactId, workspaceId, type: 'linkedin', value: linkedin, sourceType: 'contact_page' },
+        }),
+      );
+    const point = await createPoint();
+    assert.equal(await saveMedia(), false);
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([...JSON.parse(grants), cdnGrant]);
+    assert.equal(await saveMedia(), false, 'a CDN legal grant alone cannot replace its source policy');
+    await fixture.sql(`
+      INSERT INTO source_policy(id,domain,source_type,access_mode,robots_status,terms_status,
+          personal_data,allowed_purpose,crawl_delay_ms,retention_days,review_status,updated_at)
+      VALUES ('${randomUUID()}','media.example.org','official_website','crawl','ALLOWS','REVIEWED_OK',
+          true,'["enrichment"]'::jsonb,0,7,'APPROVED',now());
+    `);
+    // The first observation must persist channel permissions before the
+    // optional image is saved, without requiring a second discovery run.
+    const newEmail = 'kelly.robinson@example.com';
+    const newPhoto = cdn + '/images/project/production/new-contact.jpg';
+    const newHtml = mediaHtml.replaceAll('Ada Example', 'Kelly Robinson').replace(linkedin, 'mailto:' + newEmail).replace('>Profile<', '>' + newEmail + '<')
+      .replace(portrait, newPhoto);
+    const [newPerson] = bindWebsitePeople<ProviderContactRecord>(
+      { url: pageUrl, text: 'Kelly Robinson Director ' + newEmail, html: '<html><body>' + newHtml + '</body></html>' },
+      [{
+        externalId: 'new-person-with-picture',
+        fullName: 'Kelly Robinson',
+        email: newEmail,
+        title: 'Director',
+        sourcePage: pageUrl,
+        personalData: true,
+        affiliationStatus: 'CURRENT',
+        roleStatus: 'CONFIRMED',
+      }],
+      { domain },
+    );
+    assert.equal(newPerson?.avatarCandidate?.imageUrl, newPhoto);
+    const discovered = await local((tx) =>
+      persistDiscoveredContacts(tx, {
+        workspaceId, company, adapterKey: 'decision_maker', contacts: [newPerson], suppressedEmails: new Set(),
+      }),
+    );
+    assert.equal(discovered.created, 1);
+    const firstPhoto = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where: { workspaceId } }));
+    assert.equal(firstPhoto.evidence, 'personal_channel');
+    assert.equal(
+      await processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, newPhoto);
+        return bytes;
+      }),
+      'REVIEW',
+    );
+    await local((tx) => reviewImage(tx, admin, firstPhoto.contactId, firstPhoto.id, true));
+    assert.deepEqual(await local((tx) => imageBody(tx, workspaceId, firstPhoto.contactId, firstPhoto.id)), preview);
+    await local((tx) => tx.canonicalContact.delete({ where: { id: firstPhoto.contactId } }));
+    // Exercise the history entry from an existing personal address through
+    // a scoped off-site image and back to the approved read. A guessed or
+    // hidden address must not initiate a download.
+    const email = 'ada.example@example.com';
+    const mailHtml = mediaHtml.replace(linkedin, 'mailto:' + email);
+    const backfillMail = (source: string) =>
+      runContactAvatarBackfill(prisma, { workspaceId, contactId, apply: true }, async (url) =>
+        url === pageUrl ? source : '<html><body>Contact us</body></html>',
+      );
+    const address = await local((tx) =>
+      tx.contactPoint.create({
+        data: { contactId, workspaceId, type: 'email', emailType: 'personal', value: email, sourceType: 'pattern_guess' },
+      }),
+    );
+    const siteMailEvidence = await addChannelEvidence('email', email);
+    const secondaryPage = { sourceUrl: 'https://example.com/contact', providerKey: 'public_web' };
+    await addChannelEvidence('email', email, ['display', 'match'], new Date(), secondaryPage);
+    assert.equal((await backfillMail(mailHtml)).queued, 0);
+    await local((tx) =>
+      tx.contactPoint.update({ where: { id: address.id }, data: { sourceType: 'contact_page', sourceUrl: pageUrl } }),
+    );
+    assert.equal((await backfillMail(mailHtml.replace('<a ', '<a hidden '))).queued, 0);
+    assert.equal((await backfillMail(mailHtml.replace(email, 'other@example.com'))).queued, 0);
+    assert.equal((await backfillMail(mailHtml)).queued, 1);
+    const [mailRow] = await rows();
+    assert.equal((await backfillMail(mailHtml)).queued, 0);
+    assert.equal(
+      await processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, portrait);
+        return bytes;
+      }),
+      'REVIEW',
+    );
+    await local((tx) => reviewImage(tx, admin, contactId, mailRow.id, true));
+    const readMail = () => local((tx) => imageBody(tx, workspaceId, contactId, mailRow.id));
+    assert.deepEqual(await readMail(), preview);
+    for (const patch of [
+      { status: 'RISKY', verificationState: 'CATCH_ALL_RISKY', verificationMethod: 'operator', verificationProvider: 'operator' },
+      { nextReverifyAt: new Date(Date.now() - 1_000) },
+      { tosStatus: 'restricted' },
+    ]) {
+      await local((tx) => tx.contactPoint.update({ where: { id: address.id }, data: patch }));
+      await assert.rejects(readMail(), missing);
+      await local((tx) =>
+        tx.contactPoint.update({
+          where: { id: address.id },
+          data: {
+            status: 'UNVERIFIED',
+            verificationState: 'UNKNOWN',
+            verificationMethod: null,
+            verificationProvider: null,
+            nextReverifyAt: null,
+            tosStatus: null,
+          },
+        }),
+      );
+      assert.deepEqual(await readMail(), preview);
+    }
+    const otherPerson = await local((tx) =>
+      tx.canonicalContact.create({
+        data: { workspaceId, companyId: company.id, fullName: 'Synthetic Colleague', dedupeKey: 'fixture-colleague' },
+      }),
+    );
+    await local((tx) =>
+      tx.contactPoint.create({
+        data: {
+          contactId: otherPerson.id,
+          workspaceId,
+          type: 'email',
+          emailType: 'personal',
+          value: email,
+          sourceType: 'contact_page',
+          sourceUrl: pageUrl,
+        },
+      }),
+    );
+    await assert.rejects(readMail(), missing);
+    await local((tx) => tx.canonicalContact.delete({ where: { id: otherPerson.id } }));
+    assert.deepEqual(await readMail(), preview);
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 0);
+    // A second page's new positive evidence cannot replace an expired basis.
+    const positive = siteMailEvidence.fetchedAt;
+    await local((tx) => tx.fieldEvidence.update({
+      where: { id: siteMailEvidence.id }, data: { fetchedAt: new Date(Date.now() - 91 * 86_400_000) },
+    }));
+    await assert.rejects(readMail(), missing);
+    await local((tx) => tx.fieldEvidence.update({
+      where: { id: siteMailEvidence.id }, data: { fetchedAt: positive },
+    }));
+    const deniedEvidence = await addChannelEvidence('email', email, ['match'], positive, secondaryPage);
+    await assert.rejects(readMail(), missing);
+    await local((tx) => tx.fieldEvidence.delete({ where: { id: deniedEvidence.id } }));
+    assert.deepEqual(await readMail(), preview);
+    await local((tx) => tx.contactAvatar.delete({ where: { id: mailRow.id } }));
+
+    const sameOrigin = new URL('/ada-mail-portrait.jpg', pageUrl).href;
+    const localMailHtml = mailHtml.replace(portrait, sameOrigin);
+    assert.equal((await backfillMail(localMailHtml)).queued, 1);
+    const [localMailRow] = await rows();
+    assert.equal(localMailRow.evidence, 'personal_channel');
+    assert.equal(
+      await processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, sameOrigin);
+        return bytes;
+      }),
+      'REVIEW',
+    );
+    await local((tx) => reviewImage(tx, admin, contactId, localMailRow.id, true));
+    const readLocalMail = () => local((tx) => imageBody(tx, workspaceId, contactId, localMailRow.id));
+    assert.deepEqual(await readLocalMail(), preview);
+    await local((tx) =>
+      tx.contactPoint.update({
+        where: { id: address.id },
+        data: { status: 'INVALID', verificationState: 'INVALID', verificationMethod: 'operator', verificationProvider: 'operator' },
+      }),
+    );
+    await assert.rejects(readLocalMail(), missing);
+    await local((tx) => tx.contactPoint.delete({ where: { id: address.id } }));
+    await assert.rejects(readLocalMail(), missing);
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 1);
+    assert.equal(await saveMedia('named_image'), false);
+    await local((tx) => tx.contactPoint.delete({ where: { id: point.id } }));
+    assert.equal(await saveMedia(), false, 'lost personal evidence must block a media image before queueing');
+    const newPoint = await createPoint();
+    const socialSource = { sourceUrl: null, providerKey: 'social_presence' };
+    const secondaryProfile = await addChannelEvidence('linkedin', linkedin, ['display', 'match'], new Date(), socialSource);
+    assert.equal(await saveMedia(), true);
+    const [queuedMedia] = await rows();
+    // Remove the site authorization after queuing. A media authorization on
+    // its own cannot fetch a previously admitted candidate.
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([cdnGrant]);
+    assert.equal(
+      await processNext(prisma, workspaceId, async () => assert.fail('unapproved fetch')),
+      'SKIPPED',
+    );
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([...JSON.parse(grants), cdnGrant]);
+    assert.equal(await saveMedia(), true);
+    const [mediaRow] = await rows();
+    assert.notEqual(mediaRow.id, queuedMedia.id);
+    assert.equal(
+      await processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, portrait);
+        return bytes;
+      }),
+      'REVIEW',
+    );
+    await local((tx) => reviewImage(tx, admin, contactId, mediaRow.id, true));
+    const readMedia = () => local((tx) => imageBody(tx, workspaceId, contactId, mediaRow.id));
+    assert.deepEqual(await readMedia(), preview);
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 0);
+    const deniedProfile = await addChannelEvidence('linkedin', linkedin, [], secondaryProfile.fetchedAt, socialSource);
+    await assert.rejects(readMedia(), missing);
+    await local((tx) => tx.fieldEvidence.delete({ where: { id: deniedProfile.id } }));
+    assert.deepEqual(await readMedia(), preview);
+    await local((tx) =>
+      tx.contactPoint.update({
+        where: { id: newPoint.id },
+        data: { status: 'INVALID', verificationState: 'INVALID', verificationMethod: 'operator', verificationProvider: 'operator' },
+      }),
+    );
+    await assert.rejects(readMedia(), missing);
+    await local((tx) =>
+      tx.contactPoint.update({
+        where: { id: newPoint.id },
+        data: { status: 'UNVERIFIED', verificationState: 'UNKNOWN', verificationMethod: null, verificationProvider: null },
+      }),
+    );
+    assert.deepEqual(await readMedia(), preview);
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([
+      { ...JSON.parse(grants)[0], ref: 'replacement-site' },
+      cdnGrant,
+    ]);
+    await assert.rejects(readMedia(), missing);
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([...JSON.parse(grants), cdnGrant]);
+    assert.deepEqual(await readMedia(), preview);
+    await local((tx) => tx.contactPoint.delete({ where: { id: newPoint.id } }));
+    await assert.rejects(readMedia(), missing);
+    await createPoint();
+    assert.deepEqual(await readMedia(), preview);
+    await fixture.sql("UPDATE source_policy SET review_status='SUSPENDED' WHERE domain='media.example.org'");
+    await assert.rejects(readMedia(), missing);
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 1);
+    process.env.CONTACT_AVATAR_GRANTS = grants;
+    const anonymous = '<article><h3>Ada Example</h3><p>Director</p><img src="/media/012.jpg"></article>';
+    assert.equal((await backfillMail(anonymous)).queued, 1);
+    const [anonymousRow] = await rows();
+    assert.equal(anonymousRow.evidence, 'same_card');
+    assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
+    await local((tx) => reviewImage(tx, admin, contactId, anonymousRow.id, true));
+    const readAnonymous = () => local((tx) => imageBody(tx, workspaceId, contactId, anonymousRow.id));
+    assert.deepEqual(await readAnonymous(), preview);
+    await addBinding(pageUrl, 'CURRENT', company.id, ['email']);
+    await assert.rejects(readAnonymous(), missing);
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 1);
+    assert.equal((await backfillMail(anonymous)).queued, 0);
     assert.equal(await enqueue(imageUrl), true);
     await local((tx) => tx.canonicalContact.delete({ where: { id: contactId } }));
     assert.equal((await rows()).length, 0);

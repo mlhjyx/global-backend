@@ -1,21 +1,21 @@
 import { computeValidUntil } from '../lead/lead-qualified-snapshot';
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
 import { randomUUID } from 'node:crypto';
-import { decryptPii, PII_PURPOSE } from '../compliance/pii-crypto';
+import { decryptPii, encryptPiiCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
 import { normalizePersonName } from '../discovery/person-name';
-import type { ContactAvatar } from '@prisma/client';
+import type { ContactAvatar, ContactPoint } from '@prisma/client';
 import { NotFoundException } from '@nestjs/common';
 import type { RequestContext } from '../auth/request-context';
 import { annotateContactsWithSuppression } from '../discovery/company-channels';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
-import type { ProviderContactRecord } from '../discovery/provider-contract';
+import type { ContactAvatarCandidate, ProviderContactRecord } from '../discovery/provider-contract';
 import { normalizedLinkedinForIdentity } from '../discovery/person-binding';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import {
-  photoGrant,
+  candidateGrant,
   avatarEnabled,
   permittedPaths,
   avatarKeys,
@@ -36,6 +36,83 @@ export function avatarAdmin(ctx: RequestContext) {
 export const hidden = () =>
   new NotFoundException({ error: { code: 'NOT_FOUND', message: 'Image unavailable' } });
 const normalized = (v: string) => v.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ');
+const isWebsiteChannelProvider = (provider: string) => provider === 'decision_maker' || provider === 'public_web';
+const hasRejectedIdentityChannel = (rejected: readonly string[]) =>
+  rejected.some((channel) => channel === 'email' || channel === 'linkedin');
+// A current public point corroborates identity, not permission to send mail.
+export function usableAvatarPoint(p: ContactPoint) {
+  return (
+    (p.type === 'linkedin' || (p.type === 'email' && p.emailType === 'personal')) &&
+    !['RISKY', 'INVALID'].includes(p.status) &&
+    !['INVALID', 'CATCH_ALL_RISKY'].includes(p.verificationState) &&
+    p.sourceType !== 'pattern_guess' &&
+    p.verificationMethod !== 'pattern_guess' &&
+    p.robotsStatus !== 'disallowed' &&
+    p.tosStatus !== 'restricted' &&
+    (!p.nextReverifyAt || p.nextReverifyAt.getTime() > Date.now())
+  );
+}
+
+async function channelAllowed(
+  tx: Tx,
+  workspaceId: string,
+  contactId: string,
+  candidate: ContactAvatarCandidate,
+  known?: ContactPoint[],
+): Promise<boolean> {
+  const match = candidate.source === 'exa'
+    ? { type: 'linkedin', value: normalizedLinkedinForIdentity(candidate.pageUrl) }
+    : candidate.matchedChannel;
+  if (!match?.value || !['linkedin', 'email'].includes(match.type)) return false;
+  const points = (known ?? await tx.contactPoint.findMany({ where: { workspaceId, contactId, type: match.type } }))
+    .filter(p => p.type === match.type);
+  const matches = points.filter(p => match.type === 'email'
+    ? p.value.trim().toLowerCase() === match.value
+    : normalizedLinkedinForIdentity(p.value) === match.value);
+  if (matches.length !== 1 || (match.type === 'linkedin' && points.length !== 1)) return false;
+  const point = matches[0]!;
+  if (!usableAvatarPoint(point)) return false;
+
+  // Find the photo page's own evidence first. A positive observation from
+  // another page or adapter cannot replace it, but a later denial still vetoes it.
+  const values = encryptPiiCandidates(point.value, { workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE });
+  const proofs = await tx.fieldEvidence.findMany({
+    where: { workspaceId, entityId: contactId, entityType: 'contact', field: point.type,
+      OR: values.map(value => ({ value: { equals: value } })) },
+    orderBy: [{ fetchedAt: 'desc' }, { id: 'desc' }],
+    select: { providerKey: true, license: true, rawRecordId: true, dataClass: true,
+      sourceUrl: true, allowedActions: true, fetchedAt: true },
+  });
+  const proof = candidate.source === 'website'
+    ? proofs.find((entry) => isWebsiteChannelProvider(entry.providerKey) &&
+      (point.type === 'email' ? entry.sourceUrl === candidate.pageUrl : entry.sourceUrl === null))
+    : proofs[0];
+  if (!proof) return false;
+  const now = Date.now();
+  for (const entry of proofs) {
+    if (entry.fetchedAt < proof.fetchedAt) break;
+    const until = computeValidUntil([entry], null);
+    if (entry.rawRecordId || !entry.license.trim() || entry.dataClass !== 'red' ||
+        !Array.isArray(entry.allowedActions) || !entry.allowedActions.includes('match') ||
+        !entry.allowedActions.includes('display') || entry.fetchedAt.getTime() > now ||
+        isSyntheticDiscoveryProvenance(entry) || !until || Date.parse(until) <= now) return false;
+  }
+  if (point.type === 'email') {
+    const [review] = await tx.$queryRaw<{ allowed: boolean }[]>`
+      SELECT (r.status = 'EXCLUSIVE' AND r.valid_until > clock_timestamp()
+        AND r.value_hash = sha256(convert_to(p.value, 'UTF8'))) IS TRUE AS allowed
+      FROM public.contact_point_ownership_review r
+      JOIN public.contact_point p ON (p.workspace_id, p.contact_id, p.id) = (r.workspace_id, r.contact_id, r.point_id)
+      WHERE r.workspace_id = ${workspaceId}::uuid AND r.contact_id = ${contactId}::uuid
+        AND r.point_id = ${point.id}::uuid ORDER BY r.seq DESC LIMIT 1`;
+    if (review && !review.allowed) return false;
+  }
+  const sameValue = encryptPiiCandidates(point.value, { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE });
+  return !(await tx.contactPoint.findFirst({
+    where: { workspaceId, type: point.type, contactId: { not: contactId }, value: { in: sameValue } },
+    select: { id: true },
+  }));
+}
 export async function rememberCandidate(
   tx: Tx,
   workspaceId: string,
@@ -43,7 +120,7 @@ export async function rememberCandidate(
   contactId: string,
   person: Pick<
     ProviderContactRecord,
-    'fullName' | 'title' | 'avatarCandidate' | 'affiliationStatus' | 'identityReview'
+    'fullName' | 'title' | 'avatarCandidate' | 'affiliationStatus' | 'identityReview' | 'pageBinding'
   >,
   observedAt: Date,
 ) {
@@ -52,6 +129,8 @@ export async function rememberCandidate(
     !avatarEnabled() ||
     !a ||
     !validCandidate(a) ||
+    (a.source === 'website' && a.evidence !== 'named_image' &&
+      hasRejectedIdentityChannel(person.pageBinding?.rejected ?? [])) ||
     isPlaceholderContact(person) ||
     !person.fullName.trim() ||
     person.identityReview === 'PENDING' ||
@@ -60,8 +139,10 @@ export async function rememberCandidate(
     return false;
   const img = new URL(a.imageUrl),
     origin = img.origin;
-  const grant = photoGrant(workspaceId, a.source, origin);
+  const grant = candidateGrant(workspaceId, a);
   if (!grant) return false;
+  if ((a.evidence === 'personal_channel' || a.source === 'exa') &&
+      !(await channelAllowed(tx, workspaceId, contactId, a))) return false;
   const paths = await permittedPaths(tx, [new URL(a.pageUrl), img]);
   if (!paths) return false;
   const expiresAt = new Date(Math.min(grant.until.getTime(), observedAt.getTime() + 86400000 * paths.days));
@@ -73,6 +154,8 @@ export async function rememberCandidate(
     evidence: a.evidence,
     fullName: person.fullName,
     title: person.title,
+    ...(grant.pageRef === undefined ? {} : { pageGrantRef: grant.pageRef }),
+    ...(a.evidence === 'personal_channel' ? { matchedChannel: a.matchedChannel } : {}),
   };
   const id = randomUUID();
   const keys = avatarKeys(workspaceId, 'source', contactId, img.origin, img.pathname);
@@ -209,6 +292,7 @@ function pageProof(
   const expires = computeValidUntil([proof], null);
   if (!expires || Date.parse(expires) <= Date.now()) return null;
   const seen = new Map<string, number>();
+  const rejected = new Set<string>();
   for (const fact of facts) {
     const time = fact.fetchedAt.getTime();
     if (time < proof.fetchedAt.getTime()) break;
@@ -225,11 +309,18 @@ function pageProof(
         }),
       );
       if (observation?.status !== 'CURRENT' || observation.companyId !== companyId) return null;
+      // Historical observations before this field was populated have no
+      // channel exclusions. Malformed exclusion data cannot grant access.
+      if (fact.sourceUrl === url && observation.rejected !== undefined) {
+        if (!Array.isArray(observation.rejected) ||
+            observation.rejected.some((channel: unknown) => typeof channel !== 'string')) return null;
+        for (const channel of observation.rejected as string[]) rejected.add(channel);
+      }
     } catch {
       return null;
     }
   }
-  return proof;
+  return { ...proof, rejected: [...rejected].sort() };
 }
 export async function currentWebsitePerson(
   tx: Tx,
@@ -241,7 +332,7 @@ export async function currentWebsitePerson(
   const batch = await companyChecks(tx, workspaceId, companyId, [contactId]);
   const person = batch.contacts.get(contactId);
   const proof = person && pageProof(batch, workspaceId, contactId, companyId, url);
-  return person && proof ? { person, proofId: proof.id } : null;
+  return person && proof ? { person, proofId: proof.id, rejected: proof.rejected } : null;
 }
 async function prepareChecks(tx: Tx, workspaceId: string, companyId: string, ids: string[]) {
   const batch = await companyChecks(tx, workspaceId, companyId, ids);
@@ -280,9 +371,7 @@ export async function checkedRows<T extends Row>(tx: Tx, rows: T[]) {
 }
 export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<typeof prepareChecks>>) {
   const { workspaceId, sourceCipher, contactId } = row;
-  const grant = photoGrant(workspaceId, row.source, row.origin);
-  if (!grant || grant.ref !== row.grantRef || !sourceCipher || row.expiresAt.getTime() <= Date.now())
-    return null;
+  if (!sourceCipher || row.expiresAt.getTime() <= Date.now()) return null;
   let c: Candidate;
   try {
     c = JSON.parse(unseal(row, sourceCipher));
@@ -290,6 +379,8 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
     return null;
   }
   if (!validCandidate(c) || c.source !== row.source || new URL(c.imageUrl).origin !== row.origin) return null;
+  const grant = candidateGrant(workspaceId, c);
+  if (!grant || grant.ref !== row.grantRef || grant.pageRef !== c.pageGrantRef) return null;
   const batch = prepared ?? (await prepareChecks(tx, workspaceId, row.companyId, [contactId]));
   const person = batch.contacts.get(contactId);
   if (!person || person.companyId !== row.companyId || normalized(c.fullName) !== normalized(person.fullName))
@@ -297,7 +388,9 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
   const name = normalizePersonName(person.fullName);
   if (!name || batch.names.get(name) !== 1) return null;
   if (c.source === 'website') {
-    if (!pageProof(batch, workspaceId, contactId, person.companyId, c.pageUrl)) return null;
+    const proof = pageProof(batch, workspaceId, contactId, person.companyId, c.pageUrl);
+    if (!proof || (c.evidence !== 'named_image' && hasRejectedIdentityChannel(proof.rejected))) return null;
+
     if (
       !person.company.domain ||
       !isCompanyWebsitePageUrl(
@@ -307,14 +400,9 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
       )
     )
       return null;
-  } else {
-    const urls = new Set(
-      person.contactPoints
-        .filter((p) => p.type === 'linkedin')
-        .map((p) => normalizedLinkedinForIdentity(p.value)),
-    );
-    if (urls.size !== 1 || !urls.has(normalizedLinkedinForIdentity(c.pageUrl))) return null;
   }
+  if ((c.evidence === 'personal_channel' || c.source === 'exa') &&
+      !(await channelAllowed(tx, workspaceId, contactId, c, person.contactPoints))) return null;
   const paths = await permittedPaths(tx, [new URL(c.pageUrl), new URL(c.imageUrl)], batch.policies);
   if (!paths || row.observedAt.getTime() + paths.days * 86400000 <= Date.now()) return null;
   return { candidate: c, person, paths };

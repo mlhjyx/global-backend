@@ -231,3 +231,155 @@ test('supplied excluded personnel veto assignment without changing the verified 
   assert.ok(avatarCandidate);
   assert.deepEqual(checked, rest);
 });
+
+test('named pictures and independent titles on split or multilingual profile cards', () => {
+  const split = '<div><div><img src="/a.jpg" alt="Ada Example | Example"></div>' +
+    '<div><span>Ada Example</span></div><div><span>Commercial</span> <span>Director</span></div></div>';
+  const director = person({ title: 'Commercial Director' });
+  assert.equal(candidate(split, { ...director })?.evidence, 'named_image');
+  assert.equal(candidate(split.replace('<span>Commercial</span> <span>Director</span>', 'Commercial<br>Director'),
+    { ...director })?.evidence, 'named_image');
+  const jp = person({ fullName: '山田 太郎', title: '営業部 部長' });
+  const profile = '<div><div><img src="/b.jpg" alt="山田 太郎"></div>' +
+    '<div><div><span>営業部</span> <span>部長</span></div><h3>山田 太郎</h3>' +
+    '<dl><dd><p>日本の営業チームで製品の企画と導入のサポートを担当しています。</p></dd></dl>' +
+    '<p>保有資格</p><p>第一種電気工事士</p></div></div>';
+  assert.equal(candidate(profile, { ...jp })?.evidence, 'named_image');
+  assert.equal(candidate(profile.replace('<dd>', '<dd><h3>山本 健</h3>'), { ...jp }), undefined);
+  for (const alt of ['Ada Example and John Doe', 'NotAda Example | Example', 'Ada Example (Other Name)']) {
+    assert.equal(candidate(split.replace('Ada Example | Example', alt), { ...director }), undefined);
+  }
+  assert.equal(candidate(split.replace('Commercial</span>', 'Finance</span>'), director), undefined);
+});
+
+test('off-origin pictures need an exact independent channel and a named image', () => {
+  const remote = 'https://media.example.org/images/company/project/f4.jpg?w=256&q=80&auto=format';
+  const strong = '<div><div><img src="' + remote + '" alt="Ada Example, Director at Example"></div>' +
+    '<div><h3>Ada Example</h3><p>Director</p><a href="https://ca.linkedin.com/in/ada-example/">Profile</a>' +
+    '<p>Responsible for National Energy Projects and customer relationships.</p></div></div>';
+  assert.equal(candidate(strong, person({ linkedin }))?.imageUrl, remote);
+  assert.equal(candidate(strong, person({ linkedin }))?.evidence, 'personal_channel');
+  for (const html of [
+    strong.replace('alt="Ada Example, Director at Example"', ''), strong.replace('Ada Example,', 'Jane Doe,'),
+    strong.replace('Ada Example,', 'Ada Example Jr,'), strong.replace('ada-example/', 'somebody/'),
+    strong.replace('Director at Example', 'Director at Other Firm'), strong.replace('</a>', '</a><h3>Jane Doe</h3>'),
+    strong.replace('q=80', 'url=https://other.example.com'), strong.replace('auto=format', 'auto=javascript'),
+    strong.replace('<h3>', '<h3 hidden>'), strong.replace('<div><h3>', '<div><h3>Other Name</h3><h3>'),
+    strong.replace('</a>', '</a><a href="https://linkedin.com/in/another">Other</a>'),
+    strong.replace('Ada Example, Director at Example', 'Ada Example (Other Name)'),
+    strong.replace('Ada Example, Director at Example', 'Ada Example & Eve Other'),
+  ]) assert.equal(candidate(html, person({ linkedin })), undefined, html);
+  assert.equal(candidate(strong), undefined);
+  assert.equal(candidate(strong.replace('https://ca.linkedin.com/in/ada-example/', 'mailto:' + email),
+    person({ email }))?.evidence, 'personal_channel');
+});
+
+test('a named photo cannot borrow channels or be shared by another profile', () => {
+  const im = '<img alt="Ada Example" src="https://assets.example.org/people/2026/a.png">';
+  const body = '<h3>Ada Example</h3><p>Director</p><a href="' + linkedin + '">Profile</a>';
+  assert.equal(candidate('<div><div>' + im + '</div><article>' + body + '</article></div>', person({ linkedin })), undefined);
+  const other = im.replace('Ada Example','Eve Other') + '<h3>Eve Other</h3>';
+  assert.equal(candidate('<article>' + im + body + '</article><article>' + other + '</article>', person({ linkedin })), undefined);
+  assert.equal(candidate('<article>' + im + body + '<img src="/b.jpg"></article>', person({ linkedin })), undefined);
+});
+
+test('a single direct figure caption plus the entire name in a hashed image asset can identify a portrait', () => {
+  const photo = '<figure><img src="/ada-example.8ba199cd-200.jpg" alt=""><figcaption><h3>Ada Example</h3></figcaption></figure>';
+  assert.equal(candidate('<div>' + photo + '<p>Director</p></div>')?.evidence, 'named_image');
+  assert.equal(candidate(photo.replace('ada-example.8ba199cd-200', 'AdaExample-portrait-400x300'))?.evidence, 'named_image');
+  for (const bad of [
+    photo.replace('ada-example.', 'ada-example-junior.'), photo.replace('ada-example.', 'zoe-example.'),
+    photo.replace('ada-example.', 'portrait.'), photo.replace('ada-example.', 'ada-example-and-bob.'),
+    photo.replace('alt=""', 'alt="Zoe Example"'), photo.replace('figcaption>', 'figcaption hidden>'),
+    photo.replace('Ada Example', 'Ada Example and Partner'), photo.replace('</figure>', '<figcaption>Another Person</figcaption></figure>'),
+    photo.replace('<img', '<img src="/else.jpg"><img'), photo.replace('src="/', 'src="https://other.example.org/media/site/'),
+  ]) assert.equal(candidate(bad), undefined, bad);
+});
+
+test('reject competing compact names; distinguish a biography from an additional profile', () => {
+  const html = '<div><img src="/img/a.jpg" alt="Ada Example | Example"><span>Ada Example</span><p>Director</p>';
+  for (const other of ['<p>Jean Dupont</p>', '<div>BOB WILSON</div>', '<div><p>王大明</p></div>']) {
+    assert.equal(candidate(html + other + '</div>'), undefined);
+  }
+  const remote = '<div><img src="https://static.example.org/p/team/ada.jpg" alt="Ada Example">' +
+    '<h3>Ada Example</h3><p>Director</p><a href="' + linkedin + '">Profile</a>';
+  assert.equal(candidate(remote + '<span class="badge">Business Development</span></div>', person({ linkedin }))?.evidence, 'personal_channel');
+  assert.equal(candidate(remote + '<span class="name">Taylor Smith</span></div>', person({ linkedin })), undefined);
+  assert.equal(candidate(remote + '<p>BOB WILSON</p></div>', person({ linkedin })), undefined);
+});
+
+test('figure asset variants accept only complete names and understood CMS transformations', () => {
+  const fig = (file: string) => '<figure><img alt="" src="/team/' + file + '.png"><figcaption>Ada Example</figcaption></figure>';
+  for (const file of ['Ada_Example2.width-240', 'ada-example-headshot1.height-400',
+    'ada-example-example-photo-500x500', 'ada-example-director.width_300']) {
+    assert.equal(candidate(fig(file))?.evidence, 'named_image', file);
+  }
+  for (const file of ['Adan_Example.width-240', 'ada-example-other-person.width-100',
+    'ada-example-factory.width-240', 'Ada_Example_Jr-2026']) assert.equal(candidate(fig(file)), undefined, file);
+});
+
+test('hidden contact details and a second unlabelled name cannot substantiate an external portrait', () => {
+  const remote = '<img src="https://static.example.org/p/team/ada.jpg" alt="Ada Example">';
+  const link = '<a href="mailto:' + email + '">Mail</a>';
+  for (const text of [
+    '<div hidden>' + link + '</div>',
+    '<span aria-hidden="true">' + email + '</span>',
+    '<div style="display: none">' + link + '</div>',
+    '<template>' + link + '</template>',
+    link + '<span>Bob Other</span>',
+    link + '<p><span>Bob Other</span></p>',
+  ]) assert.equal(candidate(card(remote, name, text), person({ email })), undefined, text);
+  const visible = card(remote, name, '<div style="color: black">' + link + '</div>');
+  assert.equal(candidate(visible, person({ email }))?.evidence, 'personal_channel');
+  assert.equal(candidate(visible, person({ email: 'another@example.com' })), undefined);
+});
+
+test('other channels, multiline profiles and lazy portraits veto otherwise convincing cards', () => {
+  const img = '<img src="https://static.example.org/p/team/ada.jpg" alt="Ada Example">';
+  const mail = '<a href="mailto:' + email + '">Mail</a>';
+  const profile = '<a href="' + linkedin + '">Profile</a>';
+  const caption = '<h3>Ada Example</h3><p>Director</p>';
+  const layout = (own: string, other: string) =>
+    '<div><div>' + img + '</div><div>' + caption + own + '</div><div>' + other + '</div></div>';
+  const another = '<p>Jean Dupont<br>Sales Manager</p>';
+  const foreignProfile = '<a href="https://www.linkedin.com/in/jean-dupont">Profile</a>';
+  const foreignMail = '<a href="mailto:jean.dupont@example.com">Mail</a>';
+  for (const other of [another, foreignProfile, another + foreignProfile, '<span>Bob Wilson</span>' + foreignProfile,
+    '<img src="icon.svg" data-src="/second.jpg" width="20">', '<img src="icon.svg" data-lazy-src="/second.jpg">']) {
+    assert.equal(candidate(layout(mail, other), person({ email })), undefined, other);
+  }
+  for (const other of [foreignMail, another + foreignMail]) {
+    assert.equal(candidate(layout(profile, other), person({ linkedin })), undefined, other);
+  }
+  const bound = candidate(card(generic, name, mail), person({ email }));
+  assert.equal(bound?.matchedChannel?.value, email);
+  assert.ok(!JSON.stringify(bound).includes(email));
+});
+
+test('a card may have one layout wrapper around a dedicated versioned same-site avatar', () => {
+  const html = '<div class="card"><div><div><h3>Ada Example</h3><p>Director</p></div>' +
+    '<div><div class="avatar"><img src="/thumbnails/100/a.webp?x-version=2" alt=""></div></div></div></div>';
+  assert.equal(candidate(html)?.imageUrl, 'https://example.com/thumbnails/100/a.webp?x-version=2');
+  for (const bad of [
+    html.replace('class="card"', ''), html.replace('class="avatar"', ''), html.replace('Director', 'Owner'),
+    html.replace('alt=""', 'alt="Other Person"'), html.replace('x-version=2', 'x-version=2&amp;x-version=3'),
+    html.replace('x-version=2', 'x-version=photo'), html.replace('/thumbnails/', 'https://cdn.example.org/thumbnails/'),
+    html.replace('<div class="card">', '<div class="card"><p>Bob Wilson</p>'),
+    html.replace('</h3>', '</h3><p>Jane Other</p>'),
+    html.replace('</h3>', '</h3><p>This photograph shows Bob Other, who leads the office and has been responsible for international finance operations for ten years.</p>'),
+  ]) assert.equal(candidate(bad), undefined, bad);
+});
+
+test('a rejected contact channel cannot identify an anonymous picture', () => {
+  const c = person({ pageBinding: { status: 'CURRENT', rejected: ['email'] } as ProviderContactRecord['pageBinding'] });
+  assert.equal(candidate(card(generic), { ...c }), undefined);
+  assert.equal(candidate(card(portrait), { ...c })?.evidence, 'named_image');
+});
+
+test('a copied staff card cannot keep the previous employee’s personal mailbox and anonymous photo', () => {
+  const stale = card(generic, name, '<a href="mailto:bob.wilson@example.com">Mail</a>');
+  assert.equal(candidate(stale), undefined);
+  assert.equal(candidate(stale, person({ inferredEmail: 'bob.wilson@example.com' })), undefined);
+  assert.equal(candidate(stale.replace('href=', 'hidden href='))?.evidence, 'same_card');
+  assert.equal(candidate(card(generic, name, '<span>bob.wilson@example.com</span>')), undefined);
+});
