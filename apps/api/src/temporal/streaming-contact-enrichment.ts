@@ -1,11 +1,10 @@
-import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
+import { parseConfiguredLawfulBasis, stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import type { LawfulBasis } from '../discovery/provider-contract';
 import { runBypassStreamingContactEnrichment } from '../enrichment/safety/streaming-contact-enrichment-results';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { withStreamingL2CompanyScope } from '../execution-limits/task-call-scope';
 import type { PrismaService } from '../prisma/prisma.service';
-import { parseConfiguredLawfulBasis } from './backlog.activities';
 import { executeContactEnrichmentSafetyActivity } from './contact-enrichment-safety.activity';
 
 /** An explicit malformed setting closes the gate. An absent setting uses the shared provider policy. */

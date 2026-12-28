@@ -30,8 +30,8 @@ const SAM_DEFAULT_SINCE_DAYS = 120; // 与 sam-intent-projection DEFAULT_SINCE_D
 const DAY_MS = 86_400_000;
 
 /**
- * 复算的投影面 = 增量投影的过滤参数（由调用方从本 workspace 全部 ACTIVE ICP 解析而来，
- * 即 resolveExternalIntentTarget 的输出）。**复算必须与增量投影重放同一过滤面**——否则跨 CPV/跨 ICP
+ * 复算的投影面 = 增量投影的过滤参数（由调用方从本 workspace 全部 ACTIVE ICP 解析而来）。
+ * **复算必须与增量投影重放同一过滤面**——否则跨 CPV/跨 ICP
  * 的他租户信号会被注入本租户 intent，且与增量 sweep 无公共不动点形成抖动循环（对抗复审 HIGH）。
  */
 export type ProjectionSurface =

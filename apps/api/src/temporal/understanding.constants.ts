@@ -28,10 +28,6 @@ export const ACQ_SWEEP_SCHEDULE_ID =
 export const INTENT_SWEEP_WORKFLOW = INTENT_SWEEP_CONTRACT.workflowType;
 export const INTENT_SWEEP_SCHEDULE_ID =
   INTENT_SWEEP_CONTRACT.scheduleId as 'intent-sweep';
-export const BACKLOG_SWEEP_WORKFLOW = 'backlogSweepWorkflow';
-export const BACKLOG_SWEEP_SCHEDULE_ID = 'backlog-sweep';
-export const EXTERNAL_INTENT_SWEEP_WORKFLOW = 'externalIntentSweepWorkflow';
-export const EXTERNAL_INTENT_SWEEP_SCHEDULE_ID = 'external-intent-sweep';
 // 专利发明人缓存刷新（scale-safe #89，第 5 个周期 Schedule）：一次共享大扫落 postgres → 逐公司零 BQ 字节读缓存
 export const PATENTS_CACHE_REFRESH_WORKFLOW =
   PATENTS_CACHE_REFRESH_CONTRACT.workflowType;
@@ -44,9 +40,6 @@ export const SANCTIONS_REFRESH_SCHEDULE_ID = 'sanctions-refresh';
 // 由 API 内 SweepSchedulerService 按 24h 调度，可用 CONTACT_REVERIFY_SWEEP_ENABLED=off 单独关闭。
 export const CONTACT_REVERIFY_SWEEP_WORKFLOW = 'contactReverifySweepWorkflow';
 export const CONTACT_REVERIFY_SWEEP_SCHEDULE_ID = 'contact-reverify-sweep';
-// P1-17 / DC5a：联系人工程周报（指标 + 3 条告警；只读聚合 + 写入快照，由 SweepSchedulerService 按 168h 调度）。
-export const CONTACT_WEEKLY_REPORT_WORKFLOW = 'contactWeeklyReportWorkflow';
-export const CONTACT_WEEKLY_REPORT_SCHEDULE_ID = 'contact-weekly-report';
 export const RAW_RETENTION_SWEEP_WORKFLOW = 'rawRetentionSweepWorkflow';
 export const RAW_RETENTION_SWEEP_SCHEDULE_ID = 'raw-source-retention';
 // 收口⑥ PR-B：删除编排（on-demand，非 Schedule；按 deletion_request 触发）

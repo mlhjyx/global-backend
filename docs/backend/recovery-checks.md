@@ -6,7 +6,7 @@
 
 - 查不到买家先按空间、任务和运行查[本轮结果](../../apps/api/src/discovery/run-result-view.ts)与[流式收尾](../../apps/api/src/temporal/discovery.streaming.activities.ts)，区分未请求评分、没有合格结果和列表过滤。再沿[来源目录](provider-registry.md)核实本轮实际调用。已采纳但交付不到账再查[入箱与 ACK](../../packages/contracts/INTEGRATION.md)。
 - 规则变更从实际执行的分支回溯[画像规则](../../apps/api/src/icp/rule-engine.ts)、[初筛](../../apps/api/src/discovery/judgment/gates.ts)、[判断合成](../../apps/api/src/discovery/judgment/aggregate-judgment.ts)或[流式判断](../../apps/api/src/discovery/streaming/fit-v3.ts)。用同一输入比对规则版本、命中理由、结果和 SaaS 展示，不能假定每次都依次经过全部分支。
-- 运行负责人按[客户调度清单](../../apps/api/src/temporal/sweep-scheduler.service.ts)核实实际命名空间、调度状态、间隔、最近启动和执行结果。积压、外部意向、保留期清理、制裁刷新、超时运行、文档清理、邮箱复核和周报分别查到期对象、处理回执或快照。以同一截止时间按任务统计到期未处理数、最早到期时间、上次有效产出、末次错误码。空队列和零产出分开记，先查租约与重试再决定是否补跑。
+- 运行负责人按[客户调度清单](../../apps/api/src/temporal/sweep-scheduler.service.ts)核实实际命名空间、调度状态、间隔、最近启动和执行结果。保留期清理、已启用的制裁刷新、超时运行、文档清理、度量汇总和邮箱复核分别查到期对象、处理回执或快照。以同一截止时间按任务统计到期未处理数、最早到期时间、上次有效产出、末次错误码。空队列和零产出分开记，先查租约与重试再决定是否补跑。
 - 网站对象 ACTIVE 仅说明已登记。[旧平台调度](../../apps/api/src/health/retired-platform-automation-health.ts)保留兼容状态 `INTENTIONALLY_DISABLED_NO_EGRESS`，不自动重启。[流式网站记录](../../apps/api/src/temporal/streaming-extraction-persist.ts)说明按任务重查。只有独立周期调度与连续抓取回执都存在，才能认定持续监控。旧平台制裁调度和客户侧刷新也要分开核对。
 
 ## 恢复顺序与回退

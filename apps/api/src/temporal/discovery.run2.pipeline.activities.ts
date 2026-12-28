@@ -69,8 +69,7 @@ import type { SkillResolver } from '../skills/skill-runtime';
 import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
 import { resolveRunPersonContactModelBudget } from '../discovery/page-person-contact-model-extractor';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
-import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
-import { parseConfiguredLawfulBasis } from './backlog.activities';
+import { parseConfiguredLawfulBasis, stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import {
   MAX_RUN_EMAIL_PROBES_PER_COMPANY,
   MAX_DISCOVERY_PROFILE_COMPANIES,
