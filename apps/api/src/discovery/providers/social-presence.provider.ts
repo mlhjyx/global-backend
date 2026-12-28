@@ -1,3 +1,5 @@
+import { photoGrant } from '../../contact-avatar/policy';
+import { liveExaAvatar } from '../../adapters/exa-people-avatar';
 import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import { isContactSourceTimeout } from '../../execution-limits/contact-source-clock';
 import { ModelGateway } from '../../model-gateway/model-gateway';
@@ -30,7 +32,7 @@ import {
   prioritizeBuyingCommitteeContacts,
 } from '../../enrichment/buying-committee';
 import { resolveBuyingCommitteePackClauses } from '../pack-runtime-bridge';
-import { ExtractedPerson, cleanPersonName, extractPeopleFromPage } from './contact-extraction';
+import { ExtractedPerson, extractPeopleFromPage } from './contact-extraction';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { companyEmailDomain } from './website-mailbox';
 import { extractSocialSnippetContacts } from './website-personal-email';
@@ -273,7 +275,7 @@ export function parseSocialResults(
   company: { name: string; domain?: string; country?: string },
   onDropped?: (reason: 'namesake' | 'organisation' | 'uninformative' | 'generic_name') => void,
   observedAt = new Date().toISOString(),
-  options?: { readonly companyPhones?: readonly string[] },
+  options?: { readonly companyPhones?: readonly string[]; readonly exaWorkspaceId?: string },
 ): ProviderContactRecord[] {
   const found = new Map<string, ProviderContactRecord>();
   for (const result of results) {
@@ -321,7 +323,11 @@ export function parseSocialResults(
       cleanedSnippet,
       ...(cleanedHighlights ?? []),
     ]);
+    const avatarCandidate = options?.exaWorkspaceId
+      ? liveExaAvatar(result, options.exaWorkspaceId, profileUrl, attribution.fullName)
+      : undefined;
     found.set(key, {
+      ...(avatarCandidate ? { avatarCandidate } : {}),
       observationRef: url.origin + url.pathname,
       externalId: key,
       fullName: attribution.fullName,
@@ -720,13 +726,14 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     seen: Map<string, ProviderContactRecord>,
     bump: (name: string) => void,
     companyPhones?: readonly string[],
+    exaWorkspaceId?: string,
   ): void {
     for (const contact of parseSocialResults(
       hits,
       company,
       (reason) => bump(`social_${reason}_dropped`),
       undefined,
-      companyPhones?.length ? { companyPhones } : undefined,
+      { companyPhones, exaWorkspaceId },
     )) {
       if (!seen.has(contact.externalId)) seen.set(contact.externalId, contact);
     }
@@ -774,7 +781,11 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
         >('social.search_exa_people', { query: exaPeopleQuery, numResults: 10, ...(market && { market }) }, this.toolCtx(ctx));
         costCents += typeof output.costCents === 'number' ? output.costCents : 0;
         exaSucceeded = output.degraded !== true;
-        this.ingestSocialHits(output.data?.results ?? [], company, seen, bump, sellerCtx?.companyPhones);
+        const permitted = photoGrant(ctx.workspaceId, 'exa', 'https://media.licdn.com');
+        this.ingestSocialHits(
+          output.data?.results ?? [], company, seen, bump, sellerCtx?.companyPhones,
+          permitted ? ctx.workspaceId : undefined,
+        );
       } catch (err) {
         rethrowIfTerminal(err);
       }

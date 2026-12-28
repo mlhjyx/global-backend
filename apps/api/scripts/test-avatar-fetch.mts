@@ -1,0 +1,263 @@
+// TSX_TSCONFIG_PATH=apps/api/tsconfig.json node --import tsx --test apps/api/scripts/test-avatar-fetch.mts
+// Real ToolBroker and http.get. Replace transport and robots before loading either tool.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import type { AvatarFetchContext } from "../src/contact-avatar/fetch";
+import type {
+  PublicHttpDependencies,
+  PublicHttpRequestOptions,
+} from "../src/adapters/guarded-http";
+import type { ToolContext, Tool } from "../src/tools/tool-contract";
+import type { ToolTrace } from "../src/tools/tool-broker";
+
+const req = createRequire(import.meta.url);
+const workspaceId = "11111111-1111-4111-8111-111111111111";
+const companyId = "22222222-2222-4222-8222-222222222222";
+const image =
+  "https://media.licdn.com/dms/image/v2/fixture/profile-displayphoto-shrink_200_200/0/1?e=1&v=beta&t=synthetic-signature";
+const page = "https://example.com/team";
+const html =
+  '<html><body><article><img src="/staff.jpg">Ada Example</article></body></html>';
+
+test("avatar refresh uses one governed http.get per resource, enforces consent and keeps bytes private", async (t) => {
+  const modules = new Map<NodeJS.Module, unknown>();
+  const stub = (key: string, override: Record<string, unknown>) => {
+    const original = req(key);
+    const entry = req.cache[req.resolve(key)]!;
+    modules.set(entry, original);
+    entry.exports = { ...original, ...override };
+  };
+  t.after(() => {
+    for (const [mod, original] of modules) mod.exports = original;
+  });
+  for (const [key, value] of Object.entries({
+    ROBOTS_DISALLOW_ENFORCED: "false",
+    CONTACT_AVATAR_WORKSPACES: workspaceId,
+    CONTACT_AVATAR_ENABLED: "true",
+    CONTACT_AVATAR_EXA_ENABLED: "true",
+    CONTACT_AVATAR_GRANTS: JSON.stringify(
+      ["website", "exa"].map((source) => ({
+        workspaceId,
+        source,
+        origin: new URL(source === "website" ? page : image).origin,
+        ref: "test",
+        display: true,
+        store: true,
+        until: "2099-01-01T00:00:00Z",
+      })),
+    ),
+  })) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    });
+  }
+
+  let allowed = true,
+    explicit = true,
+    status = 200,
+    redirect = false,
+    networkError = false;
+  let bodyReads = 0,
+    robotChecks = 0,
+    waits = 0;
+  const traces: ToolTrace[] = [];
+  const captured: string[] = [];
+  const robots = req(
+    "../src/adapters/robots.ts",
+  ) as typeof import("../src/adapters/robots");
+  t.after(() => robots.clearRobotsCache());
+  const prime = (target: string, path: string) =>
+    robots.evaluateRobotsAccess(target, {
+      bypassCache: true,
+      resolve: async (raw) => ({
+        url: new URL(raw),
+        ip: "192.0.2.1",
+        family: 4,
+        addresses: [],
+      }),
+      request: async (raw) => {
+        const text = "User-agent: *\nDisallow: " + path + "\n";
+        return {
+          finalUrl: raw,
+          status: 200,
+          ok: true,
+          text,
+          body: Buffer.from(text),
+          headers: { "content-type": "text/plain" },
+        };
+      },
+    });
+  await prime(page, "/private/");
+  await prime(image, "/private/");
+  stub("../src/adapters/robots.ts", {
+    async evaluateRobotsAccess() {
+      robotChecks++;
+      return {
+        allowed,
+        reason: allowed ? "allowed" : "disallow",
+        robotsBasis: explicit ? "200_allowed" : undefined,
+        robotsExplicitlyAllowed: explicit,
+        crawlDelayMs: 1500,
+      };
+    },
+  });
+  stub("../src/adapters/guarded-http.ts", {
+    async requestPublicHttp(
+      url: string,
+      opts: PublicHttpRequestOptions,
+      deps: PublicHttpDependencies,
+    ) {
+      ++bodyReads;
+      assert.ok(await deps.authorizeExternalAction!());
+      assert.equal(opts.maxRedirects, 0);
+      if (networkError) throw Error(url);
+      const body = Buffer.from(url === image ? "private-image-bytes" : html);
+      return {
+        status,
+        ok: status === 200,
+        headers: { "content-type": url === image ? "image/jpeg" : "text/html" },
+        body,
+        text: body.toString(),
+        finalUrl: redirect ? page + "/redirected" : url,
+      };
+    },
+  });
+
+  const { readPublic } = req(
+    "../src/contact-avatar/fetch.ts",
+  ) as typeof import("../src/contact-avatar/fetch");
+  const { httpGetTool } = req(
+    "../src/tools/source-tools.ts",
+  ) as typeof import("../src/tools/source-tools");
+  const { ToolBroker } = req(
+    "../src/tools/tool-broker.ts",
+  ) as typeof import("../src/tools/tool-broker");
+  const { ToolRegistry } = req(
+    "../src/tools/tool-registry.ts",
+  ) as typeof import("../src/tools/tool-registry");
+  const { RateLimiter } = req(
+    "../src/execution-limits/rate-limiter.ts",
+  ) as typeof import("../src/execution-limits/rate-limiter");
+  const registry = new ToolRegistry();
+  registry.register({
+    ...httpGetTool,
+    async execute(
+      input: Parameters<typeof httpGetTool.execute>[0],
+      ctx: ToolContext,
+    ) {
+      captured.push(JSON.stringify(input));
+      const result = await httpGetTool.execute(input, ctx);
+      captured.push(JSON.stringify(result));
+      return result;
+    },
+  } as Tool);
+  const limiter = new RateLimiter();
+  limiter.respectDomainDelay = async () => {
+    waits++;
+  };
+  const broker = new ToolBroker({
+    registry,
+    limiter,
+    traceRecorder: (trace) => traces.push(trace),
+    sourcePolicyReader: async () => ({
+      suspended: false,
+      accessMode: "crawl",
+      allowedPurpose: ["enrichment"],
+    }),
+    artifactSubjectAdmission: {
+      async admit({ subjectRef, workspaceId: selected }) {
+        assert.equal(selected, workspaceId);
+        assert.deepEqual(subjectRef, {
+          subjectId: companyId,
+          subjectType: "company",
+        });
+        return { status: "BOUND", subjectRef };
+      },
+    },
+  });
+  const calls = t.mock.method(broker, "invoke");
+  const ctx: AvatarFetchContext = {
+    workspaceId,
+    companyId,
+    broker,
+    source: "exa",
+    authorizeExternalAction: async () => true,
+  };
+  const photo = () => readPublic(image, 1000, true, ctx);
+  const website = () =>
+    readPublic(page, 1000, false, { ...ctx, source: "website" });
+  await assert.rejects(
+    readPublic(image, 1000, true, {
+      ...ctx,
+      authorizeExternalAction: async () => false,
+    }),
+  );
+  await assert.rejects(
+    readPublic(image, 1000, true, { ...ctx, workspaceId: companyId }),
+  );
+  await assert.rejects(
+    readPublic("https://static.licdn.com/placeholder", 1000, true, ctx),
+  );
+  process.env.CONTACT_AVATAR_EXA_ENABLED = "false";
+  await assert.rejects(photo());
+  process.env.CONTACT_AVATAR_EXA_ENABLED = "true";
+  await assert.rejects(
+    readPublic(image, 1000, true, { ...ctx, signal: AbortSignal.abort() }),
+  );
+  assert.equal(traces.length + robotChecks + bodyReads + calls.mock.callCount(), 0);
+  assert.equal((await website()).toString(), html);
+  assert.equal(calls.mock.callCount(), 1);
+  assert.equal(waits, 1);
+  assert.equal(bodyReads, 1);
+  assert.equal((await photo()).toString(), "private-image-bytes");
+  assert.equal(calls.mock.callCount(), 2);
+  assert.equal(waits, 2);
+  assert.equal(bodyReads, 2);
+  await prime(page, "/team");
+  await assert.rejects(website());
+  assert.equal(bodyReads, 2);
+  await prime(page, "/private/");
+  await prime(image, "/dms/");
+  await assert.rejects(photo());
+  await prime(image, "/private/");
+  explicit = false;
+  await assert.rejects(photo());
+  allowed = false;
+  await assert.rejects(photo());
+  assert.equal(bodyReads, 2);
+  explicit = allowed = true;
+  redirect = true;
+  await assert.rejects(photo());
+  redirect = false;
+  networkError = true;
+  await assert.rejects(photo(), /AVATAR_FETCH/u);
+  networkError = false;
+  status = 429;
+  await assert.rejects(photo());
+  assert.equal((await limiter.crawlRateLimitFence.check(image)).active, true);
+  const before = bodyReads;
+  await assert.rejects(photo());
+  assert.equal(bodyReads, before);
+  assert.ok(calls.mock.calls.every(call => call.arguments[0] === "http.get"));
+  assert.equal(calls.mock.callCount(), 10);
+  assert.ok(traces.some((t) => t.toolId === "http.get" && t.status === "OK"));
+  assert.doesNotMatch(
+    JSON.stringify({ traces, captured }),
+    /synthetic-signature|private-image-bytes|profile-displayphoto/u,
+  );
+  status = 200;
+  // A lookalike public input cannot select a private callback or change normal page results.
+  const ordinary = await httpGetTool.execute(
+    { url: page, respectRobots: true },
+    {
+      workspaceId,
+      authorizeExternalAction: async () => true,
+    },
+  );
+  assert.equal(ordinary.data.text, html);
+  assert.equal(ordinary.provenance?.sourceUrl, page);
+});

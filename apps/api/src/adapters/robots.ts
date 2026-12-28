@@ -518,6 +518,16 @@ export function cachedRobotsRule(origin: string, nowMs = Date.now()) {
   return rule && nowMs - rule.fetchedAt < (rule.ttlMs ?? TTL_MS) ? rule : undefined;
 }
 
+/** Additional restriction for personal images. Never grants permission on its
+ * own: callers must also pass the normal broker and evaluateRobotsAccess gates.
+ * Explicit disallows still apply when general website discovery only observes them. */
+export function cachedExplicitRobotsPermission(url: URL): boolean {
+  const rule = cachedRobotsRule(url.origin);
+  return !!rule?.known && !!rule.robotsBasis && !rule.homepageOnly && !rule.blockReason &&
+    !matchedRobotsExceptionDomain(url.hostname) && !rule.crossSiteTargetDomain &&
+    !isPathDisallowedByRule(rule, url.pathname + url.search);
+}
+
 /** Scheduling hint only. The actual request must still pass evaluateRobotsAccess. */
 export function cachedAllowedDelay(url: URL): number | undefined {
   const rule = cachedRobotsRule(url.origin);

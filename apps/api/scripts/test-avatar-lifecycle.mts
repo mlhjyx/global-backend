@@ -1,0 +1,648 @@
+// TSX_TSCONFIG_PATH=apps/api/tsconfig.json node --import tsx --test apps/api/scripts/test-avatar-lifecycle.mts
+// Local fixture only. Uses the candidate Postgres digest and never pulls images.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { copyFile, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
+import sharp from 'sharp';
+import { candidateImages } from '../../../scripts/candidate-images.mjs';
+import type { RequestContext } from '../src/auth/request-context';
+import type { ProviderContactRecord } from '../src/discovery/provider-contract';
+import type { Tx } from '../src/contact-avatar/policy';
+
+const root = resolve(import.meta.dirname, '../../..');
+const execute = promisify(execFile);
+const workspaceId = randomUUID();
+const otherWorkspaceId = randomUUID();
+const domain = 'example.com';
+const pageUrl = 'https://example.com/team/';
+const grants = JSON.stringify([
+  {
+    workspaceId,
+    source: 'website',
+    origin: 'https://example.com',
+    store: true,
+    display: true,
+    ref: 'local-avatar-fixture',
+    until: new Date(Date.now() + 86400000).toISOString(),
+  },
+]);
+const admin: RequestContext = {
+  workspaceId,
+  userId: randomUUID(),
+  roles: ['saas-admin'],
+  scopes: ['contact-discovery:read', 'acquisition:read'],
+};
+
+async function isolatedPostgres(t: TestContext) {
+  const dir = await mkdtemp(join(tmpdir(), 'gainos-avatar-'));
+  const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, DOTENV_CONFIG_PATH: '/dev/null' };
+  const ownerPassword = randomBytes(24).toString('hex');
+  const appPassword = randomBytes(24).toString('hex');
+  const name = 'gainos-avatar-' + randomUUID();
+  const label = 'gainos.avatar=' + randomUUID();
+  const run = async (cmd: string, args: string[], extra: Record<string, string> = {}, stdin?: string) => {
+    const child = execute(cmd, args, {
+      cwd: dir,
+      env: { ...env, ...extra },
+      timeout: 180000,
+      encoding: 'utf8',
+    });
+    child.child.stdin?.on('error', () => {}).end(stdin);
+    try {
+      return (await child).stdout.trim();
+    } catch (error) {
+      const result = error as { stderr?: string; code?: number };
+      const reason = (result.stderr || '')
+        .replaceAll(ownerPassword, '[redacted]')
+        .replaceAll(appPassword, '[redacted]');
+      throw new Error(`${cmd} exited ${result.code}: ${reason.slice(-900)}`);
+    }
+  };
+  const docker = (args: string[], extra?: Record<string, string>, input?: string) =>
+    run('docker', ['--host', 'unix:///var/run/docker.sock', ...args], extra, input);
+  let id: string | undefined;
+  t.after(async () => {
+    try {
+      const ids = await docker([
+        'ps',
+        '-a',
+        '--no-trunc',
+        '--filter',
+        'label=' + label,
+        '--filter',
+        'name=^/' + name + '$',
+        '--format',
+        '{{.ID}}',
+      ]);
+      if (ids) {
+        assert.match(ids, /^[a-f0-9]{64}$/u);
+        if (id) assert.equal(ids, id);
+        await docker(['rm', '-fv', ids]);
+      }
+      assert.equal(await docker(['ps', '-aq', '--filter', 'label=' + label]), '');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const image = candidateImages().postgres;
+  await docker(['image', 'inspect', '--format', '{{.Id}}', image]);
+  id = await docker(
+    [
+      'create',
+      '--pull=never',
+      '--name',
+      name,
+      '--label',
+      label,
+      '--publish',
+      '127.0.0.1::5432',
+      '--tmpfs',
+      '/var/lib/postgresql/data',
+      '-e',
+      'POSTGRES_USER=global',
+      '-e',
+      'POSTGRES_DB=global_test',
+      '-e',
+      'POSTGRES_PASSWORD',
+      image,
+    ],
+    { POSTGRES_PASSWORD: ownerPassword },
+  );
+  assert.match(id, /^[a-f0-9]{64}$/u);
+  await docker(['start', id]);
+  const address = await docker(['port', id, '5432/tcp']);
+  assert.match(address, /^127\.0\.0\.1:\d+$/u);
+  await docker([
+    'exec',
+    id,
+    'sh',
+    '-ec',
+    'for i in $(seq 1 80); do pg_isready -qh 127.0.0.1 -U global -d global_test && exit 0; sleep 0.2; done; exit 1',
+  ]);
+  const sql = (input: string) =>
+    docker(
+      ['exec', '-i', id!, 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-U', 'global', '-d', 'global_test'],
+      {},
+      input,
+    );
+  await sql(`CREATE ROLE app_user LOGIN PASSWORD '${appPassword}';`);
+  const schema = join(root, 'packages/db/prisma');
+  await copyFile(join(schema, 'schema.prisma'), join(dir, 'schema.prisma'));
+  await symlink(join(schema, 'migrations'), join(dir, 'migrations'), 'dir');
+  await run(
+    process.execPath,
+    [
+      join(root, 'packages/db/node_modules/prisma/build/index.js'),
+      'migrate',
+      'deploy',
+      '--schema',
+      'schema.prisma',
+    ],
+    {
+      DATABASE_URL: `postgresql://global:${ownerPassword}@${address}/global_test`,
+      CHECKPOINT_DISABLE: '1',
+      PRISMA_HIDE_UPDATE_MESSAGE: '1',
+    },
+  );
+  const expected = (await readdir(join(schema, 'migrations'), { withFileTypes: true }))
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  const deployed = await sql(
+    'SELECT migration_name FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;',
+  );
+  assert.deepEqual(deployed.split('\n').sort(), expected);
+  t.diagnostic(`Applied ${expected.length} migrations to disposable loopback database`);
+  await sql(`
+    INSERT INTO workspace (id, updated_at) VALUES ('${workspaceId}', now()), ('${otherWorkspaceId}', now());
+    INSERT INTO source_policy(id, domain, source_type, access_mode, robots_status, terms_status,
+      personal_data, allowed_purpose, crawl_delay_ms, retention_days, review_status, updated_at)
+    VALUES ('${randomUUID()}', '${domain}', 'official_website', 'crawl', 'ALLOWS', 'REVIEWED_OK',
+      true, '["discovery","enrichment"]'::jsonb, 0, 7, 'APPROVED', now());
+  `);
+  return { sql, appUrl: `postgresql://app_user:${appPassword}@${address}/global_test` };
+}
+
+test('website observation through encrypted avatar approval, scoped read, expiry and version-specific rejection', async (t) => {
+  const fixture = await isolatedPostgres(t);
+  const keyring = JSON.stringify({ activeKeyId: 'test', keys: { test: randomBytes(32).toString('base64') } });
+  Object.assign(process.env, {
+    NODE_ENV: 'test',
+    APP_ENVIRONMENT: 'test',
+    DOTENV_CONFIG_PATH: '/dev/null',
+    APP_DATABASE_URL: fixture.appUrl,
+    DATABASE_URL: fixture.appUrl,
+    PII_KEYRING_JSON: keyring,
+    CONTACT_AVATAR_WORKSPACES: workspaceId,
+    CONTACT_AVATAR_ENABLED: 'true',
+    CONTACT_AVATAR_GRANTS: grants,
+    CONTACT_AVATAR_EXA_ENABLED: 'false',
+  });
+  const { PrismaService } = await import('../src/prisma/prisma.service');
+  const { persistDiscoveredContacts } = await import('../src/discovery/contact-persist');
+  const { bindWebsitePeople } = await import('../src/discovery/providers/website-page-binding');
+  const { rememberCandidate, imageBody, reviewImage, avatarLinks } =
+    await import('../src/contact-avatar/store');
+  const { ContactAvatarController } = await import('../src/contact-avatar/controller');
+  const { processNext, cleanupAvatars } = await import('../src/contact-avatar/worker');
+  const prisma = new PrismaService();
+  const controller = new ContactAvatarController(prisma);
+  const reviewer: RequestContext = {
+    ...admin,
+    scopes: [...admin.scopes!, 'acquisition:write', 'compliance:manage'],
+  };
+  const local = <T,>(fn: (tx: Tx) => Promise<T>) => prisma.withWorkspace(workspaceId, fn);
+  const other = <T,>(fn: (tx: Tx) => Promise<T>) => prisma.withWorkspace(otherWorkspaceId, fn);
+  const missing = (e: unknown) => (e as { getStatus?: () => number }).getStatus?.() === 404;
+  try {
+    await local(async (tx) => {
+      const [principal] = await tx.$queryRaw<{ role: string; active: boolean }[]>`
+        SELECT current_user AS role, row_security_active('contact_avatar') AS active`;
+      assert.deepEqual(principal, { role: 'app_user', active: true });
+    });
+    const company = await local((tx) =>
+      tx.canonicalCompany.create({
+        data: {
+          id: randomUUID(),
+          workspaceId,
+          name: 'Synthetic Test',
+          domain,
+          country: 'US',
+          dedupeKey: domain,
+        },
+      }),
+    );
+    const html =
+      '<html><body><article><img src="/ada-example.jpg" alt="Ada Example"><h3>Ada Example</h3><p>Director</p></article></body></html>';
+    const [person] = bindWebsitePeople<ProviderContactRecord>(
+      { url: pageUrl, text: 'Ada Example Director', html },
+      [
+        {
+          externalId: 'local-1',
+          fullName: 'Ada Example',
+          title: 'Director',
+          sourcePage: pageUrl,
+          personalData: true,
+          affiliationStatus: 'CURRENT',
+          roleStatus: 'CONFIRMED',
+        },
+      ],
+      { domain },
+    );
+    assert.ok(person?.avatarCandidate);
+    const imageUrl = person.avatarCandidate.imageUrl;
+    const observe = () =>
+      local((tx) =>
+        persistDiscoveredContacts(tx, {
+          workspaceId,
+          company,
+          adapterKey: 'decision_maker',
+          contacts: [person],
+          suppressedEmails: new Set(),
+        }),
+      );
+    assert.equal((await observe()).created, 1);
+    const contact = await local((tx) =>
+      tx.canonicalContact.findFirstOrThrow({ where: { companyId: company.id } }),
+    );
+    const contactId = contact.id;
+    const rows = () => local((tx) => tx.contactAvatar.findMany({ where: { contactId } }));
+    const enqueue = (url: string) =>
+      local((tx) =>
+        rememberCandidate(
+          tx,
+          workspaceId,
+          company.id,
+          contactId,
+          { ...person, avatarCandidate: { ...person.avatarCandidate!, imageUrl: url } },
+          new Date(),
+        ),
+      );
+    // An additional source page is independent of the photo page.
+    const { encryptPii, PII_PURPOSE } = await import('../src/compliance/pii-crypto');
+    const addBinding = (sourceUrl: string, status: string, owner = company.id) =>
+      local((tx) =>
+        tx.fieldEvidence.create({
+          data: {
+            workspaceId,
+            entityId: contactId,
+            entityType: 'contact',
+            field: 'person.page_binding',
+            sourceUrl,
+            providerKey: 'public_web',
+            license: 'public',
+            allowedActions: ['display', 'match'],
+            dataClass: 'red',
+            fetchedAt: new Date(),
+            value: encryptPii(JSON.stringify({ companyId: owner, status }), {
+              workspaceId,
+              purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
+              deterministic: false,
+            }),
+          },
+        }),
+      );
+    await addBinding('https://example.com/contact', 'CURRENT');
+    const [row] = await rows();
+    assert.equal(row?.status, 'QUEUED', 'contact discovery must queue a website candidate');
+    const version = row.id;
+    assert.ok(row.sourceCipher?.startsWith('enc:v2:'));
+    assert.equal(row.thumbnail, null);
+    assert.match(row.sourceKey, /^bi:v2:/);
+    assert.equal(
+      await local((tx) =>
+        tx.personalDataAccessAudit.count({
+          where: { workspaceId, correlationId: 'avatar/collect/' + version },
+        }),
+      ),
+      1,
+    );
+    // An Exa link is not a license to crawl or store its photo.
+    process.env.CONTACT_AVATAR_EXA_ENABLED = 'true';
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([
+      ...JSON.parse(grants),
+      { ...JSON.parse(grants)[0], source: 'exa', origin: 'https://media.licdn.com' },
+    ]);
+    assert.equal(
+      await local((tx) =>
+        rememberCandidate(
+          tx,
+          workspaceId,
+          company.id,
+          contactId,
+          {
+            ...person,
+            avatarCandidate: {
+              source: 'exa',
+              evidence: 'profile_image',
+              pageUrl: 'https://www.linkedin.com/in/ada-example',
+              imageUrl: 'https://media.licdn.com/dms/image/fixture/profile-displayphoto-shrink_200_200/0/1',
+            },
+          },
+          new Date(),
+        ),
+      ),
+      false,
+    );
+    process.env.CONTACT_AVATAR_GRANTS = grants;
+    process.env.CONTACT_AVATAR_EXA_ENABLED = 'false';
+    assert.equal(await enqueue(imageUrl), false);
+    assert.equal(await enqueue(imageUrl + '?width=300'), false);
+    assert.equal((await rows()).length, 1);
+    assert.equal(await other((tx) => tx.contactAvatar.count()), 0);
+    assert.equal(
+      await other((tx) =>
+        tx.contactAvatar.updateMany({ where: { id: version }, data: { attempts: 25 } }),
+      ).then((x) => x.count),
+      0,
+    );
+    const links = (ctx: RequestContext = admin) => local((tx) => avatarLinks(tx, ctx, [contactId]));
+    const read = (preview = false) => local((tx) => imageBody(tx, workspaceId, contactId, version, preview));
+    const review = (approve: boolean) => local((tx) => reviewImage(tx, admin, contactId, version, approve));
+    assert.equal((await links()).size, 0);
+    await assert.rejects(read(), missing);
+    let fetched = 0;
+    const bytes = await sharp({ create: { width: 320, height: 400, channels: 3, background: '#204080' } })
+      .png()
+      .toBuffer();
+    const worker = () =>
+      processNext(prisma, workspaceId, async (url) => {
+        assert.equal(url, imageUrl);
+        fetched++;
+        return bytes;
+      });
+    assert.deepEqual((await Promise.all([worker(), worker()])).sort(), ['IDLE', 'REVIEW']);
+    assert.equal(fetched, 1);
+    const [staged] = await rows();
+    assert.ok(staged.thumbnail?.startsWith('enc:v2:'));
+    assert.match(staged.imageKey, /^bi:v2:/);
+    assert.equal(
+      await local((tx) =>
+        tx.personalDataAccessAudit.count({
+          where: { workspaceId, correlationId: 'avatar/store/' + version },
+        }),
+      ),
+      1,
+    );
+    assert.equal((await links()).size, 0);
+    await assert.rejects(read(), missing);
+    const preview = await read(true);
+    const http = process.env.AVATAR_TEST_COMPILED === 'true' ? await avatarHttp(t, contactId, version) : null;
+    if (http) {
+      await http(401, workspaceId, '');
+      await http(403, workspaceId, 'saas-member');
+      await http(404);
+      assert.deepEqual(await http(200, workspaceId, 'saas-admin', '/preview'), { data: preview });
+    }
+    assert.deepEqual(await controller.preview(reviewer, contactId, version), { data: preview });
+    await assert.rejects(controller.get(admin, contactId, version), missing);
+    await assert.rejects(
+      controller.approve(reviewer, contactId, version, { confirmed: false }),
+      (e: { getStatus(): number }) => e.getStatus() === 400,
+    );
+    const meta = await sharp(Buffer.from(preview.contentBase64, 'base64')).metadata();
+    assert.equal(meta.format, 'webp');
+    assert.equal(meta.width, 192);
+    await assert.rejects(
+      other((tx) => imageBody(tx, workspaceId, contactId, version, true)),
+      missing,
+    );
+    assert.deepEqual(
+      http
+        ? await http(200, workspaceId, 'saas-admin', '/approve', { confirmed: true })
+        : await controller.approve(reviewer, contactId, version, { confirmed: true }),
+      { data: { changed: true } },
+    );
+    assert.deepEqual(await controller.get(admin, contactId, version), { data: preview });
+    if (http) {
+      assert.deepEqual(await http(200), { data: preview });
+      await http(404, otherWorkspaceId);
+      await http(403, workspaceId, 'saas-member');
+    }
+    await assert.rejects(controller.preview(reviewer, contactId, version), missing);
+    await assert.rejects(controller.get({ ...admin, roles: ['saas-member'] }, contactId, version), missing);
+    await assert.rejects(
+      controller.get({ ...admin, workspaceId: otherWorkspaceId }, contactId, version),
+      missing,
+    );
+    assert.equal((await links()).get(contactId), '/api/contact-avatars/' + contactId + '/' + version);
+    assert.equal((await links({ ...admin, roles: ['saas-member'] })).size, 0);
+    assert.equal((await links({ ...admin, scopes: [] })).size, 0);
+    assert.deepEqual(await read(), preview);
+    await assert.rejects(
+      other((tx) => imageBody(tx, workspaceId, contactId, version)),
+      missing,
+    );
+    await assert.rejects(
+      other((tx) => reviewImage(tx, admin, contactId, version, false)),
+      missing,
+    );
+    await assert.rejects(
+      local((tx) => imageBody(tx, workspaceId, randomUUID(), version)),
+      missing,
+    );
+    process.env.CONTACT_AVATAR_GRANTS = '[]';
+    await assert.rejects(read(), missing);
+    assert.equal((await links()).size, 0);
+    process.env.CONTACT_AVATAR_GRANTS = grants;
+    await local((tx) =>
+      tx.canonicalContact.update({
+        where: { id: contactId },
+        data: { affiliationStatus: 'FORMER_SUSPECTED' },
+      }),
+    );
+    await assert.rejects(read(), missing);
+    assert.equal((await links()).size, 0);
+    await local((tx) =>
+      tx.canonicalContact.update({ where: { id: contactId }, data: { affiliationStatus: 'CURRENT' } }),
+    );
+    assert.deepEqual(await read(), preview);
+    await addBinding('https://example.com/impressum', 'CURRENT');
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 0);
+    assert.deepEqual(await read(), preview);
+    for (const [status, owner] of [
+      ['FORMER_SUSPECTED', company.id],
+      ['CURRENT', randomUUID()],
+    ] as const) {
+      const conflict = await addBinding('https://example.com/contact', status, owner);
+      assert.equal((await links()).size, 0);
+      await assert.rejects(read(), missing);
+      await local((tx) => tx.fieldEvidence.delete({ where: { id: conflict.id } }));
+      assert.deepEqual(await read(), preview);
+    }
+    await fixture.sql("UPDATE source_policy SET review_status = 'SUSPENDED' WHERE domain = 'example.com'");
+    await assert.rejects(read(), missing);
+    assert.equal((await links()).size, 0);
+    await fixture.sql("UPDATE source_policy SET review_status = 'APPROVED' WHERE domain = 'example.com'");
+    assert.deepEqual(
+      http
+        ? await http(200, workspaceId, 'saas-admin', '/reject', {})
+        : await controller.reject(reviewer, contactId, version),
+      { data: { changed: true } },
+    );
+    if (http) await http(404);
+    assert.deepEqual(await review(false), { changed: false });
+    await assert.rejects(read(), missing);
+    await assert.rejects(read(true), missing);
+    await assert.rejects(review(true), missing);
+    assert.equal((await links()).size, 0);
+    const [rejected] = await rows();
+    assert.deepEqual([rejected.status, rejected.thumbnail, rejected.sourceCipher], ['REJECTED', null, null]);
+    assert.equal(await enqueue(imageUrl), false);
+    assert.equal(await enqueue('https://example.com/renamed.jpg'), true);
+    assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'SKIPPED');
+    assert.ok((await rows()).every((r) => r.status === 'REJECTED' && !r.thumbnail && !r.sourceCipher));
+    // Rejecting Ada's incorrect photo must not prevent the actual owner using it.
+    const [bob] = bindWebsitePeople<ProviderContactRecord>(
+      {
+        url: pageUrl,
+        text: 'Bob Wilson Director',
+        html: html.replaceAll('Ada Example', 'Bob Wilson').replaceAll('ada-example', 'bob-wilson'),
+      },
+      [
+        {
+          externalId: 'local-2',
+          fullName: 'Bob Wilson',
+          title: 'Director',
+          sourcePage: pageUrl,
+          personalData: true,
+          affiliationStatus: 'CURRENT',
+          roleStatus: 'CONFIRMED',
+        },
+      ],
+      { domain },
+    );
+    assert.ok(bob.avatarCandidate);
+    await local((tx) =>
+      persistDiscoveredContacts(tx, {
+        workspaceId,
+        company,
+        adapterKey: 'decision_maker',
+        contacts: [bob],
+        suppressedEmails: new Set(),
+      }),
+    );
+    assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
+    const actual = await local((tx) =>
+      tx.contactAvatar.findFirstOrThrow({ where: { workspaceId, status: 'REVIEW' } }),
+    );
+    assert.notEqual(actual.contactId, contactId);
+    assert.deepEqual(await local((tx) => reviewImage(tx, admin, actual.contactId, actual.id, true)), {
+      changed: true,
+    });
+    assert.ok((await local((tx) => avatarLinks(tx, admin, [actual.contactId]))).has(actual.contactId));
+    const old = JSON.parse(keyring);
+    process.env.PII_KEYRING_JSON = JSON.stringify({
+      activeKeyId: 'next',
+      keys: { ...old.keys, next: randomBytes(32).toString('base64') },
+    });
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 0);
+    const rotated = await local((tx) => tx.contactAvatar.findUniqueOrThrow({ where: { id: actual.id } }));
+    assert.match(rotated.imageKey!, /^bi:v2:next:/);
+    assert.notEqual(rotated.thumbnail, actual.thumbnail);
+    assert.deepEqual(await local((tx) => imageBody(tx, workspaceId, actual.contactId, actual.id)), preview);
+    await local((tx) => tx.canonicalContact.delete({ where: { id: actual.contactId } }));
+    assert.equal(await enqueue('https://example.com/expired.jpg'), true);
+    await local((tx) =>
+      tx.contactAvatar.updateMany({ where: { contactId }, data: { expiresAt: new Date(Date.now() - 1000) } }),
+    );
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 3);
+    assert.equal((await rows()).length, 0);
+    assert.equal(await worker(), 'IDLE');
+    const { runContactAvatarBackfill } = await import('../src/contact-avatar/backfill');
+    const visited: string[] = [];
+    const result = await runContactAvatarBackfill(
+      prisma,
+      { workspaceId, contactId, apply: true },
+      async (url) => {
+        visited.push(url);
+        return url === pageUrl ? html : '<html><body>Contact us</body></html>';
+      },
+    );
+    assert.equal(result.queued, 1);
+    assert.ok(visited.includes(pageUrl));
+    assert.equal(new Set(visited).size, visited.length);
+    assert.ok(!visited.includes('https://example.com/impressum'));
+    assert.equal(fetched, 1);
+    assert.equal(await enqueue(imageUrl), false);
+    assert.equal(await worker(), 'REVIEW');
+    process.env.CONTACT_AVATAR_GRANTS = '[]';
+    assert.equal(await cleanupAvatars(prisma, workspaceId), 1);
+    assert.equal((await rows()).length, 0);
+    process.env.CONTACT_AVATAR_GRANTS = grants;
+    assert.equal(await enqueue(imageUrl), true);
+    await local((tx) => tx.canonicalContact.delete({ where: { id: contactId } }));
+    assert.equal((await rows()).length, 0);
+    assert.equal(await fixture.sql('SELECT count(*) FROM contact_avatar'), '0');
+  } finally {
+    await prisma.$disconnect();
+  }
+});
+
+// Exercise the compiled HTTP route with the real JWT verifier and both guards.
+// A disposable local issuer is the only identity source used by this fixture.
+async function avatarHttp(t: TestContext, contactId: string, version: string) {
+  const { createServer } = await import('node:http');
+  const { generateKeyPair, exportJWK, SignJWT } = await import('jose');
+  const { once } = await import('node:events');
+  const { createRequire } = await import('node:module');
+  const localRequire = createRequire(import.meta.url);
+  const { Module } = localRequire('@nestjs/common');
+  const { NestFactory } = localRequire('@nestjs/core');
+  const alg = 'RS256',
+    kid = randomUUID();
+  const { privateKey, publicKey } = await generateKeyPair(alg);
+  const keys = [{ ...(await exportJWK(publicKey)), kid, alg, use: 'sig' }];
+  const server = createServer((req, res) => {
+    if (req.url !== '/jwks') {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ keys }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const issuer = 'http://127.0.0.1:' + address.port;
+  const audience = 'avatar-local';
+  Object.assign(process.env, {
+    AUTH_ISSUER: issuer,
+    AUTH_JWKS_URI: issuer + '/jwks',
+    AUTH_AUDIENCE: audience,
+    AUTH_ROLE_SCOPE_MAP_JSON: JSON.stringify({
+      'saas-admin': ['acquisition:read', 'acquisition:write', 'contact-discovery:read', 'compliance:manage'],
+      'saas-member': ['acquisition:read'],
+    }),
+  });
+  class FixtureModule {}
+  Module({
+    imports: [
+      localRequire('../dist/auth/auth.module.js').AuthModule,
+      localRequire('../dist/prisma/prisma.module.js').PrismaModule,
+    ],
+    controllers: [localRequire('../dist/contact-avatar/controller.js').ContactAvatarController],
+  })(FixtureModule);
+  const app = await NestFactory.create(FixtureModule, { logger: false, abortOnError: false });
+  t.after(() => app.close());
+  app.setGlobalPrefix('api/v1');
+  await app.listen(0, '127.0.0.1');
+  const origin = await app.getUrl();
+  return async (code: number, workspace = workspaceId, role = 'saas-admin', suffix = '', body?: unknown) => {
+    const token =
+      role &&
+      (await new SignJWT({ workspace_id: workspace, roles: [role] })
+        .setProtectedHeader({ alg, kid })
+        .setIssuer(issuer)
+        .setAudience(audience)
+        .setSubject(randomUUID())
+        .setJti(randomUUID())
+        .setIssuedAt()
+        .setExpirationTime('3m')
+        .sign(privateKey));
+    const response = await fetch(origin + '/api/v1/contact-avatars/' + contactId + '/' + version + suffix, {
+      method: body ? 'POST' : 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        ...(token ? { Authorization: 'Bearer ' + token } : {}),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    const json = await response.json();
+    assert.equal(response.status, code, 'HTTP avatar response ' + response.status + ' vs ' + code);
+    if (code === 200) assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    else assert(!JSON.stringify(json).includes('contentBase64'));
+    return json;
+  };
+}

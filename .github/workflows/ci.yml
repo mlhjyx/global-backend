@@ -108,6 +108,7 @@ jobs:
           node --test scripts/regression/employee-resource-read.test.mjs scripts/regression/employee-run-results.test.mjs scripts/regression/employee-document-evidence.test.mjs
           node --test scripts/regression/employee-confirmation-evidence.test.mjs
           node --test scripts/regression/employee-discovery-protection.test.mjs
+          node scripts/regression/contact-avatar.mjs offline
           node scripts/supply-chain-source-policy.mjs validate-sources --repository-root "$PWD"
           node scripts/check-engine-contracts.mjs "$BASE"
           node scripts/check-observability.mjs

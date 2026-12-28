@@ -16,6 +16,7 @@ import type {
   WebsitePersonEvidenceDetails,
 } from '../provider-contract';
 import { classifyPersonalSocialOrImUrl } from '../shared-contact-channel-extractor';
+import { attachWebsiteAvatarCandidates } from './website-avatar';
 import { websiteObservationDigest } from '../website-observation';
 import type { ExtractedCompanyEntry, ExtractedPerson } from './contact-extraction';
 import { isThirdPartyCompanyAttribution } from './contact-quality-filter';
@@ -73,6 +74,7 @@ type Person = Pick<
   | 'seniority'
   | 'buyingRole'
   | 'sourcePublishedAt'
+  | 'avatarCandidate'
   | 'pageBinding'
 > & {
   /** Model-direct structured extraction payload from `contact.find_decision_makers` (prompt-v3). */
@@ -88,6 +90,7 @@ export interface BindWebsitePeopleOutputs {
   readonly pageUpdatedQuote?: string;
   readonly sourceType?: NumberSourceType;
   readonly channelSourceType?: CompanyChannelSourceType;
+  readonly avatarExcludedNames?: readonly string[];
 }
 
 const HAS_CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -839,7 +842,7 @@ export function bindWebsitePeople<T extends Person>(
     });
   };
 
-  return people.flatMap((p) => {
+  const bound = people.flatMap((p) => {
     const key = normEvalName(p.fullName);
     const rawPageText = snapshot?.renderedText ?? page.text;
     const matchesSelfName = (normText: string, rawText?: string): boolean =>
@@ -1655,6 +1658,12 @@ export function bindWebsitePeople<T extends Person>(
     result.pageBinding!.observationDigest = websiteObservationDigest(result);
     return [result];
   });
+  if (process.env.CONTACT_AVATAR_ENABLED === 'true' && !news && !statutory && html) {
+    const boundNames = new Set(bound.map(person => normEvalName(person.fullName)));
+    const filteredNames = rawPersonNames.filter(name => !boundNames.has(normEvalName(name)));
+    attachWebsiteAvatarCandidates(html, page.url, bound, [...filteredNames, ...(outputs?.avatarExcludedNames ?? [])]);
+  }
+  return bound;
 }
 
 /** Keep published numbers even when the verified page output cannot prove a current owner. */

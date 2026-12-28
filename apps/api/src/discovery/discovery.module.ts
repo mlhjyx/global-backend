@@ -1,3 +1,4 @@
+import { ContactAvatarController } from '../contact-avatar/controller';
 import { Inject, Module, type MiddlewareConsumer, type NestModule, type OnModuleDestroy } from '@nestjs/common';
 import { DiscoveryService } from './discovery.service';
 import { ContactEnrichmentService, CONTACT_ENRICHMENT_SAFETY_EXECUTOR } from './enrich-contacts.service';
@@ -23,7 +24,7 @@ const CONTACT_ENRICHMENT_SAFETY_COMPOSITION = Symbol('CONTACT_ENRICHMENT_SAFETY_
 export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
 
 @Module({
-  controllers: [DiscoveryController, DiscoveryAdmissionController, DiscoveryProtectionController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
+  controllers: [ContactAvatarController, DiscoveryController, DiscoveryAdmissionController, DiscoveryProtectionController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
   providers: [
     {
       provide: CONTACT_ENRICHMENT_SAFETY_COMPOSITION,

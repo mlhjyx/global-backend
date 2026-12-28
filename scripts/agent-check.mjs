@@ -141,6 +141,10 @@ function runChecks({ changed, base, head }) {
           'scripts/regression/employee-document-evidence.test.mjs',
         ]));
         add('employee-confirmation-evidence', run(process.execPath, ['--test', 'scripts/regression/employee-confirmation-evidence.test.mjs']));
+        add('contact-avatar-offline', run(process.execPath, ['scripts/regression/contact-avatar.mjs', 'offline']));
+        add('contact-avatar-lifecycle', run(process.execPath, [
+          'scripts/regression/contact-avatar.mjs', 'lifecycle',
+        ], { timeoutMs: 360_000 }));
         add('employee-discovery-protection', run(process.execPath, ['--test', 'scripts/regression/employee-discovery-protection.test.mjs']));
       }
     }

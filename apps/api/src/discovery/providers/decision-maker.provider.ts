@@ -255,6 +255,7 @@ export function scorePeoplePageUrl(url: string, label = '', targetRoles: readonl
 
 
 export interface DecisionMakerContact {
+  avatarCandidate?: import('../provider-contract').ContactAvatarCandidate;
   pageBinding?: import('../provider-contract').WebsitePageBinding;
   affiliationStatus?: import('../contact-provenance').ContactAffiliationStatus;
   sourcePublishedAt?: string;
@@ -1136,6 +1137,14 @@ export class DecisionMakerProvider {
       });
     }
     const isStatutory = parserVersion === STATUTORY_PARSER_VERSION;
+    let avatarExcludedNames: string[] | undefined;
+    if (process.env.CONTACT_AVATAR_ENABLED === 'true' && html && !isStatutory) {
+      const acceptedNames = new Set(pagePeople.map(person => normEvalName(person.fullName)));
+      avatarExcludedNames = [
+        ...outcomeCards.map(card => card.fullName),
+        ...people.flatMap(person => person.full_name ? [person.full_name] : []),
+      ].filter(name => !acceptedNames.has(normEvalName(name)));
+    }
     const bound = bindWebsitePeople(
       { url: sourcePage, text, html },
       pagePeople,
@@ -1148,6 +1157,7 @@ export class DecisionMakerProvider {
         publishedNumbers: published,
         companyEvidence,
         companyEntries: pageMeta?.companyEntries,
+        avatarExcludedNames,
         pageUpdatedAt: pageMeta?.pageUpdatedAt,
         pageUpdatedQuote: pageMeta?.pageUpdatedQuote,
         sourceType: isStatutory ? 'impressum' : 'team_page',
@@ -1780,6 +1790,7 @@ export class DecisionMakerProvider {
         (p.parserVersion !== STATUTORY_PARSER_VERSION && p.parserVersion !== DOM_CARD_PARSER_VERSION);
       return {
         observationRef: p.observationRef,
+        ...(p.avatarCandidate ? { avatarCandidate: p.avatarCandidate } : {}),
         pageBinding: p.pageBinding,
         affiliationStatus: p.affiliationStatus,
         sourcePublishedAt: p.sourcePublishedAt,

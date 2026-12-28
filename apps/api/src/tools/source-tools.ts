@@ -1,3 +1,4 @@
+import { avatarReadFor } from '../contact-avatar/fetch';
 import {
   CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
   MAX_CONTACT_IMAGE_BYTES,
@@ -31,7 +32,7 @@ import {
   type CrawlHtmlRenderOptions,
 } from "../adapters/web-crawler";
 import {
-  evaluateRobotsAccess,
+  evaluateRobotsAccess, cachedExplicitRobotsPermission,
 } from "../adapters/robots";
 import { classifyAntiBotResponse } from "../adapters/anti-bot-classifier";
 import { CrawlRateLimitDeferredError } from "../execution-limits/crawl-rate-limit-fence";
@@ -380,7 +381,12 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   // One guarded request; every redirect hop calls ctx.beforePhysicalWire (D13).
   physicalWireObservation: "before_each_wire",
   execute: async (input, ctx) => {
+    const avatar = avatarReadFor(input);
+    const avatarError = avatar ? new Error("AVATAR_FETCH") : undefined;
     try {
+      if (avatar && (!ctx.authorizeExternalAction || !ctx.crawlRateLimitFence ||
+          !ctx.reserveRobotsDelay || !input.respectRobots || ctx.taskContractId !== 'contact.find_decision_makers' ||
+          ctx.artifactSubject?.subjectType !== 'company')) throw Error('AVATAR_DENIED');
       const resolve = ctx.buyerWebsiteDohCache ? (url: string) =>
         resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
@@ -409,6 +415,16 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           }
           throw new EgressBlockedError("robots_disallowed");
         }
+        if (avatar) {
+          if (!decision.robotsExplicitlyAllowed || !decision.robotsBasis || decision.crossSiteTargetDomain ||
+              (decision.crawlDelayMs ?? 0) > 30_000) throw Error('AVATAR_DENIED');
+          if ((decision.crawlDelayMs ?? 0) < avatar.delayMs) {
+            await ctx.reserveRobotsDelay!(url, avatar.delayMs, Date.now());
+          }
+          if ((await ctx.crawlRateLimitFence!.check(url)).active || !cachedExplicitRobotsPermission(new URL(url))) {
+            throw Error('AVATAR_DENIED');
+          }
+        }
       };
       if (input.respectRobots) await checkRobots(input.url);
       const admit = ctx.admitContactRedirect;
@@ -420,7 +436,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
       const initialUrl = URL.parse(input.url);
       let previousUrl: URL | null = initialUrl;
       const visited = new Set<string>(initialUrl ? [stripHash(initialUrl)] : []);
-      const beforeRedirect = input.respectRobots && admit ? async (url: string) => {
+      const beforeRedirect = !avatar && input.respectRobots && admit ? async (url: string) => {
         const next = URL.parse(url);
         if (!initialUrl || !next) {
           throw new EgressBlockedError('contact_redirect_outside_website');
@@ -463,12 +479,13 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           headers: {
             "User-Agent": HTTP_GET_UA,
             ...(isImageFetch ? { Accept: IMAGE_OCR_ACCEPT_HEADER } : {}),
+            ...(avatar ? { Accept: avatar.image ? 'image/webp,image/png,image/jpeg,image/avif' : 'text/html' } : {}),
             ...input.headers,
           },
           timeoutMs: isImageFetch
             ? Math.min(input.timeoutMs ?? CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS, CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS)
             : input.timeoutMs ?? 15_000,
-          maxBytes: isImageFetch ? MAX_CONTACT_IMAGE_BYTES : MAX_HTTP_GET_ARTIFACT_BYTES,
+          maxBytes: avatar?.image ? 2_500_000 : isImageFetch ? MAX_CONTACT_IMAGE_BYTES : MAX_HTTP_GET_ARTIFACT_BYTES,
           maxRedirects: (input.respectRobots || ctx.publicHttpScope) && !beforeRedirect ? 0 : beforeRedirect ? SAME_SITE_REDIRECT_MAX_HOPS : MAX_REDIRECT_HOPS,
         },
         {
@@ -532,7 +549,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         const antiBot = classifyAntiBotResponse({
           status: res.status,
           headers: res.headers,
-          body: res.text,
+          body: avatar?.image ? "" : res.text,
           url: res.finalUrl,
         });
         if (antiBot.kind === "TRUE_RATE_LIMIT") {
@@ -555,6 +572,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           antiBot.kind === "CAPTCHA_OR_LOGIN_WALL" ||
           antiBot.kind === "JS_CHALLENGE"
         ) {
+          if (avatar) throw Error('AVATAR_DENIED');
           const blockedCode =
             antiBot.kind === "JS_CHALLENGE"
               ? "waf_js_challenge"
@@ -572,12 +590,25 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
             },
             costCents: 0,
           };
+        } else if (avatar && antiBot.kind !== "ORDINARY_ERROR_OR_OK") {
+          throw Error('AVATAR_DENIED');
         } else if (res.ok && antiBot.kind === "ORDINARY_ERROR_OR_OK" && ctx.crawlRateLimitFence) {
           await ctx.crawlRateLimitFence.clearOnSuccess(res.finalUrl).catch(() => undefined);
         }
       }
+      if (avatar) {
+        const mime = res.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+        if (!res.ok || res.status !== 200 || res.finalUrl !== input.url || !mime ||
+            (avatar.image ? !['image/webp', 'image/png', 'image/jpeg', 'image/avif'].includes(mime) : mime !== 'text/html')) {
+          throw Error('AVATAR_FETCH');
+        }
+        avatar.accept(avatar.image ? res.body : Buffer.from(httpGetResult(res, 'GET').data.text));
+        return { data: { status: 200, ok: true, mediaType: HTTP_GET_ARTIFACT_MEDIA_TYPE, text: '' }, costCents: 0 };
+      }
       return httpGetResult(res, input.method);
     } catch (error) {
+      // Never include the supplier's signed URL or response in a tool trace.
+      if (avatarError) throw avatarError;
       if (error instanceof EgressBlockedError) {
         return {
           data: {

@@ -226,7 +226,16 @@ export interface WebsitePageBinding {
   details?: WebsitePersonEvidenceDetails;
 }
 
+export interface ContactAvatarCandidate {
+  source: 'website' | 'exa';
+  imageUrl: string;
+  pageUrl: string;
+  evidence: 'named_image' | 'personal_channel' | 'same_card' | 'profile_image';
+}
+
 export interface ProviderContactRecord {
+  /** Ephemeral, sensitive. Never copy into events, logs or public evidence. */
+  avatarCandidate?: ContactAvatarCandidate;
   pageBinding?: WebsitePageBinding;
   /** Immutable provider document and position. Used only to replay that observation. */
   observationRef?: string;

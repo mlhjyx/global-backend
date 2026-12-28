@@ -1,3 +1,4 @@
+import { avatarLinks } from '../contact-avatar/store';
 import { previousDelivery } from './delivery-binding';
 import { mayRequestRunContacts } from './run-contact-permission';
 import { ManagedAdmissionAuthority, verifyManagedTask, checkAdmission, recordRejection, rejectionDetails,
@@ -543,6 +544,7 @@ export class DiscoveryService {
         activeSuppressions,
         company, sanctionsHold,
       );
+      const photos = await avatarLinks(tx,ctx,annotatedContacts.map(c=>c.id));
       const detail = await readCanonicalContactMethods(tx, ctx, {
         company, storedChannels, numberBlock,
         companyChannels: channels.contactChannels,
@@ -550,7 +552,9 @@ export class DiscoveryService {
         suppressions: activeSuppressions,
       });
       return {
-        company: { ...company, contacts: annotatedContacts },
+        company: { ...company, contacts: annotatedContacts.map(c=>({
+          ...c, avatarUrl: c.nameDerivedPendingReview || c.suppression.suppressed || sanctionsHold ? null : photos.get(c.id) ?? null,
+        })) },
         evidence: evidence.filter(e => !mergedIds.has(e.entityId)),
         ...channels,
         ...detail,
@@ -606,6 +610,7 @@ export class DiscoveryService {
         operationId: operationKey(operation),
         runPersonModelBudget,
         audit: {
+          avatarReader: ctx,
           actorId: ctx.userId,
           actorKind: 'user',
           purpose: 'contact_discovery',

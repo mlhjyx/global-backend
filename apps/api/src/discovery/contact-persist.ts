@@ -1,3 +1,4 @@
+import { collectOptionalAvatar } from '../contact-avatar/store';
 import { websiteObservationDigest } from './website-observation';
 import { normalizePersonName } from './person-name';
 import { ContactWrites, personDeltaSelect, type ContactWriteDelta } from './contact-write-delta';
@@ -1425,6 +1426,11 @@ export async function persistDiscoveredContacts(
               }
             : {}),
         });
+      }
+      if (!ambiguous && c.personalData && c.avatarCandidate &&
+          ((website && c.avatarCandidate.source === 'website' && binding?.status === 'CURRENT' && c.sourcePage === c.avatarCandidate.pageUrl) ||
+           (args.adapterKey === 'social_presence' && c.avatarCandidate.source === 'exa'))) {
+        await collectOptionalAvatar(tx,args.workspaceId,args.company.id,targetContactId,c,observedAt);
       }
     };
 

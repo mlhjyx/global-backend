@@ -225,6 +225,18 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '归一后的目标公司，游标分页；可用 ?status=NEW|ENRICHED|SUPPRESSED 过滤。',
   'GET /api/v1/canonical-companies/{id}':
     '公司详情：canonical 视图 + 联系人 + 字段级 Evidence（每个字段值来自哪一页、哪段原文）。需要 contact-discovery:read（只覆盖联系人数据面，不等于 personal-data:read）。',
+  'GET /api/v1/contact-avatars/{contactId}/{version}':
+    '供已授权 SaaS 服务读取个人缩略图。内部返回 Base64，浏览器使用 SaaS 同源 avatarUrl，读取失败回退姓名缩写。',
+  'GET /api/v1/contact-avatars/{contactId}/{version}/preview':
+    '合规管理员在确认照片归属前预览候选缩略图。仅在来源许可有效时可用。',
+  'GET /api/v1/contact-avatars/company/{companyId}/candidates':
+    '列出待核实的官网或供应商候选。每页最多 50 条，after 传上一页最后一个 version。',
+  'POST /api/v1/contact-avatars/company/{companyId}/refresh':
+    '合并重复的官网补全请求。仅入队，不触发新的付费搜索。',
+  'POST /api/v1/contact-avatars/{contactId}/{version}/approve':
+    '合规管理员确认照片属于本人并核对使用权后，提交 confirmed=true 并替换旧图。',
+  'POST /api/v1/contact-avatars/{contactId}/{version}/reject':
+    '工作空间管理员标错，删除该版本的缩略图和来源密文。保留期内该联系人的同图不再展示。',
   'POST /api/v1/canonical-companies/{id}/discover-contacts':
     '按需发现联系人（Waterfall 第 5 步，只对高价值企业调用）：先过 suppression，再抽取联系人。必须带 lawfulBasis；缺 body 会在消耗预算前以 CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED 拒绝。需要 contact-discovery:read 与 compliance:manage。',
   'GET /api/v1/data-providers':

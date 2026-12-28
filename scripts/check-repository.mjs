@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import { avatarLifecycle, avatarOffline } from './regression/contact-avatar.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -115,9 +116,14 @@ for (const path of paths) {
     links++;
   }
 }
+const avatarTests = new Set([...avatarOffline, avatarLifecycle]);
+for (const path of avatarTests) {
+  if (!paths.has(path) || !existsSync(resolve(root, path))) fail(path, 'missing registered contact avatar regression');
+}
 for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, p)))) {
   // Reviewed regression files. The local candidate journey runs only on explicit full checks.
-  if (path === 'scripts/regression/candidate-check.test.mjs' ||
+  if (avatarTests.has(path) ||
+      path === 'scripts/regression/candidate-check.test.mjs' ||
       path === 'scripts/regression/candidate-api-e2e.test.mjs' ||
       path === 'scripts/regression/discovery-stop.test.mjs' || path === 'scripts/regression/document-signing.test.mjs' ||
       path === 'scripts/regression/employee-lead-read.test.mjs' ||
@@ -126,7 +132,8 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/employee-confirmation-evidence.test.mjs' ||
       path === 'scripts/regression/employee-discovery-protection.test.mjs' ||
       path === 'scripts/regression/employee-document-evidence.test.mjs') continue;
-  if (/(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
+  if (/^apps\/api\/scripts\/test-[^/]+\.mts$/.test(path) ||
+      /(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }
 }

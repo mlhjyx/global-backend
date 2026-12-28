@@ -1,3 +1,5 @@
+import {requestAvatarRefresh} from '../contact-avatar/refresh';
+import { avatarLinks } from '../contact-avatar/store';
 import { buyerDecisionRevision, buyerRunId, buyerSourcesAllowed, lockedBuyerRevision, lockBuyerRun, reserveBuyerSeat } from '../discovery/delivery-binding';
 import { assertWorkspaceAvailable, loadRunIcp, RunIcpUnavailable } from '../discovery/run-icp-snapshot';
 import { ensureBuyerRoleForDelivery } from '../discovery/buyer-role-scope';
@@ -293,12 +295,14 @@ export class LeadService {
       const annotatedContacts = company
         ? await annotateContactsWithSuppression(tx, visibleContacts, undefined, company)
         : [];
+      const photos = await avatarLinks(tx,ctx,annotatedContacts.map(c=>c.id));
       const companyWithReviewFlags = company
         ? {
             ...company,
             contacts: annotatedContacts.map((contact) => ({
               ...contact,
               nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+              avatarUrl: derivedPendingIds.has(contact.id) || contact.suppression.suppressed ? null : photos.get(contact.id) ?? null,
             })),
           }
         : null;
@@ -1013,6 +1017,7 @@ export class LeadService {
             payload: snapshot as unknown as Prisma.InputJsonValue,
           },
         });
+        await requestAvatarRefresh(tx,ctx.workspaceId,effectiveCompany.id);
         if (currentScreen) {
           await recordSanctionsEvidence(tx, {
             workspaceId: ctx.workspaceId,
