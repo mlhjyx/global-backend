@@ -14,7 +14,10 @@ import {
   LIVE_HEALTH_RESPONSE_SCHEMA,
   RUNTIME_READINESS_RESPONSE_SCHEMA,
 } from "./health-openapi.schemas";
-import { RuntimeReadinessService } from "./runtime-readiness.service";
+import {
+  RETIRED_COMPONENT,
+  RuntimeReadinessService,
+} from "./runtime-readiness.service";
 
 /** 基础设施探针：**不套统一信封**（LB/监控直读，见 common/envelope.ts 的定稿说明）。 */
 @ApiTags("System")
@@ -102,22 +105,19 @@ export class HealthController {
   ready(@Res({ passthrough: true }) response: Response) {
     const report = this.readinessService.current();
     if (report.status !== "ready") response.status(503);
-    // These legacy fields are part of the pinned SaaS response. Keeping the
-    // previously disabled value on the wire leaves admission entirely driven
-    // by the dependencies reported by RuntimeReadinessService.
-    const retired = { status: "ok" } as const;
+    // Keep legacy fields on the wire for pinned readback consumers.
     return {
       ...report,
       capabilities: {
         ...report.capabilities,
-        site_builder_model_settlement_readback: retired,
+        site_builder_model_settlement_readback: RETIRED_COMPONENT,
       },
       components: {
         ...report.components,
-        storage: retired,
-        renderer: retired,
-        browser: retired,
-        budget_grant_verification: retired,
+        storage: RETIRED_COMPONENT,
+        renderer: RETIRED_COMPONENT,
+        browser: RETIRED_COMPONENT,
+        budget_grant_verification: RETIRED_COMPONENT,
       },
     };
   }

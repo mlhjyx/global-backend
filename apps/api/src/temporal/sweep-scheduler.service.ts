@@ -12,13 +12,8 @@ import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { WorkflowIdReusePolicy } from '@temporalio/client';
 import { TemporalClient } from './temporal.client';
 import {
-  BACKLOG_SWEEP_SCHEDULE_ID,
   CONTACT_REVERIFY_SWEEP_SCHEDULE_ID,
   CONTACT_REVERIFY_SWEEP_WORKFLOW,
-  CONTACT_WEEKLY_REPORT_SCHEDULE_ID,
-  CONTACT_WEEKLY_REPORT_WORKFLOW,
-  EXTERNAL_INTENT_SWEEP_SCHEDULE_ID,
-  EXTERNAL_INTENT_SWEEP_WORKFLOW,
   RAW_RETENTION_SWEEP_SCHEDULE_ID,
   RAW_RETENTION_SWEEP_WORKFLOW,
   SELLER_DOCUMENT_PENDING_CLEANUP_SCHEDULE_ID,
@@ -33,6 +28,7 @@ import {
 interface SweepDefinition {
   scheduleId: string;
   workflowType: string;
+  enabledEnv?: string;
   everyEnv?: string;
   everyDefault: string;
   args: unknown[];
@@ -40,21 +36,27 @@ interface SweepDefinition {
 }
 
 export const CUSTOMER_SWEEPS: readonly SweepDefinition[] = Object.freeze([
-  // Backlog execution requires a platform authority binding that is not available yet.
   { scheduleId: 'measurement-rollup', workflowType: 'measurementRollupWorkflow', everyDefault: '24h', args: [{}], workflowExecutionTimeout: '30 minutes' },
-  { scheduleId: EXTERNAL_INTENT_SWEEP_SCHEDULE_ID, workflowType: EXTERNAL_INTENT_SWEEP_WORKFLOW, everyEnv: 'EXTERNAL_INTENT_SWEEP_EVERY', everyDefault: '6h', args: [{}] },
   { scheduleId: RAW_RETENTION_SWEEP_SCHEDULE_ID, workflowType: RAW_RETENTION_SWEEP_WORKFLOW, everyEnv: 'RAW_RETENTION_SWEEP_EVERY', everyDefault: '24h', args: [{}] },
-  { scheduleId: SANCTIONS_REFRESH_SCHEDULE_ID, workflowType: SANCTIONS_REFRESH_WORKFLOW, everyEnv: 'SANCTIONS_REFRESH_EVERY', everyDefault: '24h', args: [], workflowExecutionTimeout: '2 hours' },
+  {
+    scheduleId: SANCTIONS_REFRESH_SCHEDULE_ID,
+    workflowType: SANCTIONS_REFRESH_WORKFLOW,
+    enabledEnv: 'SANCTIONS_REFRESH_ENABLED',
+    everyEnv: 'SANCTIONS_REFRESH_EVERY',
+    everyDefault: '24h',
+    args: [],
+    workflowExecutionTimeout: '2 hours',
+  },
   // B3（审计 F2）：stale-run 看门狗——租约+余量（215m）仍 RUNNING 的 run 自动收尾 FAILED。
   { scheduleId: DISCOVERY_STALE_RUN_SWEEP_SCHEDULE_ID, workflowType: DISCOVERY_STALE_RUN_SWEEP_WORKFLOW, everyEnv: 'DISCOVERY_STALE_RUN_SWEEP_EVERY', everyDefault: '10m', args: [{}], workflowExecutionTimeout: '30 minutes' },
   { scheduleId: SELLER_DOCUMENT_PENDING_CLEANUP_SCHEDULE_ID, workflowType: SELLER_DOCUMENT_PENDING_CLEANUP_WORKFLOW, everyEnv: 'SELLER_DOCUMENT_PENDING_CLEANUP_EVERY', everyDefault: '1h', args: [{}], workflowExecutionTimeout: '15 minutes' },
   // P1-19 / DC5a：存量邮箱复核（VALID 满 90 天 + next_reverify_at 到期），遵守既有 provider 门/熔断/配额/限速/成本护栏。
   { scheduleId: CONTACT_REVERIFY_SWEEP_SCHEDULE_ID, workflowType: CONTACT_REVERIFY_SWEEP_WORKFLOW, everyEnv: 'CONTACT_REVERIFY_SWEEP_EVERY', everyDefault: '24h', args: [{}], workflowExecutionTimeout: '45 minutes' },
-  // P1-17 / DC5a：联系人工程周报（只读聚合 + 写入 contact_metrics_snapshot，无外部调用）。
-  { scheduleId: CONTACT_WEEKLY_REPORT_SCHEDULE_ID, workflowType: CONTACT_WEEKLY_REPORT_WORKFLOW, everyEnv: 'CONTACT_WEEKLY_REPORT_EVERY', everyDefault: '168h', args: [{}], workflowExecutionTimeout: '20 minutes' },
 ]);
 
 const DURATION = /^(\d+)\s*(ms|s|m|h|d)$/i;
+const DISABLED = /^(0|false|off|no)$/i;
+const ENABLED = /^(1|true|on|yes)$/i;
 
 export function parseSweepDuration(text: string | undefined): number | null {
   if (!text) return null;
@@ -69,13 +71,14 @@ export function parseSweepDuration(text: string | undefined): number | null {
 }
 
 function schedulerEnabled(): boolean {
-  return !/^(0|false|off|no)$/i.test((process.env.SWEEP_SCHEDULER_ENABLED ?? 'true').trim());
+  return !DISABLED.test(process.env.SWEEP_SCHEDULER_ENABLED?.trim() ?? '');
 }
 
 @Injectable()
 export class SweepSchedulerService implements OnModuleInit, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
   private ticking = false;
+  private readonly warnedInvalidIntervals = new Set<string>();
 
   constructor(private readonly temporal: TemporalClient) {}
 
@@ -84,7 +87,6 @@ export class SweepSchedulerService implements OnModuleInit, OnModuleDestroy {
       console.log('[sweep-scheduler] disabled by SWEEP_SCHEDULER_ENABLED');
       return;
     }
-    console.warn(`[sweep-scheduler] ${BACKLOG_SWEEP_SCHEDULE_ID} blocked: EXECUTION_BUDGET_PLATFORM_AUTHORITY_REQUIRED`);
     // 启动补跑：错过周期桶的 sweep 立刻补一次（workflowId 去重保证不会与在跑实例叠跑）。
     await this.tick();
     const tickMs = Math.max(parseSweepDuration(process.env.SWEEP_SCHEDULER_TICK) ?? 60_000, 5_000);
@@ -114,11 +116,23 @@ export class SweepSchedulerService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async startPeriodBucket(sweep: SweepDefinition, now: Date): Promise<void> {
+    if (sweep.enabledEnv && !ENABLED.test(process.env[sweep.enabledEnv]?.trim() ?? '')) return;
     const daily = sweep.scheduleId === 'measurement-rollup';
-    if (daily && /^(0|false|off|no)$/i.test(process.env.MEASUREMENT_ROLLUP_ENABLED?.trim() ?? '')) return;
-    const everyMs = parseSweepDuration(sweep.everyEnv ? process.env[sweep.everyEnv] : undefined)
-      ?? parseSweepDuration(sweep.everyDefault);
-    if (!everyMs) return;
+    if (daily && DISABLED.test(process.env.MEASUREMENT_ROLLUP_ENABLED?.trim() ?? '')) return;
+    const configuredEvery = sweep.everyEnv ? process.env[sweep.everyEnv]?.trim() : undefined;
+    if (configuredEvery && DISABLED.test(configuredEvery)) return;
+    const everyMs = parseSweepDuration(configuredEvery || sweep.everyDefault);
+    if (everyMs === null) {
+      if (configuredEvery) {
+        const value = JSON.stringify(configuredEvery);
+        const warningKey = `${sweep.scheduleId}:${value}`;
+        if (!this.warnedInvalidIntervals.has(warningKey)) {
+          this.warnedInvalidIntervals.add(warningKey);
+          console.warn(`[sweep-scheduler] ${sweep.scheduleId} skipped: invalid interval ${sweep.everyEnv}=${value}`);
+        }
+      }
+      return;
+    }
     const period = Math.floor(now.getTime() / everyMs);
     // The reporting window and the idempotency key must refer to the same complete UTC day.
     const day = daily ? new Date((period - 1) * everyMs).toISOString().slice(0, 10) : undefined;

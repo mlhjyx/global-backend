@@ -1,45 +1,45 @@
 import type { SchemaObject } from "@nestjs/swagger/dist/interfaces/open-api-spec.interface";
 
-const COMPONENT_SCHEMA: SchemaObject = {
-  oneOf: [
-    {
-      type: "object",
-      additionalProperties: false,
-      required: ["status"],
-      properties: {
-        status: { type: "string", enum: ["ok"] },
+const COMPONENT_STATUS_VARIANTS: SchemaObject[] = [
+  {
+    type: "object",
+    additionalProperties: false,
+    required: ["status"],
+    properties: {
+      status: { type: "string", enum: ["ok"] },
+    },
+  },
+  {
+    type: "object",
+    additionalProperties: false,
+    required: ["status", "code"],
+    properties: {
+      status: { type: "string", enum: ["failed"] },
+      code: {
+        type: "string",
+        minLength: 2,
+        maxLength: 128,
+        pattern: "^[A-Z][A-Z0-9_]{1,127}$",
       },
     },
-    {
-      type: "object",
-      additionalProperties: false,
-      required: ["status", "code"],
-      properties: {
-        status: { type: "string", enum: ["failed"] },
-        code: {
-          type: "string",
-          minLength: 2,
-          maxLength: 128,
-          pattern: "^[A-Z][A-Z0-9_]{1,127}$",
-        },
+  },
+  {
+    type: "object",
+    additionalProperties: false,
+    required: ["status", "code"],
+    properties: {
+      status: { type: "string", enum: ["not_proven"] },
+      code: {
+        type: "string",
+        minLength: 2,
+        maxLength: 128,
+        pattern: "^[A-Z][A-Z0-9_]{1,127}$",
       },
     },
-    {
-      type: "object",
-      additionalProperties: false,
-      required: ["status", "code"],
-      properties: {
-        status: { type: "string", enum: ["not_proven"] },
-        code: {
-          type: "string",
-          minLength: 2,
-          maxLength: 128,
-          pattern: "^[A-Z][A-Z0-9_]{1,127}$",
-        },
-      },
-    },
-  ],
-};
+  },
+];
+
+const COMPONENT_SCHEMA: SchemaObject = { oneOf: COMPONENT_STATUS_VARIANTS };
 
 const PLATFORM_AUTOMATION_READINESS_SCHEMA: SchemaObject = {
   type: "object",
@@ -220,7 +220,23 @@ export const BUILD_HEALTH_RESPONSE_SCHEMA: SchemaObject = {
 };
 
 const RETIRED_COMPONENT_SCHEMA: SchemaObject = {
-  ...COMPONENT_SCHEMA,
+  oneOf: [
+    ...COMPONENT_STATUS_VARIANTS,
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["status", "code"],
+      properties: {
+        status: { type: "string", enum: ["retired"] },
+        code: {
+          type: "string",
+          minLength: 2,
+          maxLength: 128,
+          pattern: "^[A-Z][A-Z0-9_]{1,127}$",
+        },
+      },
+    },
+  ],
   deprecated: true,
   description: "Compatibility field for existing clients. This dependency is no longer probed.",
 };
@@ -245,15 +261,13 @@ export const RUNTIME_READINESS_RESPONSE_SCHEMA: SchemaObject = {
         "platform_technical_quote_authentication",
       ],
       properties: {
-        execution_budget_jwks: COMPONENT_SCHEMA,
-        workspace_budget_authority: COMPONENT_SCHEMA,
-        platform_budget_authority: COMPONENT_SCHEMA,
+        execution_budget_jwks: RETIRED_COMPONENT_SCHEMA,
+        workspace_budget_authority: RETIRED_COMPONENT_SCHEMA,
+        platform_budget_authority: RETIRED_COMPONENT_SCHEMA,
         platform_automation: PLATFORM_AUTOMATION_READINESS_SCHEMA,
         site_builder_model_settlement_readback: RETIRED_COMPONENT_SCHEMA,
-        platform_technical_quote_authentication: COMPONENT_SCHEMA,
-        // Optional for additive readback compatibility. Missing means unproven;
-        // the recovery caller must still enforce its own capability gate.
-        platform_target_lookup: COMPONENT_SCHEMA,
+        platform_technical_quote_authentication: RETIRED_COMPONENT_SCHEMA,
+        platform_target_lookup: RETIRED_COMPONENT_SCHEMA,
         // Development fast lane only; present (never ok) while one workspace's
         // acquisition commands route to an unattested source worker.
         dev_fast_lane: COMPONENT_SCHEMA,
@@ -285,7 +299,7 @@ export const RUNTIME_READINESS_RESPONSE_SCHEMA: SchemaObject = {
         migration: COMPONENT_SCHEMA,
         temporal_control_plane: COMPONENT_SCHEMA,
         worker: COMPONENT_SCHEMA,
-        platform_worker: COMPONENT_SCHEMA,
+        platform_worker: RETIRED_COMPONENT_SCHEMA,
         outbox_relay: COMPONENT_SCHEMA,
         api_runtime: COMPONENT_SCHEMA,
         storage: RETIRED_COMPONENT_SCHEMA,

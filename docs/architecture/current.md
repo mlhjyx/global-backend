@@ -101,7 +101,9 @@ API 按周期生成工作流 ID，通过 `REJECT_DUPLICATE` 防止同一周期�
 
 [度量汇总](../metrics/rollup-workflow.md)处理最近一个已结束的 UTC 业务日并刷新周表，可用 `MEASUREMENT_ROLLUP_ENABLED=off` 暂停。[联系点复验](../../apps/api/src/temporal/contact-reverify.activities.ts)可用 `CONTACT_REVERIFY_SWEEP_ENABLED=off` 单独暂停。
 
-`backlog-sweep` 缺少平台预算授权绑定，已从周期调度移除。启动日志记录 `EXECUTION_BUDGET_PLATFORM_AUTHORITY_REQUIRED`，活动仍保留预算检查。
+`backlog-sweep`、`external-intent-sweep` 和 `contact-weekly-report` 已移出 API 周期调度。`sanctions-refresh` 默认关闭，须将 `SANCTIONS_REFRESH_ENABLED` 显式设为 `1`、`true`、`on` 或 `yes` 才会派发，见[制裁名单刷新](../backend/sanctions-operator-refresh.md)。
+
+周期环境变量未设置或仅含空白时使用默认周期。设为 `off`、`false`、`0` 或 `no` 会跳过对应任务。其他非法值也会跳过派发，并按任务和配置值各记录一次告警。
 
 如需临时关闭全部周期调度，可设置 `SWEEP_SCHEDULER_ENABLED=off`。
 
@@ -110,6 +112,8 @@ API 按周期生成工作流 ID，通过 `REJECT_DUPLICATE` 防止同一周期�
 API 与客户 Worker 共用同一份不可变 OCI 镜像，编排定义见 [infra/backend-runtime.compose.yml](../../infra/backend-runtime.compose.yml)。构建回执把源码提交、镜像、产物清单、SBOM、Prisma schema 和迁移版本绑定在一起。
 
 API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约；`/api/v1/health/ready`（见 [runtime-readiness.service.ts](../../apps/api/src/health/runtime-readiness.service.ts)）统一核对迁移版本、制品一致、Worker 与 Relay 租约、Temporal、PostgreSQL、Redis、MinIO、模型网关和 JWKS。依赖失效时，Worker 按 [worker-shutdown-policy.ts](../../apps/api/src/runtime/worker-shutdown-policy.ts) 停止取活并有界排空。
+
+在役必需组件全部为 `ok` 时，就绪接口返回 HTTP 200。任一在役必需组件为 `failed` 或 `not_proven` 时返回 HTTP 503，并给出该组件的原因码。退役字段标记为 `retired`，仅供兼容读回。
 
 镜像发布与宿主切换见 [CI 与镜像发布](../backend/ci-merge-automation.md)，开发期单工作空间源码调试 Worker 见 [开发快速通道](../backend/dev-fast-lane.md)，原生 Temporal 配置见 [客户 Temporal 运维](../../infra/temporal-platform/runbook.md)。
 
