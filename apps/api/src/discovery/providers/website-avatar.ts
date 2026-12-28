@@ -1,6 +1,6 @@
 import { getDomainWithoutSuffix } from 'tldts';
 import { validWebsiteImageLocator } from '../../contact-avatar/policy';
-import { normalizedLinkedinForIdentity } from '../person-binding';
+import { normalizedChannel, normalizedLinkedinForIdentity } from '../person-binding';
 import { parseHTML } from 'linkedom';
 import { classifyContactEmail } from '../contact-classifier';
 import { safeNonSocialSourceUrl } from '../contact-provenance';
@@ -103,6 +103,22 @@ function personalChannel(card: Element, text: string, person: Person): MatchedCh
     }
   }
   return matched;
+}
+
+// An icon's visible or screen-reader label is not a second person's
+// biography. Only a single, already matched profile can use this shortcut.
+function isLinkedinListAction(item: Element, channel: MatchedChannel): boolean {
+  if (item.localName !== 'li' || channel.type !== 'linkedin' || item.children.length !== 1) return false;
+  const link = item.firstElementChild;
+  if (!link || link.localName !== 'a' || hidden(link) || link.querySelector(CARD + ',' + LABELS)) return false;
+  const label = (link.textContent ?? '').trim();
+  if (!/^linkedin$/iu.test(label) || (item.textContent ?? '').trim() !== label) return false;
+  for (const el of [item, link]) {
+    const accessible = el.getAttribute('aria-label')?.trim();
+    if (accessible && !/^linkedin$/iu.test(accessible)) return false;
+  }
+  const href = (link.getAttribute('href') ?? '').trim().replace(/\?trk=[a-z0-9_.-]{1,128}$/iu, '');
+  return normalizedChannel('linkedin', href) === channel.value;
 }
 
 // A gallery may split the photo, title and bio into separate layout columns.
@@ -245,6 +261,7 @@ function ownership(
     // or channels. Contact links inside a genuine card are still usable.
     for (const nested of card.querySelectorAll(CARD)) {
       if (nested.contains(image)) continue;
+      if (attributed && channel && isLinkedinListAction(nested, channel)) continue;
       if (attributed && nested.localName === 'dl' && !nested.querySelector('dt,img,' + LABELS) &&
           !containsWholePhraseTokens(normEvalName(nested.textContent ?? ''), name)) continue;
       if (nested.localName === 'a' && !nested.querySelector(LABELS)) {

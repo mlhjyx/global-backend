@@ -383,3 +383,45 @@ test('a copied staff card cannot keep the previous employee’s personal mailbox
   assert.equal(candidate(stale.replace('href=', 'hidden href='))?.evidence, 'same_card');
   assert.equal(candidate(card(generic, name, '<span>bob.wilson@example.com</span>')), undefined);
 });
+
+const socialPortraitUrl = 'https://static.example.org/p/team/a-2026.jpg';
+const socialPortrait = '<img src="' + socialPortraitUrl + '" alt="Ada Example">';
+const regionalSocialProfile = 'https://ca.linkedin.com/in/ada-example/';
+const socialIcon = '<svg aria-hidden="true"><path d="M0 0"></path></svg>';
+const socialList = (items: string) => '<ul class="social-links">' + items + '</ul>';
+const socialLink = (label: string, href = regionalSocialProfile) => '<a href="' + href + '">' + label + '</a>';
+
+test('a LinkedIn social list can substantiate a named external portrait', async (t) => {
+  for (const [label, content] of [
+    ['icon only', socialIcon],
+    ['visible LinkedIn label', 'LinkedIn'],
+    ['icon and screen reader label', socialIcon + '<span class="sr-only">LinkedIn</span>'],
+  ]) {
+    await t.test(label, () => {
+      const list = socialList('<li>' + socialLink(content) + '</li>');
+      const hint = candidate(card(socialPortrait, name, list), person({ linkedin }));
+      assert.equal(hint?.evidence, 'personal_channel');
+      assert.equal(hint?.imageUrl, socialPortraitUrl);
+      assert.deepEqual(hint?.matchedChannel, { type: 'linkedin', value: linkedin });
+    });
+  }
+});
+
+test('a social list cannot override another employee boundary or rely on email alone', () => {
+  const own = socialLink('LinkedIn');
+  const otherName = 'Tess Vale';
+  const other = socialLink('LinkedIn', 'https://www.linkedin.com/in/tess-vale');
+  for (const [label, items] of [
+    ['another person’s visible name', '<li>' + otherName + ' ' + own + '</li>'],
+    ['another person’s screen reader name', '<li>' + socialLink(socialIcon + '<span class="sr-only">' + otherName + '</span>') + '</li>'],
+    ['a different LinkedIn profile', '<li>' + other + '</li>'],
+    ['a second LinkedIn profile in the same list', '<li>' + own + '</li><li>' + other + '</li>'],
+    ['an embedded employee heading', '<li><h4>' + otherName + '</h4>' + own + '</li>'],
+    ['an embedded employee card', '<li><article><h4>' + otherName + '</h4><p>Sales Director</p>' + own + '</article></li>'],
+  ]) {
+    assert.equal(candidate(card(socialPortrait, name, socialList(items)), person({ linkedin })), undefined, label);
+  }
+
+  const emailOnly = socialList('<li><a href="mailto:' + email + '">Email</a></li>');
+  assert.equal(candidate(card(socialPortrait, name, emailOnly), person({ email })), undefined);
+});
