@@ -9,7 +9,7 @@ import { captureSalesEvidence } from '../../shared-facts/website-sales-evidence'
 import type { SearxngSearchOutput } from '../../tools/builtin-tools';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { companyWebsiteSource, extractCompanyWebsiteOverview, type CompanyOverviewPage } from '../website-profile/company-overview';
 import { currentSalesObservation, salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { scrubModelInputText } from './objective-company-extractor';

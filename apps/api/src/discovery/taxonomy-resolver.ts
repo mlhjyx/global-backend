@@ -9,7 +9,7 @@ import { getTask } from '../ai-tasks/task-registry';
 import { executeStructuredTaskWithRuntime, type RuntimeStructuredModelResult } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import { BudgetExceededError } from '../tools/budget-store';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { applyDomainAckConsumerTransaction } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import {

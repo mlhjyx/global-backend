@@ -50,10 +50,10 @@ import {
 } from './contact-channel-openapi';
 import { CONTACT_OUTREACH_MODES, CONTACT_PHONE_TYPES } from './contact-channel-types';
 import {
-  asExecutionBudgetHttpBoundary as mapExecutionErrors,
+  asExecutionHttpBoundary as mapExecutionErrors,
   asContactEnrichmentHttpBoundary,
   EXECUTION_ERROR_SCHEMA,
-} from '../execution-budget/execution-budget-grant.decorator';
+} from '../execution-limits/execution-http-boundary';
 
 // eslint-disable-next-line no-control-regex -- boundary contract intentionally rejects ASCII control characters.
 const NO_CONTROL_CHARS = new RegExp('^[^\\u0000-\\u001f\\u007f]*$', 'u');

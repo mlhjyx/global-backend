@@ -18,7 +18,7 @@ import {
   isRobotsExceptionEnabled,
 } from '../adapters/robots-allowlist';
 import type { CrawlResult } from '../adapters/web-crawler';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import {
   DIRECTORY_PAGE_TIMEOUT_MS,
   MAX_DIRECTORY_LISTING_PAGES,

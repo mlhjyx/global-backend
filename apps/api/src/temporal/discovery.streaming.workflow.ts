@@ -12,7 +12,7 @@ import {
   startChild,
 } from '@temporalio/workflow';
 import { decodeCustomerCommand, type CustomerCommand } from './customer-command';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { DISCOVERY_QUERY_RECEIPT_MODE } from '../discovery/discovery-query-receipt-contract';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import { describeDiscoveryRunFailure, describeRunFailure, type DiscoveryRunStage } from './discovery.run-failure';

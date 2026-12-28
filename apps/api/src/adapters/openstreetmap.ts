@@ -10,7 +10,7 @@
  */
 
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 
 const PRIMARY_OVERPASS_ENDPOINT = 'https://overpass-api.de/api/interpreter';

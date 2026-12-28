@@ -1,4 +1,4 @@
-import { ExecutionBudgetGrantError } from "../execution-budget/execution-budget-authority.types";
+import { ExecutionBudgetGrantError } from "../execution-limits/execution-budget-grant-error";
 import { inspectScopedDatabaseUrl } from "./scoped-database-principal";
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";

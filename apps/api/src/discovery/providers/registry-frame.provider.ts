@@ -32,7 +32,7 @@ import {
 import { RegistryQueryError, parseRegistryQueryFilters, queryRegistryEntities } from '../../registry/query';
 import { isIso3166Alpha2 } from '../../common/iso3166';
 import { targetCountryCodes } from '../search-localization';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import type {
   CompanyDiscoveryAdapter,
   CompanyDiscoveryQuery,

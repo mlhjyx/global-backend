@@ -148,7 +148,7 @@ import {
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { RateLimitAcquireTimeoutError } from '../../execution-limits/redis-rate-limit-store';
 import { definiteModelFailureCode } from '../../model-gateway/definite-model-failure';
 import {

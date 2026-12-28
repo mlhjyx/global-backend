@@ -93,7 +93,7 @@ import {
 } from '../execution-limits/operation-identity';
 import {
   ExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { DISCOVERY_COMPANY_MATERIALIZATION_CONTRACT_VERSION } from './discovery-company-materialization-ctx';
@@ -707,7 +707,7 @@ export class DiscoveryService {
     });
 
     const domain = loaded.domain;
-    // 格式学习样本（同域非-RISKY，全公司合并）+ 缺邮箱决策人（有界，默认 25）——与 backlog 阶段⑤b 共用
+    // 格式学习样本（同域非-RISKY，全公司合并）+ 缺邮箱决策人（有界，默认 25）
     // 纯件 buildGuessTargets（复审 MEDIUM：消 service/backlog 逐字重复漂移 + 统一 per-company cap）。
     const {
       knownSamples,

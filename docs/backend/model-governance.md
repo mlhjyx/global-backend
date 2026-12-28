@@ -39,6 +39,7 @@
 
 | 变更 | 涉及任务与版本 | 路由与档位 | 验证与回退 |
 | --- | --- | --- | --- |
+| 退场 ExecutionBudgetModule 并改用 operationAccountKey（PR-9b） | `campaign.plan` 由 `prompt-v3` 升至 `prompt-v4`（同步 `calls[id=8]` 与模板哈希）。`promptSources` 包含完整方法 `generateCampaignPlan`，本次移除已退役的 `ExecutionBudgetBinding` 解析并改为读取 `operationAccountKey`（保留 v2 `legacyCampaignPlanAccountKey` 只读兼容），提示正文、输出结构、缓存策略与业务规则未改。 | 沿用原模型、路由、时限与费用约束 | 通过 `check-model-task-registry.mjs`、`check-skill-catalogs.mjs`、隔离 Temporal v2/v3 历史重放与跨租户边界校验，未调用真实模型。回退使用原版本及配套台账（部署须 Worker 先于 API，回滚反之）。 |
 | 波次 2 卖方资料、长品名及营销依据 | `discovery.query_plan` v8 升 v9，长品名在规划结果中使用稳定短引用，写入查询前还原完整商品。`retrieval.answerability` v3 升 v4，补文档章节和页码并优先保留互补证据。`campaign.plan` v2 升 v3，事实与限制整项传递并在生成前复核。 | 既有模型、路由、档位、输出合同和调用预算不变 | 合成资料与计划重放，真实模型效果待验。回退时一并恢复代码、版本和台账，在途回执按原版本核对，不能将短引用当搜索词。 |
 | 3890、4143 市场补位与画像输入 | `icp.design` v5 升 v6，旧提示优先使用本次确认市场。补位先按当前角色与采购场景构造关键词，最终查询统一计算分段和复核提示。`generateQueryPlan` 的方法指纹变化使 `discovery.query_plan` v7 升 v8。 | 沿用原模型、路由与推理档 | 离线市场输入 17/24 → 24/24，角色与来源初验 8/9 → 9/9，扩展至地图、单市场和二次补位后，原基线 13/20 → 20/20。未跑真实模型留出评测。回退时同步恢复两项实现、任务版本和台账，暂停有范围歧义的新执行。 |
 | 8579 隔离通信登记 | 邮件本地化、分析、回信及 WhatsApp 翻译、建议、承诺提取首次登记在 `isolatedCommunication`，共同使用合同 `taskVersion=1`。 | 仅 `communication-stub-v1`，`global-new-api/stub` 为本地标识，无推理档、备用、生产路由或费用。 | 合成输入与输出解析离线回归。清除 `COMMUNICATION_BILLING_LAB` 即关闭封装。 |

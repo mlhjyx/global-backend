@@ -43,30 +43,6 @@
       "SELECT",
       "UPDATE"
     ],
-    "asset": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "asset_variant": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "brand_profile": [
-      "INSERT",
-      "SELECT"
-    ],
-    "brand_profile_claim_bridge": [
-      "INSERT",
-      "SELECT"
-    ],
-    "brand_profile_evidence_ref": [
-      "INSERT",
-      "SELECT"
-    ],
     "buying_committee_role": [
       "DELETE",
       "INSERT",
@@ -451,18 +427,6 @@
     "jurisdiction_policy": [
       "SELECT"
     ],
-    "kb_chunk": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "kb_document": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
     "knowledge_conflict": [
       "DELETE",
       "INSERT",
@@ -715,38 +679,6 @@
     ],
     "signal_ingest": [
       "SELECT"
-    ],
-    "site": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "site_build_run": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "site_build_task_attempt": [
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "site_evidence_source_snapshot": [
-      "INSERT",
-      "SELECT"
-    ],
-    "site_release": [
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "site_version": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
     ],
     "skill_enablement": [
       "DELETE",

@@ -2,7 +2,7 @@ import { HttpException, HttpStatus, Logger } from '@nestjs/common';
 import { ModelDurableResultProjectionError } from './router-model-gateway';
 import { ApiResponse } from '@nestjs/swagger';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import {
   ProviderHttpError,
   ProviderIdentityError,
@@ -15,13 +15,12 @@ import {
  * Stable code of a synchronous generation endpoint whose model call the
  * gateway settled without a usable answer. The answer may be filtered,
  * truncated, not JSON, off-schema, unattributable or cut in transport; the
- * gateway reason code in `details.reasonCode` tells which. The grant that
- * paid for the call is consumed and charged, so a retry needs a new grant.
+ * gateway reason code in `details.reasonCode` tells which.
  */
 export const MODEL_UPSTREAM_UNUSABLE = 'MODEL_UPSTREAM_UNUSABLE';
 
 const MODEL_UPSTREAM_UNUSABLE_MESSAGE =
-  'the model gateway settled this call without a usable answer; the execution budget grant is consumed, so a retry needs a new grant';
+  'the model gateway settled this call without a usable answer';
 
 const REASON_CODE = /^[A-Z][A-Z0-9_]{2,63}$/u;
 
@@ -55,8 +54,7 @@ function isModelUpstreamTimeoutError(error: unknown): boolean {
  * errors and unknown settlements above all, is left to its own boundary.
  */
 export function settledModelUpstreamFailureReason(error: unknown): string | undefined {
-  // A settled call whose valid answer left the durable projection contract: the grant
-  // was consumed and charged, so the client needs the documented 502 contract.
+  // A settled call may still fail the durable result projection contract.
   if (error instanceof ModelDurableResultProjectionError) return error.code;
   if (isRecoverableModelFailure(error)) return error.reasonCode;
   if (isModelUpstreamTimeoutError(error)) return 'MODEL_UPSTREAM_TIMEOUT';
@@ -100,7 +98,7 @@ const logger = new Logger('ModelUpstream');
 
 /**
  * Runs a synchronous generation and maps a settled unusable model answer to
- * 502 MODEL_UPSTREAM_UNUSABLE. Grant, control and business errors pass
+ * 502 MODEL_UPSTREAM_UNUSABLE. Execution control and business errors pass
  * through untouched for their own boundaries. Only the reason code is logged;
  * the provider message may describe the model's answer.
  */
@@ -152,7 +150,7 @@ export function ApiModelUpstreamUnusable(): MethodDecorator {
   return ApiResponse({
     status: HttpStatus.BAD_GATEWAY,
     description:
-      'MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权',
+      'MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。',
     schema: MODEL_UPSTREAM_UNUSABLE_SCHEMA,
   });
 }

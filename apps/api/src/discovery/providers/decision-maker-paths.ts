@@ -10,7 +10,7 @@ import { extractHttpFirstPageFromHtml } from '../../adapters/http-first-fetch';
 import { inferCountryFromCcTld } from '../domain-country';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import { findDomainCircuitBlockedError } from '../../adapters/robots-allowlist';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';

@@ -208,7 +208,7 @@ import type {
 import {
   isExecutionControlError,
   registerRecoverableModelFailureClass,
-} from "../../execution-budget/execution-control-error";
+} from "../../execution-limits/execution-control-error";
 
 export interface ProviderErrorProvenance {
   provider?: string;

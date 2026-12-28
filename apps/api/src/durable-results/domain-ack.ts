@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 import { Prisma } from '@prisma/client';
 import {
   parseDurableExecutionReceipt,

@@ -31,10 +31,9 @@ import { LEAD_QUEUE_BASES } from './lead-queue-basis';
 import { parseIncludeUnjudgedFlag } from './lead-query-hygiene';
 import { OUTCOME_REASON_CODES, REJECT_REASON_CODES } from './reason-codes';
 import {
-  ApiExecutionBudgetGrant,
-  asExecutionBudgetHttpBoundary,
-  ExecutionBudgetGrant,
-} from '../execution-budget/execution-budget-grant.decorator';
+  ApiExecutionErrors,
+  asExecutionHttpBoundary,
+} from '../execution-limits/execution-http-boundary';
 import {
   COMPANY_CHANNEL_ITEM_SCHEMA,
   SOCIAL_PROFILE_ITEM_SCHEMA,
@@ -791,7 +790,7 @@ export class LeadController {
     description:
       '对未禁联、未制裁隔离且具备核准产品事实的匹配买家生成单条开发信预览。流式买家须在交付名单内且核实修订仍有效。不写入 lead_outreach_draft，不触发采纳/交付/发送。译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
   })
-  @ApiExecutionBudgetGrant()
+  @ApiExecutionErrors()
   @ApiModelUpstreamUnusable()
   @ApiResponse({
     status: 422,
@@ -806,12 +805,11 @@ export class LeadController {
     @Ctx() ctx: RequestContext,
     @Param('leadId', ParseUUIDPipe) leadId: string,
     @Body() body?: { attemptId?: string },
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
     return envelope(
-      await asExecutionBudgetHttpBoundary(() =>
+      await asExecutionHttpBoundary(() =>
         asModelUpstreamHttpBoundary(() =>
-          this.outreachDrafts.preview(ctx, leadId, compactJws, {
+          this.outreachDrafts.preview(ctx, leadId, {
             operation: 'POST /leads/:leadId/outreach-drafts/preview',
             attemptId: typeof body?.attemptId === 'string' ? body.attemptId : undefined,
           }),
@@ -826,9 +824,9 @@ export class LeadController {
   @ApiOperation({
     summary: '生成首次联系开发信草稿（BI-15 / E-183 / E-184 / E-186）：目标国语言 + 中文译文，只存储不发送',
     description:
-      '按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本不消耗授权；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
+      '按线索的公司级事实与卖方资料生成一版草稿，末尾由平台追加卖方自己的回复入口（官网/邮箱/wa.me）。事实未变更时幂等返回最新版本；事实变更导致旧稿过期时允许重拟一版（version+1），旧稿保留并标过期（E-184）；传入 preview=true 时可对未采纳线索单条手动预览（不落库不交付不发送，E-183）；译文缺失时仅重试翻译一次，正文保留待审（E-186）。',
   })
-  @ApiExecutionBudgetGrant({ additionalConflictCodes: ['OUTREACH_DRAFT_VERSION_CONFLICT'] })
+  @ApiExecutionErrors('OUTREACH_DRAFT_VERSION_CONFLICT or current execution state conflict.')
   @ApiModelUpstreamUnusable()
   @ApiResponse({
     status: 404,
@@ -848,7 +846,6 @@ export class LeadController {
     @Ctx() ctx: RequestContext,
     @Param('leadId', ParseUUIDPipe) leadId: string,
     @Body() body?: { preview?: boolean; attemptId?: string },
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
     const opts =
       body && (body.preview === true || typeof body.attemptId === 'string')
@@ -858,9 +855,9 @@ export class LeadController {
           }
         : undefined;
     return envelope(
-      await asExecutionBudgetHttpBoundary(() =>
+      await asExecutionHttpBoundary(() =>
         asModelUpstreamHttpBoundary(() =>
-          this.outreachDrafts.generate(ctx, leadId, compactJws, opts).catch(rethrowDraftError),
+          this.outreachDrafts.generate(ctx, leadId, opts).catch(rethrowDraftError),
         ),
       ),
     );

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { resolveMx } from 'node:dns/promises';
 import type { CatchAllClass, EmailVerificationState } from '../../discovery/contact-point-verification-state';
 import { classifyEmailProvider, isAccepted, isRejected } from '../../discovery/providers/email-verify.provider';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import {
   BudgetAccountUnavailableError,
   BudgetExceededError,

@@ -15,7 +15,7 @@ import {
   STATIC_SKILL_RESOLVER,
   type SkillResolver,
 } from '../skills/skill-runtime';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { applyDomainAckConsumerTransaction } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { icpTradeRole } from './icp-trade-role';
@@ -55,9 +55,7 @@ import {
 import { enrichIcpBriefForJudge } from './judgment/icp-judge-guidance';
 
 /**
- * ICP 资格门（四门判别：材质/角色/工艺/商业模式）的共享核心 ——
- * 被两条路径复用：qualifyFitForRun（本 run 增量）与 qualifyFitBacklog（存量对账，
- * 解锁投影进来的、从不属于任何 run 的公司）。判定语义必须一致，故抽出。
+ * ICP 资格门（四门判别：材质/角色/工艺/商业模式）的共享核心。
  */
 
 export interface IcpBrief {
@@ -162,8 +160,7 @@ export function leadFitProjectionHash(
 }
 
 /**
- * 资格门判定 → **Lead(workspace × icp × company)** 落库（CandidateAssessment）。两条判定路径共享
- * （qualifyFitForRun 增量 + qualifyFitBacklog 存量），语义与写法必须一致，故抽出。
+ * 资格门判定 → **Lead(workspace × icp × company)** 落库（CandidateAssessment）。
  *  - fit 挂 Lead 而非 canonical：同 workspace 多 ICP 各自独立判、互不覆盖（本次重构的根因修复）。
  *  - 只写 fit 判定；scores/status 由评分阶段负责，此处不覆盖（幂等：重判只刷 verdict + version）。
  *  - 首判即建行：status 用 schema 默认（DISCOVERED），尚无 scores；queue 按 verdict 映射初始值

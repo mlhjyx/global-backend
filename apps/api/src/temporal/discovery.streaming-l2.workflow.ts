@@ -7,7 +7,7 @@ import {
   proxyActivities,
 } from '@temporalio/workflow';
 import { isCustomerCommand, type CustomerCommand } from './customer-command';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import {
   STREAMING_DELIVERY_PATCH,

@@ -90,7 +90,7 @@ import {
   STATIC_SKILL_RESOLVER,
   type SkillResolver,
 } from '../skills/skill-runtime';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import {
   mergeSelectionMarker,
   readSelectionMarker,

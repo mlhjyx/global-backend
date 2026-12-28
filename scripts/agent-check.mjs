@@ -134,6 +134,7 @@ function runChecks({ changed, base, head }) {
           '--experimental-strip-types', '--test', 'scripts/regression/discovery-stop.test.mjs',
         ]));
         add('api-lint', run('pnpm', ['--fail-if-no-match', '--filter', '@global/api', 'lint'], { timeoutMs: 180_000 }));
+        add('health-and-sweep-scheduling', run(process.execPath, ['--test', 'scripts/regression/health-and-sweep-scheduling.test.mjs']));
         add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
         add('employee-lead-read', run(process.execPath, ['--test', 'scripts/regression/employee-lead-read.test.mjs']));
         add('employee-resource-read', run(process.execPath, [

@@ -16,7 +16,7 @@ import {
   isRejectedNonPersonEntity,
 } from '../common/person-name-evidence';
 import { getTask } from '../ai-tasks/task-registry';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { isContactSourceTimeout } from '../execution-limits/contact-source-clock';
 import { ambientProcessEnv } from '../execution-limits/execution-envelope';
 import { definiteModelFailureCode } from '../model-gateway/definite-model-failure';

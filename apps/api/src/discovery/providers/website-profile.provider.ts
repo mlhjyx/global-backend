@@ -6,7 +6,7 @@ import {
   type CrawlHtmlResult,
   type CrawlResult,
 } from '../../adapters/web-crawler';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { settledModelFailureReason } from '../settled-model-failure';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {

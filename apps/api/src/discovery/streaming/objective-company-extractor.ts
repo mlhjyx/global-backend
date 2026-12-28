@@ -3,7 +3,7 @@ import type { CompanyOverviewPage } from '../website-profile/company-overview';
 import { evidenceBlocksEnabled, formatPageEvidence } from '../../adapters/page-evidence-blocks';
 import { getTask } from '../../ai-tasks/task-registry';
 import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
   withUntrustedWebContentGuard,

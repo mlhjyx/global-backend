@@ -53,12 +53,7 @@ import { DataRightsService } from "../compliance/data-rights.service";
 import { LeadService } from "../lead/lead.service";
 import { createQualifyActivities } from "./qualify.activities";
 import { createRejudgeActivities } from "./rejudge.activities";
-import { createBacklogActivities } from "./backlog.activities";
 import { createContactReverifyActivities } from "./contact-reverify.activities";
-import { createContactWeeklyReportActivities } from "./contact-weekly-report.activities";
-import { createDomainResolutionActivities } from "./domain-resolution.activities";
-import { createRecallAuditActivities } from "./recall-audit.activities";
-import { createExternalIntentActivities } from "./external-intent.activities";
 import { createDeletionActivities } from "./deletion.activities";
 import { createPersonalArtifactCleanupActivities } from "./personal-artifact-cleanup.activities";
 import { PersonalArtifactCleanupService } from "../durable-results/artifact/personal-artifact-cleanup.contract";
@@ -315,8 +310,8 @@ async function main(): Promise<void> {
     onBlocked: dependencyBlocked,
   });
   // 专用受限跨租户扫描/维护连接（CUSTOMER_WORKER_OPS_DATABASE_URL → runtime_customer_worker_ops，
-  // NOSUPERUSER NOBYPASSRLS）：仅覆盖 ExternalIntent /
-  // ContactReverify / ContactWeeklyReport / MeasurementRollup / 历史买家 CSV 回收；
+  // NOSUPERUSER NOBYPASSRLS）：用于 ContactReverify、SanctionsRefresh、MeasurementRollup、
+  // Discovery 共享事实写入和历史买家 CSV 回收。
   // 绝不持有 superuser 或 outbox/budget 权限。
   // 租户数据读写仍走 withWorkspace（app_user）。
   const workerOpsCheck = inspectScopedDatabaseUrl(
@@ -400,7 +395,7 @@ async function main(): Promise<void> {
     prisma,
     gateway,
     runtimeTelemetry.telemetry,
-  ); // discovery + external-intent sweep 共享一实例
+  );
   // 第五门制裁筛查引擎（worker 侧）：qualify 活动 screen 公司名 + 刷新活动重建索引。手工构造（非 Nest DI）；
   // 平台表无 RLS、app_user 只读 → prisma 读即可。DISABLED（Phase 1 默认）→ 空索引 → not_screened，no-op。
   const rights = new DataRightsService(prisma);
@@ -535,14 +530,6 @@ async function main(): Promise<void> {
         runtimeTelemetry: runtimeTelemetry.telemetry,
       }),
       ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver }),
-      ...createBacklogActivities({
-        prisma,
-        providers,
-        gateway,
-        ownerDb: workerOpsDb,
-        broker,
-        runtimeTelemetry: runtimeTelemetry.telemetry,
-      }),
       // P1-19 / DC5a：联系人邮箱再验证（由 API 内 SweepSchedulerService 按 24h 调度，
       // 可通过 CONTACT_REVERIFY_SWEEP_ENABLED=off 单独暂停；前置门与成本/熔断/单飞锁护栏在活动内执行）。
       ...createContactReverifyActivities({
@@ -551,21 +538,10 @@ async function main(): Promise<void> {
         lockDatabaseUrl: process.env.CUSTOMER_WORKER_OPS_DATABASE_URL,
         broker,
       }),
-      ...createContactWeeklyReportActivities({ ownerDb: workerOpsDb }),
-      // ch03 执行面 3b：域名解析 / 召回审计编排（env 门默认关——DOMAIN_RESOLUTION_WORKFLOW_ENABLED /
-      // RECALL_AUDIT_WORKFLOW_ENABLED 未开时活动一律 fail closed，零调用零落库；不注册任何 schedule）。
-      ...createDomainResolutionActivities({ prisma }),
-      ...createRecallAuditActivities({ prisma }),
-      // 外部源 intent sweep（TED 招标 + openFDA 510k 清关 → ACTIVE ICP 投影，externalIntentSweepWorkflow 调度）
       ...createSanctionsRefreshActivities({
         sourcePolicy: broker,
         screening: sanctionsScreening,
         prisma,
-        ownerDb: workerOpsDb,
-      }),
-      ...createExternalIntentActivities({
-        prisma,
-        taxonomy,
         ownerDb: workerOpsDb,
       }),
       // 收口⑥ PR-B 删除编排（GDPR Art.17，on-demand：按 deletion_request 触发 deletionWorkflow）

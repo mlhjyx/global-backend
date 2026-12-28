@@ -3,7 +3,7 @@ import { industrialRetailFilter } from '../streaming/retail-prefilter';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { createHash } from 'node:crypto';
 import type { GooglePlaceHit } from '../../adapters/search-providers';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { BudgetOperationReplayError } from '../../tools/budget-store';
 import type { GooglePlacesToolInput, GooglePlacesToolOutput } from '../../tools/search-provider-tools';
 import { ToolDurableResultProjectionError } from '../../tools/tool-broker';

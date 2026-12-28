@@ -7,7 +7,7 @@ import {
 } from '../provider-contract';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CrawlHtmlResult } from '../../adapters/web-crawler';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import {
   getCompanyWebOriginReadView,

@@ -110,17 +110,6 @@ function summarizeCanonicalCompanies(
   return result;
 }
 
-function summarizeSiteReleases(
-  rows: ReadonlyArray<{ status: string; _count: { _all: number } }>,
-) {
-  const result = { total: 0, ready: 0 };
-  for (const row of rows) {
-    result.total += row._count._all;
-    if (row.status === 'ready') result.ready += row._count._all;
-  }
-  return result;
-}
-
 @Injectable()
 export class WorkspaceService {
   constructor(private readonly prisma: PrismaService) {}
@@ -145,9 +134,6 @@ export class WorkspaceService {
         discoveryGroups,
         canonicalCompanyGroups,
         canonicalContactsTotal,
-        assetAgg,
-        assetVariantAgg,
-        siteReleaseGroups,
         artifactSummaryRows,
       ] = await Promise.all([
         tx.companyProfile.groupBy({
@@ -172,20 +158,6 @@ export class WorkspaceService {
           _count: { _all: true },
         }),
         tx.canonicalContact.count(),
-        tx.asset.aggregate({
-          where: { deletedAt: null },
-          _count: { _all: true },
-          _sum: { sizeBytes: true },
-        }),
-        tx.assetVariant.aggregate({
-          _count: { _all: true },
-          _sum: { sizeBytes: true },
-        }),
-        tx.siteRelease.groupBy({
-          by: ['status'],
-          where: { deletedAt: null },
-          _count: { _all: true },
-        }),
         tx.$queryRaw<ArtifactSummaryRow[]>(Prisma.sql`
           SELECT total_count, total_bytes, personal_count, personal_bytes
           FROM public.summarize_workspace_generic_operation_artifacts_v1()
@@ -201,13 +173,8 @@ export class WorkspaceService {
         discoveryRuns: summarizeDiscoveryRuns(discoveryGroups),
         canonicalCompanies: summarizeCanonicalCompanies(canonicalCompanyGroups),
         canonicalContacts: { total: canonicalContactsTotal },
-        siteAssets: {
-          total: assetAgg._count._all,
-          totalBytes: Number(assetAgg._sum.sizeBytes ?? 0),
-          variants: assetVariantAgg._count._all,
-          variantBytes: Number(assetVariantAgg._sum.sizeBytes ?? 0),
-        },
-        siteReleases: summarizeSiteReleases(siteReleaseGroups),
+        siteAssets: { total: 0, totalBytes: 0, variants: 0, variantBytes: 0 },
+        siteReleases: { total: 0, ready: 0 },
         operationArtifacts: {
           total: Number(artifactRow?.total_count ?? 0n),
           totalBytes: Number(artifactRow?.total_bytes ?? 0n),

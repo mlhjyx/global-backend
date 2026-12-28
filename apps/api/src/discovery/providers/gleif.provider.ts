@@ -11,7 +11,7 @@ import type { GleifFetchInput, GleifFetchOutput } from '../../tools/source-tools
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { normForMatch, pickBestByName } from '../name-match';
 import { ELF_LABELS } from '../elf';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 
 const PARSER_VERSION = 'gleif/v2';
 const ACCEPT_THRESHOLD = 0.72; // 低于此不贴 LEI（宁缺毋滥，绝不贴错身份）

@@ -14,9 +14,10 @@ import {
   type SkillResolver,
 } from '../skills/skill-runtime';
 import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+  isCampaignPlanOperationKey,
+  legacyCampaignPlanAccountKey,
+  type CampaignPlanActivityOperation,
+} from './campaign-plan-operation';
 import {
   applyDomainAckConsumerTransaction,
 } from '../durable-results/domain-ack-consumer-bindings';
@@ -136,15 +137,14 @@ export interface CampaignPlanReplanContext {
   readonly detail?: string;
 }
 
-export interface GenerateCampaignPlanArgs {
+export type GenerateCampaignPlanArgs = CampaignPlanActivityOperation & {
   workspaceId: string;
   jobId: string;
   bundle: CampaignPlanInputBundle;
-  executionBudget?: ExecutionBudgetBinding;
   /** 轮次（0 = 首轮；1..2 = 重规划轮），用于提示与审计。 */
   round?: number;
   replan?: CampaignPlanReplanContext;
-}
+};
 
 export interface GeneratedCampaignPlan {
   plan: CampaignPlanOutput;
@@ -325,23 +325,6 @@ export function createCampaignPlanningActivities(deps: {
   const memory = deps.memory ?? new MemoryQueryService(deps.prisma);
   const controlPlane =
     deps.controlPlane ?? createHttpCampaignControlPlane();
-
-  const requireAuthority = (
-    workspaceId: string,
-    executionBudget: ExecutionBudgetBinding | undefined,
-  ): ExecutionBudgetBinding => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      binding = parseExecutionBudgetBinding(executionBudget, {
-        scopeKey: workspaceId,
-        purpose: 'campaign.plan',
-        subjectType: 'campaign',
-      });
-    } catch {
-      throw nonRetryable('EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID');
-    }
-    return binding;
-  };
 
   async function readSeller(
     workspaceId: string, sellerCompanyId: string | null,
@@ -556,10 +539,13 @@ export function createCampaignPlanningActivities(deps: {
     async generateCampaignPlan(
       args: GenerateCampaignPlanArgs,
     ): Promise<CampaignPlanRoundResult> {
-      const binding = requireAuthority(
-        args.workspaceId,
-        args.executionBudget,
-      );
+      let accountKey = args.operationAccountKey;
+      if (accountKey === undefined) {
+        accountKey = legacyCampaignPlanAccountKey(args.workspaceId, args.executionBudget);
+        if (accountKey === undefined) throw nonRetryable('EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID');
+      } else if (!UUID.test(args.workspaceId) || !isCampaignPlanOperationKey(accountKey)) {
+        throw nonRetryable('CAMPAIGN_PLAN_INPUT_INVALID');
+      }
       const contract = getTask('campaign.plan');
       if (!contract) throw nonRetryable('CAMPAIGN_PLAN_TASK_NOT_REGISTERED');
       const round = campaignPlanRound(args.round);
@@ -627,7 +613,7 @@ export function createCampaignPlanningActivities(deps: {
           },
           {
             workspaceId: args.workspaceId,
-            runId: binding.accountKey,
+            runId: accountKey,
             correlationId: attemptCorrelationId(),
             durableResultSchema: CAMPAIGN_PLAN_DURABLE_SCHEMA,
           },

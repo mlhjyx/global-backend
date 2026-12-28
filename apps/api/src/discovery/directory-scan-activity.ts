@@ -2,7 +2,7 @@ import { loadRunIcp } from './run-icp-snapshot';
 import { publicSourceActive } from './public-source-policy';
 import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalDigest } from '../model-runtime/context-engine';
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 import { buyerSegment } from './buyer-segments';
 import { productTerms, readProductIntent } from './product-intent';
 import { targetCountryCodes, tradeRoleFor } from './search-localization';

@@ -103,6 +103,7 @@ jobs:
           set -euo pipefail
           BASE=$(git rev-parse HEAD^1)
           node --experimental-strip-types --test scripts/regression/discovery-stop.test.mjs
+          node --test scripts/regression/health-and-sweep-scheduling.test.mjs
           node --test scripts/regression/document-signing.test.mjs
           node --test scripts/regression/employee-lead-read.test.mjs
           node --test scripts/regression/employee-resource-read.test.mjs scripts/regression/employee-run-results.test.mjs scripts/regression/employee-document-evidence.test.mjs

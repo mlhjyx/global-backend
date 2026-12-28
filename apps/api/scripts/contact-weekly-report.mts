@@ -1,6 +1,5 @@
 /**
- * P1-17：联系人工程周报 CLI —— 与 CONTACT_WEEKLY_REPORT Schedule 共用计算层
- * （src/enrichment/metrics/contact-metrics.ts；不要在此复制第二套取数口径）。
+ * P1-17：联系人工程周报 CLI，取数和告警逻辑见 src/enrichment/metrics/contact-metrics.ts。
  *
  * 只读聚合（owner 连接，跨租户汇总）+ 可选写一行周报快照（contact_metrics_snapshot）；
  * 无供应商调用、无出网。告警三条（VALID 覆盖率连续下降 / 验证错误率 / 成本超限）随正文输出；

@@ -17,9 +17,7 @@ export {
 } from './execution-envelope';
 
 /**
- * 从某公司联系人派生「邮箱猜测目标」的共享纯件（选项 B · P0.4 复审 MEDIUM）：
- * 手动路径 {@link DiscoveryService.guessEmailsForCompany} 与存量阶段⑤b `guessEmailsBacklog`
- * **逐字重复**了「同域非-RISKY 格式样本 + 缺邮箱决策人过滤 + 有界截断」逻辑（漂移风险）→ 抽此单一事实源。
+ * 从公司联系人提取同域非 RISKY 邮箱格式样本及有界的缺邮箱决策人列表。
  */
 
 /** 单个联系人的最小画像（用于派生猜测目标）：具名 + 其 contact_points。 */
@@ -41,7 +39,7 @@ export interface GuessTargets {
   emaillessTotal: number;
 }
 
-/** 每公司最多补全的缺邮箱决策人数（SMTP 扇出护栏；手动路径与 backlog 阶段⑤b 共用）。 */
+/** 每公司最多补全的缺邮箱决策人数（SMTP 扇出护栏）。 */
 export const DEFAULT_MAX_GUESS_CONTACTS = MAX_EMAIL_GUESS_CONTACTS;
 
 class ExecutionBudgetEnvelopeExceededException extends ConflictException {

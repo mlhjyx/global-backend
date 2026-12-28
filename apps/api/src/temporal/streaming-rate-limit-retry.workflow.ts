@@ -6,7 +6,7 @@ import {
   proxyActivities,
   sleep,
 } from '@temporalio/workflow';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { decodeCustomerCommand, type CustomerCommand } from './customer-command';
 import { STREAMING_DELIVERY_PATCH } from './discovery.streaming-knobs';
 import type { StreamingDiscoveryActivities } from './discovery.streaming.activities';

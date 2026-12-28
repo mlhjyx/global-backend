@@ -1,4 +1,4 @@
-import { type LeadOutreachDraft, Prisma } from '@prisma/client';
+import type { LeadOutreachDraft, Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { eligibleWebsiteType } from '../claim/website-claim-types';
 import type { ContentEvidenceService } from '../company/content-evidence.service';
@@ -45,8 +45,7 @@ export class OutreachDraftEvidence {
     });
     if (!seller) return null;
     const { claims, offerings } = await this.sellerMaterials(tx, seller.id, new Date());
-    const site = await this.sellerSite(tx, seller.id);
-    const footer = replyEntryFooter(sellerReplyContact(seller, site?.profile));
+    const footer = replyEntryFooter(sellerReplyContact(seller));
     const preparedSeller = await this.prepareEmailSeller(tx, ctx, { seller, icp, claims, offerings });
     return { icp, runId, seller, claims, offerings, footer, preparedSeller };
   }
@@ -93,14 +92,6 @@ export class OutreachDraftEvidence {
       })),
       offerings,
     };
-  }
-
-  private sellerSite(tx: Prisma.TransactionClient, companyId: string) {
-    return tx.site.findFirst({
-      where: { companyProfileId: companyId, profile: { not: Prisma.DbNull } },
-      select: { profile: true },
-      orderBy: { updatedAt: 'desc' },
-    });
   }
 
   // Resolve frozen product selection first. The same evaluator used by the
@@ -241,22 +232,15 @@ function visibleBuyerBrands(attributes: unknown, rendered: string | undefined): 
 
 function sellerReplyContact(
   seller: { name: string; website: string | null; publicContacts: unknown },
-  siteProfile: unknown,
 ): { sellerName: string; website: string | null; email: string | null; whatsapp: string | null } {
-  const site = record(siteProfile);
-  const contact = record(site.contact);
-  // The seller website lives on CompanyProfile only; the site profile contract has no website.
   const website = text(seller.website) || null;
-  const publicContacts = Array.isArray(seller.publicContacts) ? seller.publicContacts : [];
-  const publicEmail = publicContacts
-    .map((entry) => record(entry))
-    .find((entry) => text(entry.type) === 'email' && EMAIL.test(text(entry.value)));
-  const siteEmail = (Array.isArray(contact.publicEmails) ? contact.publicEmails : [])
-    .map((value) => text(value))
-    .find((value) => EMAIL.test(value));
-  const email = publicEmail ? text(publicEmail.value) : (siteEmail ?? null);
-  const whatsapp = (Array.isArray(contact.whatsappNumbers) ? contact.whatsappNumbers : [])
-    .map((value) => text(value))
-    .find((value) => isE164(value));
-  return { sellerName: seller.name, website, email, whatsapp: whatsapp ?? null };
+  const publicContacts = Array.isArray(seller.publicContacts) ? seller.publicContacts.map(record) : [];
+  const publicEmail = publicContacts.find((entry) => text(entry.type) === 'email' && EMAIL.test(text(entry.value)));
+  const publicWhatsapp = publicContacts.find((entry) => text(entry.type) === 'whatsapp' && isE164(text(entry.value)));
+  return {
+    sellerName: seller.name,
+    website,
+    email: publicEmail ? text(publicEmail.value) : null,
+    whatsapp: publicWhatsapp ? text(publicWhatsapp.value) : null,
+  };
 }

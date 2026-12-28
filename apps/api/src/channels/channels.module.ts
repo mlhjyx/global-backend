@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { join } from 'node:path';
-import { ExecutionBudgetPlatformWriterDatabaseModule } from '../execution-budget/execution-budget-platform-writer.database';
+import { ExecutionBudgetPlatformWriterDatabaseModule } from '../prisma/platform-writer.database';
 import { ChannelHealthSweepService } from './channel-health-sweep.service';
 import { ChannelProbeService } from './channel-probe.service';
 import { ChannelService } from './channel.service';

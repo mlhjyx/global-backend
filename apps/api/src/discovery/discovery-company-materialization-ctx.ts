@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 
 export const DISCOVERY_COMPANY_MATERIALIZATION_OUTCOMES = Object.freeze([
   'CANONICALIZED', 'RAW_QUARANTINED', 'RAW_REJECTED',

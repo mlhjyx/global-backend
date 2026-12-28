@@ -26,7 +26,7 @@ import { MarketCandidateSetsService } from "../market-candidates/market-candidat
 import { ModelGateway } from "../model-gateway/model-gateway";
 import { ProviderOutputError, TaskOutputValidationError, isRecoverableModelFailure } from "../model-gateway/providers/provider-output-error";
 import { getTask } from "../ai-tasks/task-registry";
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../execution-limits/execution-control-error";
 import type { GenerateStructuredInput } from "../model-gateway/types";
 import { assertModelOutputSchemaCompiles } from "../model-gateway/schema-validate";
 import { canonicalDigest } from "../model-runtime/context-engine";

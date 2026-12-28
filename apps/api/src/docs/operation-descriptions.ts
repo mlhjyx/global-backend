@@ -20,7 +20,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/health/build':
     '非敏感的构建身份回执：build_sha、镜像 digest、attestation 摘要。用来确认线上跑的到底是哪个提交。',
   'GET /api/v1/health/ready':
-    '接流就绪检查：逐项给出数据库、Temporal control plane、worker、平台准入等组件状态；任一项不 ok 时整体不 ready（503）并列出原因。',
+    '接流就绪检查。数据库、Temporal control plane、客户 Worker、运行准入等在役必需组件全部为 ok 时返回 200。任一在役必需组件为 failed 或 not_proven 时返回 503，并在响应中给出原因码。退役字段标记为 retired，仅供兼容读回。',
   'GET /api/v1/whoami':
     '回显 token 解析出的身份与服务端派生的权限（userId / workspaceId / roles / scopes）。前端可用它决定页面可见性。需要 ops:read。',
   'GET /api/v1/health/clock':
@@ -32,7 +32,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
 
   // ── Campaign ──────────────────────────────────────────────────────────────
   'POST /api/v1/internal/campaign-plans/draft':
-    '服务间（gain-saas 控制面，x-service-token + 一次性 execution-budget Grant）：触发一次受限 Campaign 规划 job。异步：202 只表示工作流已启动；计划经内部回调落 gain-saas 的 DRAFT revision，本端点不执行任何外部动作。同一 jobId 重复触发按 Temporal WorkflowId 去重；Grant 一次性，重触发须新 jobId + 新 Grant。',
+    'gain-saas 控制面使用 x-service-token 触发受限 Campaign 规划。202 表示工作流已启动，计划经内部回调存入 gain-saas 的 DRAFT revision。本端点不执行外部动作。同一 jobId 的重复请求按 Temporal WorkflowId 去重，发起新规划须使用新 jobId。',
 
   // ── Signals ───────────────────────────────────────────────────────────────
   'GET /api/v1/companies/{companyId}/signals':
@@ -313,7 +313,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'PATCH /api/v1/workspace':
     '同步当前工作空间名称：trim 后长度须为 1–128（空串/超长返回 400 VALIDATION_ERROR），在 withWorkspace(RLS) 内执行幂等 upsert（支持尚未建档的懒创建空间），返回 200 { data: WorkspaceDto }。需要 acquisition:write。',
   'GET /api/v1/workspace/usage-summary':
-    '只读查询当前工作空间的实体数量与存储用量全景：单次 withWorkspace(RLS) 事务内聚合 company_profile（未删）、seller_document（未删及配额上限）、icp_definition、discovery_run、canonical_company、canonical_contact、asset/asset_variant、site_release（未删），并经只读 SECURITY DEFINER RPC 汇总 generic_operation_artifact 计数与字节数。需要 acquisition:read。',
+    '只读查询当前工作空间的实体数量与存储用量：单次 withWorkspace(RLS) 事务内聚合 company_profile（未删）、seller_document（未删及配额上限）、icp_definition、discovery_run、canonical_company、canonical_contact，并经只读 SECURITY DEFINER RPC 汇总 generic_operation_artifact 计数与字节数。建站功能退役后，siteAssets 与 siteReleases 保留原有响应结构，各项均返回 0。需要 acquisition:read。',
   'POST /api/v1/internal/workspaces/{id}/purge':
     '服务身份触发整工作空间物理离网清理（x-service-token 鉴权，无 loopback 限制）：经 begin_workspace_purge_v1 落非 PII 回执并幂等启动 Temporal workspacePurgeWorkflow，依次取消运行中工作流、物理清理 ~145 张租户表及 3 个私有 MinIO 桶与 Redis 限流键。',
   'GET /api/v1/internal/workspaces/{id}/purge':

@@ -7,7 +7,7 @@ import { deriveAllowedHosts, hostAllowed, parseChannelManifest } from './connect
 import {
   assertExecutionBudgetPlatformWriterPrincipal,
   ScopedDatabasePrincipalError,
-} from '../execution-budget/execution-budget-platform-writer.database';
+} from '../prisma/platform-writer.database';
 import {
   DEFAULT_COOLDOWN_THRESHOLD,
   DEFAULT_GREEN_FACT_TTL_DAYS,

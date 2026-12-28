@@ -5,7 +5,7 @@ import type { ManufacturerNetworkExecutionSnapshot } from "../manufacturer-netwo
 import type { PrismaService } from "../../prisma/prisma.service";
 import {
   isExecutionControlError,
-} from "../../execution-budget/execution-control-error";
+} from "../../execution-limits/execution-control-error";
 import { ToolPolicyDenied } from "../../tools/tool-broker";
 import { ViesTransientError } from "../../adapters/vies";
 import type { DiscoveryProviderRegistry } from "../provider.registry";

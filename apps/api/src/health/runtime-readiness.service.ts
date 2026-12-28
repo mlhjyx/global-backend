@@ -12,14 +12,18 @@ import { RuntimeReadinessContributorRegistry } from "../runtime/runtime-readines
 import { RuntimeReleaseIdentityService } from "../runtime/runtime-release-identity";
 import { TemporalClient } from "../temporal/temporal.client";
 import { DEV_FAST_LANE, type DevFastLane } from "../runtime/dev-fast-lane";
-import {
-  RETIRED_PLATFORM_AUTOMATION,
-} from "./retired-platform-automation-health";
+import { RETIRED_PLATFORM_AUTOMATION } from "./retired-platform-automation-health";
 
 export type ComponentStatus =
   | { status: "ok"; code?: never }
   | { status: "failed"; code: string }
-  | { status: "not_proven"; code: string };
+  | { status: "not_proven"; code: string }
+  | { status: "retired"; code: string };
+
+export const RETIRED_COMPONENT = Object.freeze({
+  status: "retired",
+  code: "COMPONENT_RETIRED",
+} satisfies ComponentStatus);
 
 export interface RuntimeReadinessReport {
   status: "ready" | "not_ready";
@@ -31,8 +35,7 @@ export interface RuntimeReadinessReport {
     platform_budget_authority: ComponentStatus;
     platform_automation: typeof RETIRED_PLATFORM_AUTOMATION;
     platform_technical_quote_authentication: ComponentStatus;
-    // Additive capability for older readback consumers; absence is unproven,
-    // never permission to recover a target or an aggregate readiness override.
+    // Optional compatibility field for older readback consumers.
     platform_target_lookup?: ComponentStatus;
     // Development fast lane only: present while this API routes one
     // workspace's acquisition commands to an unattested source worker. Never
@@ -66,7 +69,6 @@ const DEV_FAST_LANE_CAPABILITY: ComponentStatus = Object.freeze({
   code: "DEV_FAST_LANE_UNATTESTED_ROUTING",
 });
 const SNAPSHOT_UNAVAILABLE = "RUNTIME_READINESS_SNAPSHOT_UNAVAILABLE";
-const RETIRED_COMPONENT: ComponentStatus = Object.freeze({ status: "ok" });
 const RETIRED_CAPABILITIES = Object.freeze({
   execution_budget_jwks: RETIRED_COMPONENT,
   workspace_budget_authority: RETIRED_COMPONENT,
@@ -210,12 +212,11 @@ export class RuntimeReadinessService
       admission.admitted && identity.attested
         ? { status: "ok" }
         : { status: "failed", code: "RUNTIME_ADMISSION_FAILED" };
-    const components = {
+    const activeComponents = {
       database: databaseAndMigration.database,
       migration: databaseAndMigration.migration,
       temporal_control_plane: temporalControlPlane,
       worker,
-      platform_worker: RETIRED_COMPONENT,
       outbox_relay: outboxRelay,
       api_runtime: apiRuntime,
       generic_artifact_storage: genericArtifactStorage,
@@ -223,13 +224,13 @@ export class RuntimeReadinessService
       model_gateway: modelGateway,
       auth_jwks: authJwks,
       admission: admissionStatus,
-    } satisfies RuntimeReadinessReport["components"];
-    const ready = Object.values(components).every(
+    };
+    const ready = Object.values(activeComponents).every(
       (component) => component.status === "ok",
     );
     return {
       status: ready ? "ready" : "not_ready",
-      components,
+      components: { ...activeComponents, platform_worker: RETIRED_COMPONENT },
     };
   }
 
