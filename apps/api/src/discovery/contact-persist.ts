@@ -13,6 +13,7 @@ import {
   loadCompanyPeople,
   loadCompanySharedPhoneAndWhatsappNumbers,
   normalizedChannel,
+  normalizedLinkedinForIdentity,
   recordRegistryObservation,
   registryPointValues,
   similarNames,
@@ -1427,10 +1428,28 @@ export async function persistDiscoveredContacts(
         });
       }
     };
+    // An index hit can be ambiguous for creating a person just because a
+    // channel is already claimed. Only reuse a photo for the owner selected
+    // by normal persistence, with the same name AND profile before upsert.
+    // This never selects a merge target or changes contact permissions.
+    const returningExaOwner = (() => {
+      if (!ambiguous || args.adapterKey !== 'social_presence' || c.avatarCandidate?.source !== 'exa' ||
+          !c.linkedin) return;
+      const profile = normalizedLinkedinForIdentity(c.avatarCandidate.pageUrl);
+      const name = normalizePersonName(c.fullName);
+      if (!profile || !name || normalizedLinkedinForIdentity(c.linkedin) !== profile) return;
+      const claimants = people.filter(person =>
+        similarNames(person.fullName, c.fullName) ||
+        channels.some(channel => carriesChannel(person, channel)));
+      const [owner] = claimants;
+      if (!owner || claimants.length !== 1 || normalizePersonName(owner.fullName) !== name) return;
+      const links = owner.contactPoints.filter(point => point.type === 'linkedin');
+      if (links.length === 1 && normalizedLinkedinForIdentity(links[0]!.value) === profile) return owner.id;
+    })();
     // New point evidence is written after upsert. Collect only after the
     // channel-specific permission is visible in this transaction.
     const observeAvatar = async (targetContactId: string): Promise<void> => {
-      if (!ambiguous && c.personalData && c.avatarCandidate &&
+      if ((!ambiguous || returningExaOwner === targetContactId) && c.personalData && c.avatarCandidate &&
           ((website && c.avatarCandidate.source === 'website' && binding?.status === 'CURRENT' && c.sourcePage === c.avatarCandidate.pageUrl) ||
            (args.adapterKey === 'social_presence' && c.avatarCandidate.source === 'exa'))) {
         await collectOptionalAvatar(tx,args.workspaceId,args.company.id,targetContactId,c,observedAt);

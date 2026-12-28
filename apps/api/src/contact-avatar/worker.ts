@@ -44,7 +44,7 @@ export async function processNext(
   broker?: AvatarFetchContext['broker'],
   signal?: AbortSignal,
 ) {
-  if (!avatarEnabled()) return 'DISABLED';
+  if (!avatarEnabled(workspaceId)) return 'DISABLED';
   if (!fetchImage && !broker) throw Error('AVATAR_BROKER_REQUIRED');
   const claimed = await prisma.withWorkspace(workspaceId, async (tx) => {
     const [next] = await tx.$queryRaw<{ id: string }[]>`
@@ -163,7 +163,7 @@ export async function maintainAvatars(
     const ids = expired.map((r) => r.id);
     const remaining = limit - ids.length;
     let cursor = after;
-    if (remaining && avatarEnabled()) {
+    if (remaining && avatarEnabled(workspaceId)) {
       const rows = await tx.contactAvatar.findMany({
         where: {
           workspaceId,

@@ -28,6 +28,7 @@ import {
 
 export function avatarAdmin(ctx: RequestContext) {
   return (
+    avatarEnabled(ctx.workspaceId) &&
     ctx.roles?.includes('saas-admin') &&
     ctx.scopes?.includes('contact-discovery:read') &&
     ctx.scopes.includes('acquisition:read')
@@ -126,7 +127,7 @@ export async function rememberCandidate(
 ) {
   const a = person.avatarCandidate;
   if (
-    !avatarEnabled() ||
+    !avatarEnabled(workspaceId) ||
     !a ||
     !validCandidate(a) ||
     (a.source === 'website' && a.evidence !== 'named_image' &&
@@ -194,7 +195,7 @@ export async function collectOptionalAvatar(
   person: ProviderContactRecord,
   observedAt: Date,
 ) {
-  if (!avatarEnabled() || !person.avatarCandidate) return;
+  if (!avatarEnabled(workspaceId) || !person.avatarCandidate) return;
   await tx.$executeRaw`SAVEPOINT optional_contact_avatar`;
   try {
     await rememberCandidate(tx, workspaceId, companyId, contactId, person, observedAt);
@@ -409,7 +410,7 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
 }
 export async function avatarLinks(tx: Tx, ctx: RequestContext, ids: string[]) {
   const links = new Map<string, string>();
-  if (!avatarEnabled() || !avatarAdmin(ctx) || !ids.length) return links;
+  if (!avatarAdmin(ctx) || !ids.length) return links;
   const rows = await tx.contactAvatar.findMany({
     where: {
       workspaceId: ctx.workspaceId,

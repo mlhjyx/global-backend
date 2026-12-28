@@ -134,7 +134,7 @@ export async function runContactAvatarBackfill(
   const { workspaceId, signal } = options;
   const result = {
     dryRun: options.apply !== true,
-    enabled: avatarEnabled(),
+    enabled: avatarEnabled(workspaceId),
     scannedPages: 0,
     scannedPeople: 0,
     eligible: 0,

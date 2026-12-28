@@ -118,6 +118,14 @@ test('disabled refresh, missing grants and failed queue writes cannot affect ado
   assert.ok(log.at(-1)!.includes('RELEASE SAVEPOINT'));
 });
 
+test('a non-pilot workspace never scans or claims a queue even if global switches are on', async t => {
+  const { tx, log, processJob } = fixture(t);
+  process.env.CONTACT_AVATAR_WORKSPACES = '33333333-3333-4333-8333-333333333333';
+  assert.equal(await requestAvatarRefresh(tx, workspaceId, companyId), false);
+  assert.equal(await processJob(), 'DISABLED');
+  assert.equal(log.length, 0);
+});
+
 test('an incomplete page batch advances its cursor and releases its claim', async t => {
   const { processJob, task, next } = fixture(t);
   assert.equal(await processJob(), 'CONTINUE');

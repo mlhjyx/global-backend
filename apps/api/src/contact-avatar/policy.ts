@@ -31,8 +31,8 @@ export function maintenanceWorkspaces(): string[] {
   return [...new Set(ids.filter((id) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id)))];
 }
 
-export function avatarEnabled() {
-  return process.env.CONTACT_AVATAR_ENABLED === 'true';
+export function avatarEnabled(workspaceId: string) {
+  return process.env.CONTACT_AVATAR_ENABLED === 'true' && maintenanceWorkspaces().includes(workspaceId);
 }
 
 // Exact workspace + provider + origin. A general search or crawl grant is not
@@ -48,8 +48,7 @@ function lookupGrant(
   media?: { page: URL; image: URL },
 ): Grant | null {
   if (
-    !avatarEnabled() ||
-    !maintenanceWorkspaces().includes(workspaceId) ||
+    !avatarEnabled(workspaceId) ||
     (source === 'exa' && process.env.CONTACT_AVATAR_EXA_ENABLED !== 'true')
   )
     return null;

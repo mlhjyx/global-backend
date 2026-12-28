@@ -814,7 +814,7 @@ export class EmployeeLeadService {
   ) {
     const { workspaceId, action } = authority;
     const wantsAvatar = action === 'avatar' || action === 'avatars';
-    if (wantsAvatar && (!avatarEnabled() ||
+    if (wantsAvatar && (!avatarEnabled(workspaceId) ||
         !process.env.CONTACT_AVATAR_EMPLOYEE_WORKSPACES?.split(',').some(value => value.trim() === workspaceId))) {
       return employeeLeadError('CUSTOMER_ACTION_DENIED');
     }

@@ -39,23 +39,28 @@ async function run(rows: unknown[], consumer = workspaceId) {
   const result = await tool.execute({ query: 'test' }, { workspaceId, purpose: ['discovery'] });
   const kept = projection.project(result);
   const restored = projection.restore(kept);
+  const requests: string[] = [];
   const search = async (output: unknown) => new SocialPresenceContactAdapter({
     broker: {
       async checkSourcePolicy() { return { allowed: true }; },
       async invoke<I, O>(name: string, _input: I): Promise<ToolResult<O>> {
+        requests.push(name);
         return (name === 'social.search_exa_people' ? output : { data: { results: [] }, costCents: 0 }) as ToolResult<O>;
       },
     },
   }).discoverContacts(company, { workspaceId: consumer });
   const live = await search(result);
+  const searchPlan = requests.splice(0);
+  assert.equal(searchPlan.filter(name => name === 'social.search_exa_people').length, 1);
   const replay = await search(restored);
+  assert.deepEqual(requests, searchPlan, 'a replay with no signed image never requests an extra search');
   assert.equal(calls, 1);
   assert.ok(replay.contacts.every(c => !c.avatarCandidate));
   for (const object of [result, kept, restored, live, replay]) {
     assert.doesNotMatch(JSON.stringify(object), /synthetic-signature|licdn\.com/);
     assert.doesNotMatch(inspect(object, { depth: null }), /synthetic-signature|licdn\.com/);
   }
-  return { live, kept };
+  return { live, kept, searchPlan };
 }
 
 test('fresh, scoped Exa photo is optional and never changes the existing receipt or replays', async t => {
@@ -86,7 +91,9 @@ test('fresh, scoped Exa photo is optional and never changes the existing receipt
     assert.equal((await run([row])).live.contacts[0].avatarCandidate, undefined);
   }
   process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([grant]);
-  const { live, kept } = await run([row]);
+  const { live, kept, searchPlan } = await run([row]);
+  assert.deepEqual(searchPlan, disabled.searchPlan, 'avatar collection must not change the search plan');
+  assert.equal(live.costCents, disabled.live.costCents);
   assert.deepEqual(kept, disabled.kept);
   const contact = { ...live.contacts[0] };
   assert.equal(contact.avatarCandidate?.imageUrl, image);
@@ -112,6 +119,7 @@ test('fresh, scoped Exa photo is optional and never changes the existing receipt
     assert.equal(rejected.live.contacts.length, 1);
     assert.equal(rejected.live.contacts[0].avatarCandidate, undefined);
     assert.deepEqual(rejected.kept, disabled.kept);
+    assert.deepEqual(rejected.searchPlan, disabled.searchPlan, 'no paid lookup for missing or invalid photos');
   }
 
   for (const rows of [

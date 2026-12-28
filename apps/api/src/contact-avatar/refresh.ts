@@ -7,14 +7,14 @@ import type { AvatarFetchContext } from './fetch';
 
 const MAX_ATTEMPTS = 3;
 const LEASE_MS = 15 * 60_000;
-export const refreshEnabled = () => avatarEnabled() && process.env.CONTACT_AVATAR_REFRESH_ENABLED === 'true';
+export const refreshEnabled = (workspaceId: string) => avatarEnabled(workspaceId) && process.env.CONTACT_AVATAR_REFRESH_ENABLED === 'true';
 
 /**
  * Call inside an already-authorized tenant transaction. This path never invokes
  * a search, a model, or a website. Only workspace/company IDs enter the queue.
  */
 export async function requestAvatarRefresh(tx: Tx, workspaceId: string, companyId: string): Promise<boolean> {
-  if (!refreshEnabled()) return false;
+  if (!refreshEnabled(workspaceId)) return false;
   await tx.$executeRaw`SAVEPOINT optional_avatar_refresh`;
   try {
     const company = await tx.canonicalCompany.findFirst({
@@ -70,7 +70,7 @@ type Options = {
 /** One claim covers at most five pages. Commit the lease before any network I/O.
  * Expired workers cannot advance a newer worker's cursor or clear its retry. */
 export async function processNextRefresh(prisma: PrismaService, workspaceId: string, options: Options = {}) {
-  if (!refreshEnabled()) return 'DISABLED';
+  if (!refreshEnabled(workspaceId)) return 'DISABLED';
   if (options.signal?.aborted) return 'PAUSED';
   const claim = await prisma.withWorkspace(workspaceId, async tx => {
     const [next] = await tx.$queryRaw<{ companyId: string }[]>`

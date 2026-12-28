@@ -50,7 +50,7 @@ export async function processBatch(
 ) {
   const { workspaceId, limit, mode, apply } = options;
   const counts: Record<string, number> = {};
-  const enabled = mode === 'refresh' ? refreshEnabled() : avatarEnabled();
+  const enabled = mode === 'refresh' ? refreshEnabled(workspaceId) : avatarEnabled(workspaceId);
   // A disabled display feature is not a cleanup instruction.
   if (!apply) {
     const now = new Date();

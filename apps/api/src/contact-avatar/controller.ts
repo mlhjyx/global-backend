@@ -1,5 +1,4 @@
 import { requestAvatarRefresh } from './refresh';
-import { avatarEnabled } from './policy';
 import {
   Controller,
   Get,
@@ -50,7 +49,7 @@ export class ContactAvatarController {
   @ApiOperation({ summary: '提交指定企业官网联系人头像检查，重复请求合并，不调用付费搜索' })
   @ApiEnvelope({ type: 'object', required: ['queued'], properties: { queued: { type: 'boolean' } } })
   async refresh(@Ctx() ctx: RequestContext, @Param('companyId', ParseUUIDPipe) companyId: string) {
-    if (!avatarAdmin(ctx) || !avatarEnabled()) throw hidden();
+    if (!avatarAdmin(ctx)) throw hidden();
     const queued = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       requestAvatarRefresh(tx, ctx.workspaceId, companyId),
     );
@@ -83,7 +82,7 @@ export class ContactAvatarController {
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Query('after', new ParseUUIDPipe({ optional: true })) after?: string,
   ) {
-    if (!avatarAdmin(ctx) || !avatarEnabled()) throw hidden();
+    if (!avatarAdmin(ctx)) throw hidden();
     return envelope(
       await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
         const visible = [];

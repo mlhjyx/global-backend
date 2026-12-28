@@ -20,7 +20,7 @@ export function startAvatarProcessing(prisma: PrismaService, broker: ExecutionBr
         try {
           const { cursor } = await maintainAvatars(prisma, workspaceId, 25, cursors.get(workspaceId));
           cursors.set(workspaceId, cursor);
-          if (signal.aborted || !avatarEnabled()) continue;
+          if (signal.aborted || !avatarEnabled(workspaceId)) continue;
           await processNextRefresh(prisma, workspaceId, { broker, signal });
           for (let i = 0; i < 5 && !signal.aborted; i++) {
             if ((await processNext(prisma, workspaceId, undefined, broker, signal)) === 'IDLE') break;

@@ -871,7 +871,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
     await local((tx) => tx.canonicalContact.delete({ where: { id: contactId } }));
     assert.equal((await rows()).length, 0);
     assert.equal(await fixture.sql('SELECT count(*) FROM contact_avatar'), '0');
-    await t.test('first Exa observation reaches the same encrypted, reviewed contact photo without another search', async () => {
+    await t.test('one Exa discovery attaches photos to new and returning contacts without another search', async () => {
       const { exaSearch } = await import('../src/adapters/search-providers');
       const { createSocialExaPeopleTool } = await import('../src/tools/search-provider-tools');
       const { ToolRegistry } = await import('../src/tools/tool-registry');
@@ -883,6 +883,22 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       }));
       const profile = 'https://www.linkedin.com/in/avery-test-fixture';
       const photo = 'https://media.licdn.com/dms/image/v2/fixture/profile-displayphoto-shrink_200_200/0/123?e=2147483647&v=beta&t=synthetic-signature';
+      const returningProfile = 'https://www.linkedin.com/in/renee-silva-fixture';
+      const returningPhoto = photo.replace('/fixture/', '/another-person/');
+      const where = { workspaceId, companyId: employer.id };
+      // This contact predates avatar collection. An ordinary run must reuse the
+      // original ID, even if the LinkedIn observation was already recorded.
+      const returning = {
+        fullName: 'Renee Silva', title: 'Sales Director', personalData: true,
+        externalId: 'www.linkedin.com/in/renee-silva-fixture',
+        linkedin: returningProfile, sourcePage: returningProfile, observationRef: returningProfile,
+        license: 'public-index', acquisitionMethod: 'social_xray' as const,
+      };
+      await local((tx) => persistDiscoveredContacts(tx, {
+        workspaceId, company: employer, adapterKey: 'social_presence', contacts: [returning], suppressedEmails: new Set(),
+      }));
+      const original = await local((tx) => tx.canonicalContact.findFirstOrThrow({ where, select: { id: true } }));
+      assert.equal(await local((tx) => tx.contactAvatar.count({ where })), 0);
       const registry = new ToolRegistry();
       let searches = 0;
       registry.register(createSocialExaPeopleTool({
@@ -896,6 +912,11 @@ test('website observation through encrypted avatar approval, scoped read, expiry
               title: 'Avery Test - Procurement Director - Example Robotics',
               highlights: ['Procurement Director at Example Robotics'],
               entities: [{ type: 'person', properties: { name: 'Avery Test' } }],
+            }, {
+              url: returningProfile, image: returningPhoto,
+              title: 'Renee Silva - Sales Director - Example Robotics',
+              highlights: ['Sales Director at Example Robotics'],
+              entities: [{ type: 'person', properties: { name: returning.fullName } }],
             }] });
           },
         }),
@@ -916,36 +937,53 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       `);
       const live = await new SocialPresenceContactAdapter({ broker }).discoverContacts(employer, { workspaceId });
       assert.equal(searches, 1);
-      assert.equal(live.contacts.length, 1);
-      assert.equal(live.contacts[0]?.avatarCandidate?.imageUrl, photo);
+      assert.equal(live.contacts.length, 2);
+      const fresh = live.contacts.find(c => c.linkedin === profile)!;
+      assert.equal(fresh?.avatarCandidate?.imageUrl, photo);
+      assert.equal(live.contacts.find(c => c.linkedin === returningProfile)?.avatarCandidate?.imageUrl, returningPhoto);
       assert.doesNotMatch(JSON.stringify(live), /synthetic-signature|licdn\.com/u);
       const save = () => local((tx) => persistDiscoveredContacts(tx, {
         workspaceId, company: employer, adapterKey: 'social_presence', contacts: live.contacts, suppressedEmails: new Set(),
       }));
       assert.equal((await save()).created, 1);
-      const where = { workspaceId, companyId: employer.id };
-      const candidate = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where }));
+      assert.equal(await local((tx) => tx.canonicalContact.count({ where })), 2);
+      const candidates = await local((tx) => tx.contactAvatar.findMany({ where }));
+      assert.equal(candidates.length, 2);
+      const renewed = candidates.find(row => row.contactId === original.id)!;
+      assert.equal(renewed?.status, 'QUEUED');
+      const candidate = candidates.find(row => row.contactId !== original.id)!;
       assert.equal(candidate.status, 'QUEUED');
       assert.equal(candidate.source, 'exa');
       assert.match(candidate.sourceCipher!, /^enc:v2:/u);
       await save();
-      assert.equal(await local((tx) => tx.contactAvatar.count({ where })), 1);
+      assert.equal(await local((tx) => tx.contactAvatar.count({ where })), 2);
       const id = candidate.contactId;
       // The same contact also has an older, authorized website portrait.
       const page = 'https://example.org/about';
       const fallback = 'https://example.org/avery.jpg';
       await addBinding(page, 'CURRENT', employer.id, [], id);
       assert.equal(await local((tx) => rememberCandidate(tx, workspaceId, employer.id, id, {
-        fullName: live.contacts[0]!.fullName,
+        fullName: fresh.fullName,
         avatarCandidate: { source: 'website', evidence: 'named_image', pageUrl: page, imageUrl: fallback },
       }, new Date(candidate.observedAt.getTime() - 1000))), true);
       const getLinks = () => local((tx) => avatarLinks(tx, admin, [id]));
       const getPhoto = () => controller.get(admin, id, candidate.id);
       const route = { contactId: id, version: candidate.id };
-      assert.equal(await processNext(prisma, workspaceId, async (url) => {
-        assert.equal(url, photo);
-        return bytes;
-      }), 'REVIEW');
+      const oldBytes = await sharp({ create: { width: 160, height: 160, channels: 3, background: '#603025' } }).png().toBuffer();
+      const downloads: string[] = [];
+      const fetchImage = async (url: string) => {
+        downloads.push(url);
+        return url === returningPhoto ? oldBytes : bytes;
+      };
+      assert.equal(await processNext(prisma, workspaceId, fetchImage), 'REVIEW');
+      assert.equal(await processNext(prisma, workspaceId, fetchImage), 'REVIEW');
+      assert.deepEqual(downloads.sort(), [photo, returningPhoto].sort());
+      await assert.rejects(controller.get(admin, original.id, renewed.id), missing);
+      await controller.approve(reviewer, original.id, renewed.id, { confirmed: true });
+      const { makeThumbnail } = await import('../src/contact-avatar/worker');
+      const oldImage = await controller.get(admin, original.id, renewed.id);
+      assert.equal(oldImage.data.contentBase64, (await makeThumbnail(oldBytes)).toString('base64'));
+      await assert.rejects(controller.get(admin, id, renewed.id), missing);
       assert.equal(await processNext(prisma, workspaceId, async () => assert.fail('unnecessary second download')), 'IDLE');
       assert.equal((await getLinks()).size, 0);
       await assert.rejects(getPhoto(), missing);
@@ -964,8 +1002,8 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       // A newer URL that cannot be fetched never displaces the approved image.
       const missingImage = photo.replace('/fixture/', '/missing/');
       assert.equal(await local((tx) => rememberCandidate(tx, workspaceId, employer.id, id, {
-        ...live.contacts[0]!,
-        avatarCandidate: { ...live.contacts[0]!.avatarCandidate!, imageUrl: missingImage },
+        ...fresh,
+        avatarCandidate: { ...fresh.avatarCandidate!, imageUrl: missingImage },
       }, new Date())), true);
       let attempted: string | undefined;
       assert.equal(await processNext(prisma, workspaceId, async (url) => {
@@ -984,6 +1022,20 @@ test('website observation through encrypted avatar approval, scoped read, expiry
         return bytes;
       }), 'REVIEW');
       assert.equal((await getLinks()).size, 0);
+      // A repeat hit with a matching name but a different social profile
+      // cannot borrow the older contact's ID to queue a new photo.
+      const differentProfile = returningProfile + '-other';
+      const repeat = live.contacts.find(c => c.linkedin === returningProfile)!;
+      await local(tx => persistDiscoveredContacts(tx, {
+        workspaceId, company: employer, adapterKey: 'social_presence', suppressedEmails: new Set(),
+        contacts: [{
+          ...repeat, sourcePage: differentProfile, observationRef: differentProfile,
+          externalId: repeat.externalId + '-other', linkedin: differentProfile,
+          avatarCandidate: { ...repeat.avatarCandidate!, pageUrl: differentProfile,
+            imageUrl: returningPhoto.replace('/another-person/', '/different-profile/') },
+        }],
+      }));
+      assert.equal(await local(tx => tx.contactAvatar.count({ where: { ...where, status: 'QUEUED' } })), 0);
       assert.equal(searches, 1);
     });
   } finally {
