@@ -649,8 +649,8 @@
       "registeredOnly": true
     },
     "campaign.plan": {
-      "promptVersion": "prompt-v3",
-      "promptTemplateHash": "3b576db4bfa7e0ea0421670643fc0ca6f79e886c3b589b7d80ebe42afacbee12",
+      "promptVersion": "prompt-v4",
+      "promptTemplateHash": "c05e53206215c0f28755b6df72d651ca8ee1b4dc8ca7ec47116ff56db07dcc4b",
       "promptSources": [
         "apps/api/src/temporal/campaign-planning.activities.ts#generateCampaignPlan",
         "apps/api/src/temporal/campaign-planning.activities.ts#campaignPlanReplanPrompt"
@@ -928,7 +928,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v3",
+      "promptVersion": "prompt-v4",
       "inputDataCategories": [
         "公司资料",
         "个人数据"

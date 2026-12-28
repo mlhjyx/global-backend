@@ -2,7 +2,7 @@ import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { TemporalClient } from '../temporal/temporal.client';
 import { formatTenantWorkflowId } from '../temporal/tenant-workflow-id';
 import { resolveCustomerTaskQueue } from '../temporal/tenant-task-queues';
-import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
+import type { CampaignPlanningWorkflowInput } from '../temporal/campaign-planning.workflow';
 
 export interface CampaignPlanDraftLaunchInput {
   readonly workspaceId: string;
@@ -16,7 +16,7 @@ export interface CampaignPlanDraftLaunchInput {
   readonly maxReplans?: number;
   readonly previousPlan?: unknown;
   readonly replanReason?: { readonly code: 'HUMAN_DECLINE'; readonly detail?: string };
-  readonly executionBudget: ExecutionBudgetBinding;
+  readonly operationAccountKey: string;
 }
 
 /**
@@ -44,8 +44,8 @@ export class CampaignPlanLauncher {
           {
             ...input,
             maxReplans: input.maxReplans ?? 0,
-            executionContractVersion: 2 as const,
-          },
+            executionContractVersion: 3,
+          } satisfies CampaignPlanningWorkflowInput,
         ],
       });
     } catch (error) {

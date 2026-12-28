@@ -53,12 +53,6 @@ if (historical.size) {
 }
 for (const key of Object.keys(classes)) check(seen.has(key), 'unregistered provider ' + key);
 
-function checkAcquisitionContract(path, headers) {
-  if (/^\/api\/v1\/(?:companies|market-candidate-generations|icps|query-plans|discovery-runs|contact-points|canonical-companies)(?:\/|$)/.test(path)) {
-    check(!headers.includes('x-execution-budget-grant'), 'Retired acquisition grant header at ' + path);
-  }
-}
-
 const { paths, components } = json('packages/contracts/openapi/openapi.json');
 const typeDescription = AI_TASKS['company_understanding.extract_claims'].outputSchema.properties.claims.items.properties.type.description;
 check(isDeepStrictEqual(typeDescription.split('|').map(t => t.trim()), WEBSITE_CLAIM_TYPES),
@@ -185,7 +179,7 @@ for (const [path, item] of Object.entries(paths)) {
   for (const [method, op] of Object.entries(item)) {
     if (!methods.has(method)) continue;
     const names = (op.parameters ?? []).filter(p => p.in === 'header').map(p => p.name.toLowerCase());
-    checkAcquisitionContract(path, names);
+    check(!names.includes('x-execution-budget-grant'), 'Retired execution grant header at ' + method + ' ' + path);
     check(names.length === new Set(names).size, 'duplicate header at ' + method + ' ' + path);
   }
 }

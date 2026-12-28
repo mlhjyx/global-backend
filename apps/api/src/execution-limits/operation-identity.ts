@@ -80,7 +80,7 @@ export type WorkspaceOperationRequest =
   | Readonly<{
       operation: 'POST /campaigns/:campaignId/plan-drafts';
       campaignId: string;
-      /** 规划 job 的幂等键：一次 Grant 只能用于一个 job（重触发 = 新 jobId + 新 Grant）。 */
+      /** 规划 job 的幂等键。发起新规划时使用新 jobId。 */
       body: Readonly<{ jobId: string }>;
     }>;
 

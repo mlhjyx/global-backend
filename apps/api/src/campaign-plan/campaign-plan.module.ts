@@ -1,5 +1,4 @@
 import { Module } from '@nestjs/common';
-import { ExecutionBudgetModule } from '../execution-budget/execution-budget.module';
 import { TemporalModule } from '../temporal/temporal.module';
 import { CampaignPlanInternalController } from './campaign-plan-internal.controller';
 import { CampaignPlanLauncher } from './campaign-plan.launcher';
@@ -10,7 +9,7 @@ import { CampaignPlanServiceTokenGuard } from './campaign-plan-service-token.gua
  * 独立模块注册，不改 bff / 既有客户侧模块的依赖面。
  */
 @Module({
-  imports: [ExecutionBudgetModule, TemporalModule],
+  imports: [TemporalModule],
   controllers: [CampaignPlanInternalController],
   providers: [CampaignPlanServiceTokenGuard, CampaignPlanLauncher],
 })
