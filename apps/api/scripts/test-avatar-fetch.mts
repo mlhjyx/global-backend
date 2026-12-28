@@ -1,6 +1,7 @@
 // TSX_TSCONFIG_PATH=apps/api/tsconfig.json node --import tsx --test apps/api/scripts/test-avatar-fetch.mts
 // Real ToolBroker and http.get. Replace transport and robots before loading either tool.
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import type { AvatarFetchContext } from "../src/contact-avatar/fetch";
@@ -95,10 +96,22 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
       },
     });
   await prime(page, "/private/");
-  await prime(image, "/private/");
+  let firstPhoto = true;
   stub("../src/adapters/robots.ts", {
-    async evaluateRobotsAccess() {
+    async evaluateRobotsAccess(url: string, deps: import("../src/adapters/robots").RobotsDependencies) {
       robotChecks++;
+      assert.equal(deps.avatarImage === true, url === image || url === portrait);
+      if (url === image && firstPhoto) {
+        firstPhoto = false;
+        return robots.evaluateRobotsAccess(url, {
+          ...deps,
+          resolve: async (raw) => ({ url: new URL(raw), ip: "192.0.2.1", family: 4, addresses: [] }),
+          request: async (raw, options) => {
+            assert.equal(options?.skipRobots404Body, true);
+            return { finalUrl: raw, status: 404, ok: false, text: "", body: Buffer.alloc(0), headers: { "content-type": "text/html" } };
+          },
+        });
+      }
       return {
         allowed,
         reason: allowed ? "allowed" : "disallow",
@@ -117,6 +130,7 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
       ++bodyReads;
       assert.ok(await deps.authorizeExternalAction!());
       assert.equal(opts.maxRedirects, 0);
+      assert.equal(opts.skipRobots404Body, undefined);
       if (networkError) throw Error(url);
       const isPhoto = url === image || url === portrait;
       const body = Buffer.from(isPhoto ? "private-image-bytes" : html);
@@ -222,7 +236,8 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
   assert.equal(bodyReads, 1);
   assert.equal((await photo()).toString(), "private-image-bytes");
   assert.equal(calls.mock.callCount(), 2);
-  assert.equal(waits, 2);
+  // A missing rules file leaves the separate minimum photo delay in force.
+  assert.equal(waits, 3);
   assert.equal(bodyReads, 2);
   await prime(page, "/team");
   await assert.rejects(website());
@@ -325,6 +340,9 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
   assert.equal(bodyReads, beforeCdnTransport);
   await prime(portrait, "/private/");
   assert.equal((await cdnPhoto()).toString(), "private-image-bytes");
+  status = 404;
+  await assert.rejects(cdnPhoto());
+  status = 200;
   redirect = true;
   await assert.rejects(cdnPhoto());
   redirect = false;
@@ -352,4 +370,112 @@ test("avatar refresh uses one governed http.get per resource, enforces consent a
   );
   assert.equal(ordinary.data.text, html);
   assert.equal(ordinary.provenance?.sourceUrl, page);
+});
+
+test("avatar rules checks distinguish large error pages from restrictions", async (t) => {
+  const { evaluateRobotsAccess, cachedExplicitRobotsPermission, clearRobotsCache } =
+    req("../src/adapters/robots.ts") as typeof import("../src/adapters/robots");
+  const { requestPublicHttp } =
+    req("../src/adapters/guarded-http.ts") as typeof import("../src/adapters/guarded-http");
+  const errorPage = Buffer.from("<html>" + "x".repeat(110_000) + "</html>");
+  let status = 404;
+  let declaredLength = false;
+  let challenge = false;
+  let redirectOnce = false;
+  let wireRequests = 0;
+  const server = createServer((request, response) => {
+    wireRequests++;
+    assert.equal(request.method, "GET");
+    assert.equal(request.url, "/robots.txt");
+    if (redirectOnce) {
+      redirectOnce = false;
+      response.writeHead(302, { location: "https://media.licdn.com/robots.txt" });
+      response.end();
+      return;
+    }
+    const body = status === 200
+      ? Buffer.from("#".repeat(110_000) + "\nUser-agent: *\nDisallow: /dms/image/\n")
+      : errorPage;
+    response.writeHead(status, {
+      "content-type": status === 200 ? "text/plain" : "text/html",
+      ...(declaredLength ? { "content-length": body.length } : { "transfer-encoding": "chunked" }),
+      ...(challenge ? { "cf-mitigated": "challenge" } : {}),
+    });
+    response.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    clearRobotsCache();
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const boundAddress = { ip: "127.0.0.1", family: 4 as const, addresses: [{ address: "127.0.0.1", family: 4 as const }] };
+  const resolve = async (raw: string) => ({ ...boundAddress, url: new URL(raw) });
+  const request: typeof requestPublicHttp = async (raw, options, dependencies) => {
+    assert.equal(new URL(raw).pathname, "/robots.txt");
+    assert.equal(options?.maxBytes, 100_000);
+    const response = await requestPublicHttp(raw, options, {
+      ...dependencies,
+      resolver: async (url) => ({
+        ...boundAddress,
+        url: new URL(new URL(url).pathname, `http://127.0.0.1:${address.port}`),
+      }),
+    });
+    if (response.status === 404) assert.equal(response.body.length, 0);
+    return { ...response, finalUrl: raw };
+  };
+  const check = (avatarImage: boolean) =>
+    evaluateRobotsAccess(image, { resolve, request, avatarImage });
+
+  for (const length of [false, true]) {
+    await t.test(length ? "declared length and separate cache" : "streamed body and separate cache", async () => {
+      declaredLength = length;
+      clearRobotsCache();
+      const previous = wireRequests;
+      const ordinary = await check(false);
+      assert.equal(ordinary.allowed, false);
+      assert.equal(ordinary.egressCode, "response_too_large");
+      const avatar = await check(true);
+      assert.equal(avatar.allowed, true);
+      assert.equal(avatar.robotsBasis, "404_absent");
+      assert.equal(wireRequests, previous + 2);
+      assert.equal(cachedExplicitRobotsPermission(new URL(image), true), true);
+      assert.equal(cachedExplicitRobotsPermission(new URL(image)), false);
+      assert.equal((await check(true)).allowed, true);
+      assert.equal((await check(false)).allowed, false);
+      assert.equal(wireRequests, previous + 2);
+      clearRobotsCache(new URL(image).origin);
+      assert.equal(cachedExplicitRobotsPermission(new URL(image), true), false);
+    });
+  }
+  await t.test("a redirect cannot opt the next hop into a header-only read", async () => {
+    clearRobotsCache();
+    redirectOnce = true;
+    const previous = wireRequests;
+    const decision = await check(true);
+    assert.equal(wireRequests, previous + 2);
+    assert.equal(decision.egressCode, "response_too_large");
+    assert.equal(cachedExplicitRobotsPermission(new URL(image), true), false);
+  });
+  for (const testCase of [
+    { label: "404 with explicit challenge", status: 404, challenge: true },
+    { label: "403 response", status: 403, challenge: false },
+    { label: "rate limit", status: 429, challenge: false },
+    { label: "upstream error", status: 503, challenge: false },
+    { label: "oversized 200 response", status: 200, challenge: false },
+  ]) {
+    await t.test(testCase.label, async () => {
+      clearRobotsCache();
+      status = testCase.status;
+      challenge = testCase.challenge;
+      declaredLength = true;
+      const decision = await check(true);
+      assert.equal(decision.allowed, false);
+      if (challenge) assert.equal(decision.reason, "http_denied");
+      else assert.equal(decision.egressCode, "response_too_large");
+      assert.equal(cachedExplicitRobotsPermission(new URL(image), true), false);
+    });
+  }
 });

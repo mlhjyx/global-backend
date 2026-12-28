@@ -391,6 +391,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
         const decision = await evaluateRobotsAccess(url, {
+          ...(avatar?.image ? { avatarImage: true } : {}),
           resolve,
           scope: !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId && ctx.publicHttpScope.purpose === ctx.taskContractId ? ctx.publicHttpScope : undefined,
           reserveDelay: ctx.reserveRobotsDelay,
@@ -421,7 +422,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           if ((decision.crawlDelayMs ?? 0) < avatar.delayMs) {
             await ctx.reserveRobotsDelay!(url, avatar.delayMs, Date.now());
           }
-          if ((await ctx.crawlRateLimitFence!.check(url)).active || !cachedExplicitRobotsPermission(new URL(url))) {
+          if ((await ctx.crawlRateLimitFence!.check(url)).active || !cachedExplicitRobotsPermission(new URL(url), avatar.image)) {
             throw Error('AVATAR_DENIED');
           }
         }

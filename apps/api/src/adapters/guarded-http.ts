@@ -94,6 +94,8 @@ export interface PublicHttpRequestOptions {
    * instead of throwing `response_too_large`, closing the socket without pooling.
    */
   truncateBodyAtMaxBytes?: boolean;
+  /** Only the first GET /robots.txt may discard a 404 HTML error page. */
+  skipRobots404Body?: boolean;
   /**
    * 强制使用独立短连接（`agent: false`），禁止复用任何 keep-alive 连接池 socket
    * （供第二档浏览器身份请求与刚发过 GlobalBot 请求的连接物理隔离）。
@@ -485,6 +487,15 @@ function executePinnedHttpOnce(
           if (!response.destroyed) response.destroy();
           return;
         }
+        // The robots classifier uses status and headers alone for a 404. Never
+        // pool a connection with an unread response, or truncate actual rules.
+        if (options.skipRobots404Body && response.statusCode === 404 &&
+            response.headers['content-type']?.split(';')[0]?.trim().toLowerCase() === 'text/html' &&
+            response.headers['retry-after'] === undefined && response.headers['www-authenticate'] === undefined &&
+            response.headers['content-encoding'] === undefined) {
+          finishResolve({ status: 404, headers: normalizeHeaders(response.headers), body: Buffer.alloc(0), text: '' }, false);
+          return;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         let truncated = false;
@@ -784,6 +795,8 @@ export async function requestPublicHttp(
       if (remaining <= 0) throw new Error('public_http_timeout');
       return observeAcquisitionCall('fetch', 'guarded_http', () => execute(target, {
         ...effective,
+        skipRobots404Body: options.skipRobots404Body === true && method === 'GET' && hop === 0 &&
+          target.url.pathname === '/robots.txt' && !target.url.search,
         timeoutMs: remaining,
         scope,
         onTiming: dependencies.onTiming ? t => dependencies.onTiming!({ ...t, dnsMs }) : undefined,
