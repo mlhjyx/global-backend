@@ -22,7 +22,7 @@ import {
   type DiscoveryRunStage,
 } from './discovery.run-failure';
 import { decodeCustomerCommand } from './customer-command';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import type { DiscoveryQueryReceipt } from '../discovery/discovery-query-receipt';
 import { DISCOVERY_QUERY_RECEIPT_MODE as QUERY_RECEIPT_MODE } from '../discovery/discovery-query-receipt-contract';
 import {

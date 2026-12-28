@@ -1,5 +1,5 @@
 import type { ModelResult } from '../model-gateway/types';
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 import {
   parseGenericOperationProjection,
   projectGenericOperationResult,

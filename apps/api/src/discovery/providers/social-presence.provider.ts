@@ -20,7 +20,7 @@ import {
 } from '../execution-envelope';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { normalizePersonName } from '../person-name';
 import { cleanEmail, cleanPhone } from '../../acquisition/clean';
 import {

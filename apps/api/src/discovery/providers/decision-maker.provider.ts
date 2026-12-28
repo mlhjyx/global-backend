@@ -91,7 +91,7 @@ import {
   MAX_DECISION_MAKER_PAGES,
 } from '../execution-envelope';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import {
   peoplePageText,
   fixedPathsForCompany,

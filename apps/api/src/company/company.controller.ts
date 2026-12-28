@@ -1,4 +1,4 @@
-import { asExecutionBudgetHttpBoundary as mapExecutionErrors } from '../execution-budget/execution-budget-grant.decorator';
+import { asExecutionHttpBoundary as mapExecutionErrors } from '../execution-limits/execution-http-boundary';
 import {
   Body,
   Controller,

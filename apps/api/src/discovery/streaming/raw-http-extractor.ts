@@ -19,7 +19,7 @@ import { PublicHttpScope } from '../../adapters/public-http-pool';
 import { sitemapEvidenceUrl } from '../../adapters/sitemap-navigation';
 import { cachedSitemaps } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../../execution-limits/crawl-rate-limit-fence';
 import { isCrawlBrowserIdentityFallbackEnabled } from '../../execution-limits/crawl-tier2-store';
 import { RateLimitStoreUnavailableError } from '../../execution-limits/redis-rate-limit-store';

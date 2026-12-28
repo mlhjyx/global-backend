@@ -21,7 +21,7 @@ import {
 } from './channel-config';
 import type { PrismaClient } from '@prisma/client';
 import { Inject, Optional as OptionalDep } from '@nestjs/common';
-import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from '../execution-budget/execution-budget-platform-writer.database';
+import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from '../prisma/platform-writer.database';
 import { projectApprovedChannelGreenFacts, requireChannelPlatformWriter } from './channel-platform-writer';
 import {
   CHANNEL_MANIFEST_VERSION,

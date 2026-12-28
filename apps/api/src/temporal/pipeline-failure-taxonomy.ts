@@ -76,7 +76,7 @@ function stringProperty(value: object, key: string, inherited = false): string |
 }
 
 /**
- * 控制面 token 规则：与 `execution-budget/execution-control-error.ts` 的 `controlToken`
+ * 控制面 token 规则：与 `execution-limits/execution-control-error.ts` 的 `controlToken`
  * 同一集合（该文件是共享分类器，不能改；本文件在 workflow 侧按 token 复刻并以单测
  * 锁定两者一致）。命中返回原 token 供细分类，未命中返回 undefined。
  */

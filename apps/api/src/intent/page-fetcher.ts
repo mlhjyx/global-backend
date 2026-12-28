@@ -5,7 +5,7 @@ import type { ToolContext } from '../tools/tool-contract';
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 
 /**

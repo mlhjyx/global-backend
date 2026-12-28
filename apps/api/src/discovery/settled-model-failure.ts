@@ -1,4 +1,4 @@
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import {
   ProviderTransportError,
   isRecoverableModelFailure,

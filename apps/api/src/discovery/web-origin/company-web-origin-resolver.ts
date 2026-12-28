@@ -40,7 +40,7 @@ import {
 } from '../../adapters/same-site-redirect';
 import { assessStaticPage } from '../../adapters/static-page-evidence';
 import { resolvePublicHttpUrl, type PublicUrlResolver } from '../../adapters/url-guard';
-import { ExecutionControlError } from '../../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../../execution-limits/execution-control-error';
 import {
   computeCrawlRateLimitBackoff,
   CrawlRateLimitDeferredError,

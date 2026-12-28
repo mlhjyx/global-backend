@@ -6,7 +6,7 @@ import { BudgetExceededError } from '../tools/budget-store';
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import { classifyPageKind, extractPageSignals, diffPageSignals, PageKind, PageSignals } from './page-signals';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';

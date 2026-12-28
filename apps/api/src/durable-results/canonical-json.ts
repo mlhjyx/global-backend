@@ -1,4 +1,4 @@
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value === 'boolean' || typeof value === 'number') {

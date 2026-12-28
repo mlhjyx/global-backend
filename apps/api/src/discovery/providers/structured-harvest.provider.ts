@@ -16,7 +16,7 @@ import type { CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import { isAllowedByRobots } from '../../adapters/robots';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { extractJsonLd } from './digital-footprint.provider';
 import {
   detectAtsBoard,

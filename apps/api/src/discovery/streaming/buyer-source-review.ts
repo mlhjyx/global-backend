@@ -1,4 +1,4 @@
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { STREAMING_L1_BUYER_REVIEW_MS } from '../../execution-limits/streaming-l1-limits';
 import { TenantConcurrencySemaphore, TenantConcurrencyTimeoutError } from '../../runtime/tenant-concurrency-semaphore';
 import type { BuyerSourceEvidence, BuyerSourceStepTiming } from './buyer-qualification';

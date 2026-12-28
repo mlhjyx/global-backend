@@ -1,7 +1,7 @@
 import { resolveCrossChannelFallbackModels } from '../../model-gateway/model-fallback';
 import { createHash } from 'node:crypto';
 import { getTask } from '../../ai-tasks/task-registry';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { ProviderHttpError, isRecoverableModelFailure } from '../../model-gateway/providers/provider-output-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import type { AiContext } from '../../model-gateway/types';

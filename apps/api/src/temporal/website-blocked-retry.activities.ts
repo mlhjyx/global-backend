@@ -4,7 +4,7 @@ import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { isCrawlRateLimitDeferredError } from '../execution-limits/crawl-rate-limit-fence';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { websiteRetryStopped } from '../discovery/employee-run-protection';

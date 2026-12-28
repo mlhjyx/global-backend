@@ -9,7 +9,7 @@ import type { DurableExecutionReceipt } from '../../durable-results/durable-exec
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../../execution-budget/execution-control-error';
+} from '../../execution-limits/execution-control-error';
 
 /**
  * ToolBroker 的最小面（供本 verifier 依赖 + 测试注入假实现）。SMTP 原始出网**只能**经此闸门：

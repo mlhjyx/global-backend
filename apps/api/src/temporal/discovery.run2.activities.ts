@@ -61,7 +61,7 @@ import {
   type QuickVerdict,
 } from '../discovery/run2/quick-scan';
 import { appendRunEvent, type RunEventInput } from '../discovery/run2/run-events';
-import { ExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError } from '../execution-limits/execution-control-error';
 import { BudgetExceededError, BudgetOperationReplayError } from '../tools/budget-store';
 
 export interface Run2ActivityInput extends Partial<CustomerCommand> {

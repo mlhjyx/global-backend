@@ -44,7 +44,7 @@ import { readCompanyWebOrigins } from '../discovery/web-origin';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import { ExternalActionDeniedError } from '../model-gateway/providers/provider-output-error';
 import type { RuntimeTelemetry } from '../model-runtime/types';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { artifactSubjectSkipReason } from '../tools/artifact-subject-denial';
 import { BudgetExceededError } from '../tools/budget-store';
 import type { ExecutionBroker, ToolContext, ToolResult } from '../tools/tool-contract';

@@ -17,7 +17,7 @@ import { assertPiiKeyConfigured } from "../compliance/pii-crypto";
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from "../execution-budget/execution-control-error";
+} from "../execution-limits/execution-control-error";
 import { HunterProvider } from "../enrichment/finders/hunter.provider";
 import { ProspeoProvider } from "../enrichment/finders/prospeo.provider";
 import {

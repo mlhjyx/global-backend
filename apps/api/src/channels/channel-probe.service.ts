@@ -9,7 +9,7 @@ import {
 } from '@nestjs/common';
 import type { PrismaClient } from '@prisma/client';
 import type { ChannelManifestDocument } from '@global/contracts';
-import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from '../execution-budget/execution-budget-platform-writer.database';
+import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from '../prisma/platform-writer.database';
 import { PrismaService } from '../prisma/prisma.service';
 import { requireChannelPlatformWriter } from './channel-platform-writer';
 import { RequestContext } from '../auth/request-context';

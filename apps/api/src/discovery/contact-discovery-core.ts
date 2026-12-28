@@ -89,7 +89,7 @@ import { isSyntheticDiscoveryProvenance } from './evidence-license';
 import { assertActiveDiscoveryContext } from '../temporal/customer-command.repository';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { assertBoundedPrintable, isScopeUuid } from '../execution-limits/task-call-scope';
-import { ExecutionControlError, isExecutionControlError } from '../execution-budget/execution-control-error';
+import { ExecutionControlError, isExecutionControlError } from '../execution-limits/execution-control-error';
 import {
   createCompanyPersonContactModelBudget,
   createRunPersonContactModelBudget,

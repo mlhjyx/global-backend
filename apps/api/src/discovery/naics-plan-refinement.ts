@@ -6,7 +6,7 @@ import {
   isNaicsReferenceCode,
   naicsReferenceAncestors,
 } from '../ai-tasks/taxonomy-naics-refine';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { readFrozenProductScope } from '../icp/product-selection-scope';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import { ModelDurableResultProjectionError } from '../model-gateway/router-model-gateway';

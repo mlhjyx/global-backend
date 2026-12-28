@@ -16,7 +16,7 @@ import {
   type WebOriginToolContext,
 } from "../discovery/web-origin";
 import { createHash } from "node:crypto";
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
+import { ExecutionControlError } from "../execution-limits/execution-control-error";
 import { CATALOG_RESULT_PROJECTION_SCHEMAS } from "../durable-results/catalog-result-projections";
 import { SOURCE_RESULT_PROJECTION_SCHEMAS } from "../durable-results/source-result-projections";
 import { assertToolExternalActionAuthorized, Tool, ToolContext } from "./tool-contract";

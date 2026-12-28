@@ -25,7 +25,7 @@ import { channelMismatch, channelWeak, reconcileBuyerReview, hasOwnBrandSignal, 
   supportsIndependentTargetSale, supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
 import { installationChannelEnabled } from '../buyer-segments';
 import { getTask } from '../../ai-tasks/task-registry';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
   withUntrustedWebContentGuard,

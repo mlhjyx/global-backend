@@ -14,7 +14,7 @@ import {
   shouldExtractOfferingsForWebsitePage,
   type SellerWebsiteLink,
 } from '../adapters/site-links';
-import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
 import { websiteDraftQuotes, type WebsiteProgressPage } from '../company/understanding-website-draft';
 import type { CrawledPage, DeferredHomepage, UnderstandingActivities } from './understanding.activities';
 import type { UnderstandingStage } from './understanding.run-failure';

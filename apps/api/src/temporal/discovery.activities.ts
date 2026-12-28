@@ -109,7 +109,7 @@ import type { DiscoveryExecutionContext } from '../execution-limits/discovery-ex
 import {
   ExecutionControlError,
   isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+} from '../execution-limits/execution-control-error';
 import {
   applyDomainAckConsumerTransaction,
   applyDomainAckConsumerTransactions,

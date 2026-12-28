@@ -11,7 +11,7 @@ import {
   ProviderContactRecord,
 } from '../provider-contract';
 import { pickBestByName } from '../name-match';
-import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { MAX_CONTACTS_PER_DISCOVERY_ADAPTER } from '../execution-envelope';
 
 const CH_FIND_BASE = 'https://find-and-update.company-information.service.gov.uk/company/';

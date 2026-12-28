@@ -16,7 +16,7 @@ import {
   BudgetOperationReplayError,
   BudgetUnsettledOperationsError,
 } from '../tools/budget-store';
-import { ExecutionBudgetGrantError } from '../execution-budget/execution-budget-authority.types';
+import { ExecutionBudgetGrantError } from './execution-budget-grant-error';
 import { ExecutionControlError } from './execution-control-error';
 import { ToolDurableResultProjectionError } from '../tools/tool-broker';
 import { ModelDurableResultProjectionError } from '../model-gateway/router-model-gateway';
