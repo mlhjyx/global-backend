@@ -76,7 +76,7 @@ const employeeScope = 'customer:scoped:read';
 const employeePaths = {
   [employeeRoot]: ['list', 'query', 'detail', 'legacy-handoff'],
   [employeeRoot + '/{leadId}/delivery']: ['delivery', 'delivery', 'company-check'],
-  [employeeRoot + '/{leadId}/contacts']: ['contacts', 'candidates', 'verify'],
+  [employeeRoot + '/{leadId}/contacts']: ['contacts', 'candidates', 'verify', 'avatars', 'avatar'],
 };
 function checkEmployeeLeadContract(selected) {
   const guard = (ok, label) => check(ok, 'employee lead contract: ' + label);
@@ -101,7 +101,11 @@ function checkEmployeeLeadContract(selected) {
   const companyChannels = array(closed({ kind: choices('email', 'contact_form'), value: text }));
   const people = closed({ contacts: array(closed({ contactId: id, contactPointId: id, name: nullable,
     nameDerivedPendingReview: flag, email: { ...text, format: 'email' } })) });
+  const avatarPoint = { contactId: id, contactPointId: id, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },
+    email: { ...text, format: 'email' }, avatarVersion: id };
   const data = {
+    avatars: closed({ contacts: array(closed(avatarPoint)) }),
+    avatar: closed({ contacts: { ...array(closed({ ...avatarPoint, contentBase64: { type: 'string', maxLength: 86000 } })), minItems: 1, maxItems: 1 } }),
     query: closed({ items: array(closed(summary)), totalLeads: count, totalBuyers: count, byQueue,
       nextAfterLeadId: { ...id, nullable: true } }),
     detail: closed({ ...summary, deliveries: array(closed({ qualifiedLeadId: id, deliveredAt: instant, validUntil: expiry })) }, 'deliveries'),
@@ -114,6 +118,7 @@ function checkEmployeeLeadContract(selected) {
   const delivery = { ...lead, deliveryId: id, qualifiedLeadId: id, qualificationEventId: id,
     contactRevision: { ...version, nullable: true }, contactSetDigest: hex };
   const target = { detail: lead, 'legacy-handoff': lead, delivery, 'company-check': delivery, candidates: delivery,
+    avatars: delivery, avatar: { ...delivery, contactId: id, contactPointId: id, avatarVersion: id },
     verify: { ...delivery, contactId: id, contactPointId: id } };
   const errors = { 400: ['VALIDATION_ERROR'], 401: ['TOKEN_MISSING', 'TOKEN_INVALID', 'AUTH_REQUIRED'],
     403: ['TOKEN_SCOPE_INVALID', 'WORKSPACE_NOT_ADMITTED', 'SCOPE_REQUIRED', 'CUSTOMER_ACTION_DENIED'],
@@ -138,7 +143,8 @@ function checkEmployeeLeadContract(selected) {
     same(success.headers, { 'Cache-Control': { schema: choices('private, no-store') } }, path + ' cache policy');
     same(success.content, jsonContent({ oneOf: actions.map(action => {
       const legacy = ['legacy-handoff', 'company-check', 'verify'].includes(action);
-      const purpose = action === 'candidates' ? choices('employee.customer', 'legacy.assigned-draft')
+      const purpose = action === 'avatars' || action === 'avatar' ? choices('employee.customer', 'legacy.assigned-avatar')
+      : action === 'candidates' ? choices('employee.customer', 'legacy.assigned-draft')
         : choices(legacy ? 'legacy.assigned-draft' : 'employee.customer');
       const meta = closed({ requestId: id, requestDigest: hex, workspaceId: id, membershipId: id,
         authorityRef: hex, scopeVersion: hex, action: choices(action), purpose, fieldProfile: choices(action),

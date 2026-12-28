@@ -12,7 +12,7 @@ export const EMPLOYEE_LEAD_QUEUES = ['recommended', 'needs_review', 'rejected', 
 const operations = {
   list: ['query', 'detail', 'legacy-handoff'],
   delivery: ['delivery', 'company-check'],
-  contacts: ['candidates', 'verify'],
+  contacts: ['candidates', 'verify', 'avatars', 'avatar'],
 } as const;
 type Route = keyof typeof operations;
 export type EmployeeLeadAction = (typeof operations)[Route][number];
@@ -41,6 +41,7 @@ export interface EmployeeLeadTarget {
   contactSetDigest?: string;
   contactId?: string;
   contactPointId?: string;
+  avatarVersion?: string;
 }
 
 export interface EmployeeLeadClaim {
@@ -51,7 +52,7 @@ export interface EmployeeLeadClaim {
   sessionRef: string;
   authorityRef: string;
   action: EmployeeLeadAction;
-  purpose: 'employee.customer' | 'legacy.assigned-draft';
+  purpose: 'employee.customer' | 'legacy.assigned-draft' | 'legacy.assigned-avatar';
   fieldProfile: EmployeeLeadAction;
   requestId: string;
   issuedAt: number;
@@ -171,15 +172,17 @@ function validTarget(action: string, t: unknown): boolean {
     return false;
   }
   if (action === 'detail' || action === 'legacy-handoff') return employeeLeadKeys(t, TARGET_KEYS);
-  if (!employeeLeadKeys(t, action === 'verify' ? VERIFY_KEYS : DELIVERY_KEYS) ||
+  const keys = action === 'avatar' ? [...VERIFY_KEYS, 'avatarVersion'] : action === 'verify' ? VERIFY_KEYS : DELIVERY_KEYS;
+  if (!employeeLeadKeys(t, keys) ||
       !employeeLeadUuid(t.deliveryId) || !employeeLeadUuid(t.qualifiedLeadId) ||
       !employeeLeadUuid(t.qualificationEventId) || !employeeLeadHex(t.contactSetDigest) ||
       (t.contactRevision !== null && !employeeLeadVersion(t.contactRevision))) return false;
-  if (action === 'verify') {
+  if (action === 'avatar' && !employeeLeadUuid(t.avatarVersion)) return false;
+  if (action === 'verify' || action === 'avatar') {
     return employeeLeadUuid(t.contactId) && employeeLeadUuid(t.contactPointId) &&
       t.contactSetDigest === employeeLeadDigest([t.contactId]);
   }
-  return action === 'candidates' || t.contactSetDigest === employeeLeadDigest([]);
+  return action === 'candidates' || action === 'avatars' || t.contactSetDigest === employeeLeadDigest([]);
 }
 
 function validClaim(c: unknown, iat: number): c is EmployeeLeadClaim {
@@ -189,7 +192,10 @@ function validClaim(c: unknown, iat: number): c is EmployeeLeadClaim {
       !employeeLeadUuid(c.requestId) || c.issuedAt !== iat || !employeeLeadHex(c.requestDigest) ||
       typeof c.action !== 'string' || c.fieldProfile !== c.action) return false;
   if (c.purpose === 'employee.customer') {
-    if (!employeeLeadUuid(c.enterpriseId) || !['query', 'detail', 'delivery', 'candidates'].includes(c.action)) return false;
+    if (!employeeLeadUuid(c.enterpriseId) || !['query', 'detail', 'delivery', 'candidates', 'avatars', 'avatar'].includes(c.action)) return false;
+  } else if (c.purpose === 'legacy.assigned-avatar') {
+    if ((c.enterpriseId !== null && !employeeLeadUuid(c.enterpriseId)) ||
+        !['avatars', 'avatar'].includes(c.action)) return false;
   } else if (c.purpose !== 'legacy.assigned-draft' ||
       (c.enterpriseId !== null && !employeeLeadUuid(c.enterpriseId)) ||
       !['legacy-handoff', 'company-check', 'candidates', 'verify'].includes(c.action)) return false;

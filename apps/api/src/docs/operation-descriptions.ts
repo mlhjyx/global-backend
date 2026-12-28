@@ -262,7 +262,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/employee-leads/{leadId}/delivery':
     '限 saas-customer-reader 和 customer:scoped:read。核对员工责任、指定交付、原事件及当前合规状态。delivery 只返回公司摘要、合规公司渠道和可公开的岗位。company-check 仅复核原公司渠道。对象不可见返回 404，无法核实时拒绝读取。',
   'GET /api/v1/employee-leads/{leadId}/contacts':
-    '限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。',
+    '限 saas-customer-reader 和 customer:scoped:read。candidates 只读本次交付已获准的联系人。verify 只核原跟进已选定的一人和一个邮箱点。avatars 仅列已交付、姓名确定且有图的联系人。avatar 仅返回签名指定的联系人、邮箱点和照片版本。旧版草稿授权不能读取头像。无合格点可返回空数组。待复核姓名返回 null。权限回查或个人数据审计不可用时返回 503。',
   'GET /api/v1/lead-candidates':
     '机器候选只读视图（候选 ≠ 线索，不复制表）：候选行就是 qualify 产出的 lead，语义由 queue/fit_verdict/scored_at 与 score_detail.candidateBatchRef 组装。?runId=<qualify 工作流 run id> 只看该 run 的全部批次（批次引用前缀 qualify:<runId>:）；?icpId=/?queue= 收窄；按 scored_at 倒序、id 升序游标分页（limit 默认 50、上限 200）。runId 仅接受 [A-Za-z0-9-]{1,64}，否则 400。',
   'GET /api/v1/icps/{icpId}/lead-queues':

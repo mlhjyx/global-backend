@@ -67,12 +67,12 @@ function validRow(row: unknown, claim: EmployeeLeadClaim, deadline: number): row
   if (!validDelivery(row, deadline) || row.deliveryId !== target.deliveryId ||
       row.qualifiedLeadId !== target.qualifiedLeadId || row.qualificationEventId !== target.qualificationEventId ||
       row.contactRevision !== target.contactRevision) return false;
-  if (action === 'candidates') {
+  if (action === 'candidates' || action === 'avatars') {
     const ids = row.contactIds;
     return employeeLeadKeys(row, CANDIDATE_KEYS) && Array.isArray(ids) && ids.every(employeeLeadUuid) &&
       new Set(ids).size === ids.length && employeeLeadDigest([...ids].sort()) === target.contactSetDigest;
   }
-  if (action === 'verify') {
+  if (action === 'verify' || action === 'avatar') {
     return employeeLeadKeys(row, POINT_KEYS) && row.contactId === target.contactId &&
       row.contactPointId === target.contactPointId;
   }

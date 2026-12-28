@@ -51,7 +51,11 @@ SaaS 在返回前再次核实原审批。下载的二进制响应头仅供服务
 | --- | --- |
 | `GET /employee-leads` | `query` 先过滤可见资源，再检索、统计线索和去重买方、按队列计数和分页。`detail` 只给单条摘要，有资料权才附可见交付引用。`legacy-handoff` 只给原跟进摘要和公司渠道、抑制及制裁判断。 |
 | `GET /employee-leads/{leadId}/delivery` | `delivery` 限本人获准的单份交付，给公司信息、合规的公司邮箱或联系表单及去重后的公开职务。`company-check` 只复核公司渠道，不取个人候选。 |
-| `GET /employee-leads/{leadId}/contacts` | `candidates` 限同一交付逐人获准的候选。`verify` 只复核原跟进绑定的一人和一个邮箱点。待核姓名为 null。SaaS 保留内部待核判断，对员工只返回人员编号、点编号、姓名和邮箱。 |
+| `GET /employee-leads/{leadId}/contacts` | `candidates` 限同一交付逐人获准的候选。`verify` 只复核原跟进绑定的一人和一个邮箱点。待核姓名为 null。SaaS 保留内部待核判断，对员工只返回人员编号、点编号、姓名和邮箱。另有独立的头像动作，见下文。 |
+
+员工头像使用同一联系人路由上的独立签名动作。仅在 API 和 SaaS 都开启 `CONTACT_AVATAR_ENABLED` 且 `CONTACT_AVATAR_EMPLOYEE_WORKSPACES` 明确列出该工作空间时启用。企业员工沿用 `employee.customer` 及本人客户、交付、个人联系人读取授权。旧工作台获分配成员使用专用 `legacy.assigned-avatar`。两种场景都要求本人当前负责、会话在职、联系人在有效交付中，客户共享与草稿权限均不能代替。空白或未审核姓名、无个人有效邮箱点、无合规授权或已禁联时不显示。
+
+`avatars` 绑定同次交付的联系人集合，只投影已审核且仍有效的照片版本。`avatar` 只读签名中的 `contactId`、`contactPointId` 和 `avatarVersion`，每次读取均重新确认归属与本地限制。引擎向 SaaS 返回的邮箱仅供检查同意与禁联，不透传到浏览器。员工页面使用 `/api/employees/customers/{leadId}/contact-avatars` 返回的同源私有图片地址，图片请求不携带令牌参数。转交、停权、授权或版本失效后，旧地址不再提供图片。已显示内容在页面下次重新核权时清除。停用时先关闭 SaaS 员工入口，再关闭引擎授权，不改变管理员标错权限。
 
 引擎用 `404 EMPLOYEE_LEAD_NOT_FOUND` 统一表示对象缺失或不可见，SaaS 对员工返回 `404 NOT_FOUND`。旧版引擎没有该路由时会给出通用 404，进入依赖不可用分支，返回 503。旧核验仅在确认业务拒绝时返回原有否定结果，缺路由不得把客户当作不存在。
 
@@ -142,7 +146,7 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 ## 联系人真人头像（默认关闭）
 
-企业联系人、线索详情与手动发现联系人共用可空的 `avatarUrl`。它是 SaaS 同源相对路径 `/api/contact-avatars/{contactId}/{version}`。浏览器带同源会话读取 WebP，不能拼接引擎域名、缓存图片或展示供应商链接。无图、权限不足、身份不明、读取失败时显示姓名缩写。图片仅用于识别，不影响外联权限。现阶段只开放给具备联系人读取权限的工作空间管理员。
+企业联系人、线索详情与手动发现联系人共用可空的 `avatarUrl`。它是 SaaS 同源相对路径 `/api/contact-avatars/{contactId}/{version}`。浏览器带同源会话读取 WebP，不能拼接引擎域名、缓存图片或展示供应商链接。无图、权限不足、身份不明、读取失败时显示姓名缩写。图片仅用于识别，不影响外联权限。此路径只开放给具备联系人读取权限的工作空间管理员。销售人员使用上文单独的员工头像入口。
 
 引擎内部 `GET /api/v1/contact-avatars/{contactId}/{version}` 返回 `data.contentBase64`。管理员需要 `acquisition:read` 和 `contact-discovery:read`。同一前缀下，`GET company/{companyId}/candidates` 与版本的 `GET preview` 还要求 `compliance:manage`。核对姓名、任职公司、来源使用权和图片确为本人后，调用版本的 `POST approve` 并传 `{"confirmed":true}`。未确认的一律不发布。写操作另需 `acquisition:write`。管理员在页面标错后，版本的 `POST reject` 删除对应图片和来源密文，原链接失效，保留期内按联系人阻止同图重新出现。
 
