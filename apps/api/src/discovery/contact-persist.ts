@@ -1440,11 +1440,12 @@ export async function persistDiscoveredContacts(
       if (!profile || !name || normalizedLinkedinForIdentity(c.linkedin) !== profile) return;
       const claimants = people.filter(person =>
         similarNames(person.fullName, c.fullName) ||
+        person.contactPoints.some(p => p.type === 'linkedin' && normalizedLinkedinForIdentity(p.value) === profile) ||
         channels.some(channel => carriesChannel(person, channel)));
       const [owner] = claimants;
       if (!owner || claimants.length !== 1 || normalizePersonName(owner.fullName) !== name) return;
       const links = owner.contactPoints.filter(point => point.type === 'linkedin');
-      if (links.length === 1 && normalizedLinkedinForIdentity(links[0]!.value) === profile) return owner.id;
+      if (links.length && links.every(p => normalizedLinkedinForIdentity(p.value) === profile)) return owner.id;
     })();
     // New point evidence is written after upsert. Collect only after the
     // channel-specific permission is visible in this transaction.

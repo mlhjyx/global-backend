@@ -871,7 +871,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
     await local((tx) => tx.canonicalContact.delete({ where: { id: contactId } }));
     assert.equal((await rows()).length, 0);
     assert.equal(await fixture.sql('SELECT count(*) FROM contact_avatar'), '0');
-    await t.test('one Exa discovery attaches photos to new and returning contacts without another search', async () => {
+    await t.test('one Exa discovery attaches photos to new and returning contacts without another search', async exaTest => {
       const { exaSearch } = await import('../src/adapters/search-providers');
       const { createSocialExaPeopleTool } = await import('../src/tools/search-provider-tools');
       const { ToolRegistry } = await import('../src/tools/tool-registry');
@@ -886,19 +886,6 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       const returningProfile = 'https://www.linkedin.com/in/renee-silva-fixture';
       const returningPhoto = photo.replace('/fixture/', '/another-person/');
       const where = { workspaceId, companyId: employer.id };
-      // This contact predates avatar collection. An ordinary run must reuse the
-      // original ID, even if the LinkedIn observation was already recorded.
-      const returning = {
-        fullName: 'Renee Silva', title: 'Sales Director', personalData: true,
-        externalId: 'www.linkedin.com/in/renee-silva-fixture',
-        linkedin: returningProfile, sourcePage: returningProfile, observationRef: returningProfile,
-        license: 'public-index', acquisitionMethod: 'social_xray' as const,
-      };
-      await local((tx) => persistDiscoveredContacts(tx, {
-        workspaceId, company: employer, adapterKey: 'social_presence', contacts: [returning], suppressedEmails: new Set(),
-      }));
-      const original = await local((tx) => tx.canonicalContact.findFirstOrThrow({ where, select: { id: true } }));
-      assert.equal(await local((tx) => tx.contactAvatar.count({ where })), 0);
       const registry = new ToolRegistry();
       let searches = 0;
       registry.register(createSocialExaPeopleTool({
@@ -916,7 +903,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
               url: returningProfile, image: returningPhoto,
               title: 'Renee Silva - Sales Director - Example Robotics',
               highlights: ['Sales Director at Example Robotics'],
-              entities: [{ type: 'person', properties: { name: returning.fullName } }],
+              entities: [{ type: 'person', properties: { name: 'Renee Silva' } }],
             }] });
           },
         }),
@@ -942,6 +929,81 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       assert.equal(fresh?.avatarCandidate?.imageUrl, photo);
       assert.equal(live.contacts.find(c => c.linkedin === returningProfile)?.avatarCandidate?.imageUrl, returningPhoto);
       assert.doesNotMatch(JSON.stringify(live), /synthetic-signature|licdn\.com/u);
+      const repeat = live.contacts.find(c => c.linkedin === returningProfile)!;
+      const persist = (contacts: ProviderContactRecord[]) => local(tx => persistDiscoveredContacts(tx, {
+        workspaceId, company: employer, adapterKey: 'social_presence', contacts, suppressedEmails: new Set(),
+      }));
+      const seedReturning = async (observedAt = repeat.observedAt) => {
+        const historical = { ...repeat, observedAt };
+        delete historical.avatarCandidate;
+        await persist([historical]);
+        return local(tx => tx.canonicalContact.findFirstOrThrow({
+          where, select: { id: true },
+        }));
+      };
+      const variant = returningProfile.replace('www.linkedin.com', 'de.linkedin.com') + '?trk=public_profile';
+      const addVariant = (ownerId: string) => local(tx => tx.contactPoint.create({
+        data: { workspaceId, contactId: ownerId, type: 'linkedin', value: variant, sourceType: 'provider' },
+      }));
+
+      await exaTest.test('equivalent profile URLs on the same contact retain the photo', async () => {
+        const owner = await seedReturning();
+        try {
+          await addVariant(owner.id);
+          await persist([repeat]);
+          const avatar = await local(tx => tx.contactAvatar.findFirst({ where: { ...where, contactId: owner.id } }));
+          assert.equal(avatar?.status, 'QUEUED');
+        } finally {
+          await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
+        }
+      });
+
+      await exaTest.test('an approved photo disappears when another contact has an equivalent profile', async () => {
+        const owner = await seedReturning();
+        let otherId: string | undefined;
+        try {
+          await persist([repeat]);
+          const avatar = await local(tx => tx.contactAvatar.findFirstOrThrow({
+            where: { ...where, contactId: owner.id },
+          }));
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
+          await controller.approve(reviewer, owner.id, avatar.id, { confirmed: true });
+          await controller.get(admin, owner.id, avatar.id);
+          const other = await local(tx => tx.canonicalContact.create({
+            data: { ...where, fullName: 'Alex Morgan', title: 'Engineer', dedupeKey: 'fixture-conflicting-profile' },
+          }));
+          otherId = other.id;
+          await addVariant(other.id);
+          await assert.rejects(controller.get(admin, owner.id, avatar.id), missing);
+          const changed = { ...repeat, avatarCandidate: {
+            ...repeat.avatarCandidate!, imageUrl: returningPhoto.replace('/another-person/', '/conflict/'),
+          } };
+          await persist([changed]);
+          assert.equal(await local(tx => tx.contactAvatar.count({ where: { ...where, status: 'QUEUED' } })), 0);
+        } finally {
+          await local(tx => tx.canonicalContact.deleteMany({
+            where: { ...where, id: { in: otherId ? [owner.id, otherId] : [owner.id] } },
+          }));
+        }
+      });
+
+      await exaTest.test('a live reobservation cannot override an explicit display restriction', async () => {
+        const owner = await seedReturning(new Date(Date.now() - 91 * 86_400_000).toISOString());
+        try {
+          const restricted = await local(tx => tx.fieldEvidence.updateMany({
+            where: { workspaceId, entityId: owner.id, field: 'linkedin' }, data: { allowedActions: ['match'] },
+          }));
+          assert.equal(restricted.count, 1);
+          await persist([repeat]);
+          assert.equal(await local(tx => tx.contactAvatar.count({ where })), 0);
+        } finally {
+          await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
+        }
+      });
+
+      // Replay the exact provider observation from before avatar collection.
+      const original = await seedReturning(new Date(Date.now() - 91 * 86_400_000).toISOString());
+      assert.equal(await local(tx => tx.contactAvatar.count({ where })), 0);
       const save = () => local((tx) => persistDiscoveredContacts(tx, {
         workspaceId, company: employer, adapterKey: 'social_presence', contacts: live.contacts, suppressedEmails: new Set(),
       }));
@@ -1025,7 +1087,6 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       // A repeat hit with a matching name but a different social profile
       // cannot borrow the older contact's ID to queue a new photo.
       const differentProfile = returningProfile + '-other';
-      const repeat = live.contacts.find(c => c.linkedin === returningProfile)!;
       await local(tx => persistDiscoveredContacts(tx, {
         workspaceId, company: employer, adapterKey: 'social_presence', suppressedEmails: new Set(),
         contacts: [{

@@ -54,11 +54,31 @@ export function usableAvatarPoint(p: ContactPoint) {
   );
 }
 
+// Encrypted raw URL equality misses tracking parameters and regional hosts.
+// Resolve owners in the same company, including people ineligible for display.
+// Do not reuse an ownership decision across transactions.
+async function profileOwners(tx: Tx, workspaceId: string, companyId: string) {
+  const points = await tx.contactPoint.findMany({
+    where: { workspaceId, contact: { companyId }, type: 'linkedin' },
+    select: { contactId: true, value: true },
+  });
+  const owners = new Map<string, string | null>();
+  for (const point of points) {
+    const profile = normalizedLinkedinForIdentity(point.value);
+    if (!profile) continue;
+    const prior = owners.get(profile);
+    owners.set(profile, prior === undefined || prior === point.contactId ? point.contactId : null);
+  }
+  return owners;
+}
+
 async function channelAllowed(
   tx: Tx,
   workspaceId: string,
   contactId: string,
   candidate: ContactAvatarCandidate,
+  observedAt: Date,
+  owners: () => ReturnType<typeof profileOwners>,
   known?: ContactPoint[],
 ): Promise<boolean> {
   const match = candidate.source === 'exa'
@@ -70,13 +90,16 @@ async function channelAllowed(
   const matches = points.filter(p => match.type === 'email'
     ? p.value.trim().toLowerCase() === match.value
     : normalizedLinkedinForIdentity(p.value) === match.value);
-  if (matches.length !== 1 || (match.type === 'linkedin' && points.length !== 1)) return false;
+  if (!matches.length || !matches.every(usableAvatarPoint)) return false;
+  if (candidate.source === 'exa') {
+    if (matches.length !== points.length || (await owners()).get(match.value) !== contactId) return false;
+  } else if (matches.length !== 1 || (match.type === 'linkedin' && points.length !== 1)) return false;
   const point = matches[0]!;
-  if (!usableAvatarPoint(point)) return false;
 
   // Find the photo page's own evidence first. A positive observation from
   // another page or adapter cannot replace it, but a later denial still vetoes it.
-  const values = encryptPiiCandidates(point.value, { workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE });
+  const aliases = [...new Set(matches.map(p => p.value))];
+  const values = aliases.flatMap(value => encryptPiiCandidates(value, { workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE }));
   const proofs = await tx.fieldEvidence.findMany({
     where: { workspaceId, entityId: contactId, entityType: 'contact', field: point.type,
       OR: values.map(value => ({ value: { equals: value } })) },
@@ -90,9 +113,15 @@ async function channelAllowed(
     : proofs[0];
   if (!proof) return false;
   const now = Date.now();
+  // Identical observations only advance the contact point's lastSeenAt.
+  // A live Exa photo and a matching point observed at that time corroborate
+  // this profile for this photo only. Keep checking the original rights below.
+  const reobserved = candidate.source === 'exa' && observedAt.getTime() <= now &&
+    matches.some(p => p.lastSeenAt >= observedAt && p.lastSeenAt.getTime() <= now);
   for (const entry of proofs) {
     if (entry.fetchedAt < proof.fetchedAt) break;
-    const until = computeValidUntil([entry], null);
+    const fetchedAt = reobserved && observedAt > entry.fetchedAt ? observedAt : entry.fetchedAt;
+    const until = computeValidUntil([{ dataClass: entry.dataClass, fetchedAt }], null);
     if (entry.rawRecordId || !entry.license.trim() || entry.dataClass !== 'red' ||
         !Array.isArray(entry.allowedActions) || !entry.allowedActions.includes('match') ||
         !entry.allowedActions.includes('display') || entry.fetchedAt.getTime() > now ||
@@ -108,7 +137,7 @@ async function channelAllowed(
         AND r.point_id = ${point.id}::uuid ORDER BY r.seq DESC LIMIT 1`;
     if (review && !review.allowed) return false;
   }
-  const sameValue = encryptPiiCandidates(point.value, { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE });
+  const sameValue = aliases.flatMap(value => encryptPiiCandidates(value, { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE }));
   return !(await tx.contactPoint.findFirst({
     where: { workspaceId, type: point.type, contactId: { not: contactId }, value: { in: sameValue } },
     select: { id: true },
@@ -143,7 +172,7 @@ export async function rememberCandidate(
   const grant = candidateGrant(workspaceId, a);
   if (!grant) return false;
   if ((a.evidence === 'personal_channel' || a.source === 'exa') &&
-      !(await channelAllowed(tx, workspaceId, contactId, a))) return false;
+      !(await channelAllowed(tx, workspaceId, contactId, a, observedAt, () => profileOwners(tx, workspaceId, companyId)))) return false;
   const paths = await permittedPaths(tx, [new URL(a.pageUrl), img]);
   if (!paths) return false;
   const expiresAt = new Date(Math.min(grant.until.getTime(), observedAt.getTime() + 86400000 * paths.days));
@@ -348,7 +377,8 @@ async function prepareChecks(tx: Tx, workspaceId: string, companyId: string, ids
       const name = normalizePersonName(contact.fullName);
       names.set(name, (names.get(name) ?? 0) + 1);
     }
-  return { ...batch, names };
+  let owners: ReturnType<typeof profileOwners> | undefined;
+  return { ...batch, names, owners: () => owners ??= profileOwners(tx, workspaceId, companyId) };
 }
 type Row = Omit<ContactAvatar, 'thumbnail'>;
 export async function checkedRows<T extends Row>(tx: Tx, rows: T[]) {
@@ -403,7 +433,7 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
       return null;
   }
   if ((c.evidence === 'personal_channel' || c.source === 'exa') &&
-      !(await channelAllowed(tx, workspaceId, contactId, c, person.contactPoints))) return null;
+      !(await channelAllowed(tx, workspaceId, contactId, c, row.observedAt, batch.owners, person.contactPoints))) return null;
   const paths = await permittedPaths(tx, [new URL(c.pageUrl), new URL(c.imageUrl)], batch.policies);
   if (!paths || row.observedAt.getTime() + paths.days * 86400000 <= Date.now()) return null;
   return { candidate: c, person, paths };
