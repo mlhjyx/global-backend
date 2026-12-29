@@ -100,6 +100,34 @@ test('fresh, scoped Exa photo is optional and never changes the existing receipt
   assert.equal(contact.avatarCandidate?.pageUrl, contact.linkedin);
   assert.equal(contact.avatarCandidate?.source, 'exa');
   assert.equal(contact.avatarCandidate?.evidence, 'profile_image');
+  // An employer mentioned only in past experience is not a current employer.
+  const entities = (fields: Record<string, unknown>) => [
+    { type: 'person', properties: { name: 'Avery Test', ...fields } },
+  ];
+  const elsewhere = 'Contoso Manufacturing';
+  const switched = {
+    ...row, title: 'Avery Test - VP Procurement - Contoso Manufacturing | LinkedIn',
+    highlights: ['2018 - 2021: Procurement Manager, Example Robotics (example.invalid)'],
+  };
+  for (const result of [
+    { ...switched, entities: entities({ company: elsewhere, employer: elsewhere }) },
+    switched,
+    { ...switched, entities: entities({ company: company.name }) },
+    { ...row, entities: entities({ company: company.name, employer: elsewhere }) },
+    { ...row, entities: entities({ organization: elsewhere }) },
+    { ...row, entities: entities({ companyName: elsewhere }) },
+    { ...row, entities: entities({ company_name: elsewhere }) },
+    { ...row, title: 'Avery Test - Procurement Director' },
+    { ...row, title: 'Avery Test - VP Procurement at Contoso Manufacturing - Example Robotics' },
+    { ...row, title: 'Avery Test - Procurement Director at Contoso Manufacturing', entities: entities({ company: company.name }) },
+  ]) {
+    const rejected = await run([result]);
+    assert.ok(rejected.live.contacts.every(c => !c.avatarCandidate), result.title);
+  }
+  const confirmed = await run([{ ...row, title: 'Avery Test',
+    entities: entities({ company: 'EXAMPLE ROBOTICS', role: 'Procurement Director' }) }]);
+  assert.equal(confirmed.live.contacts[0]?.avatarCandidate?.imageUrl, image);
+
   const scaled = image.replace('shrink', 'scale');
   const parallel = await Promise.all([run([row]), run([{ ...row, image: scaled }])]);
   assert.deepEqual(parallel.map(x => x.live.contacts[0].avatarCandidate?.imageUrl), [image, scaled]);

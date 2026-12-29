@@ -140,13 +140,14 @@ export async function processNext(
         ? { status: 'REJECTED', imageKey, sourceCipher: null, retryAt: null }
         : { status: 'REVIEW', imageKey, thumbnail: seal(workspaceId, row.id, b64, true), retryAt: null },
     });
-    if (result.count && !blocked) {
-      await audit(tx, fresh, 'store');
-      await holdSharedPhoto(tx, fresh, keys);
-      if (current.candidate.source === 'exa' && current.candidate.exaEmployer &&
-          await publishPhoto(tx, fresh, keys)) return 'APPROVED';
-    }
-    return result.count && !blocked ? 'REVIEW' : 'SKIPPED';
+    if (!result.count) return 'SKIPPED';
+    // Even a rejected repeat is evidence that two contacts share an image.
+    await holdSharedPhoto(tx, fresh, keys);
+    if (blocked) return 'SKIPPED';
+    await audit(tx, fresh, 'store');
+    if (current.candidate.source === 'exa' && current.candidate.exaEmployer &&
+        await publishPhoto(tx, fresh, keys)) return 'APPROVED';
+    return 'REVIEW';
   });
 }
 

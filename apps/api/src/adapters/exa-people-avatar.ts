@@ -1,7 +1,24 @@
 import type { ProviderContactRecord } from '../discovery/provider-contract';
 import { normalizePersonName } from '../discovery/person-name';
 
-type Hint = { profile: string; name: string; imageUrl: string; path: string };
+type Hint = { profile: string; name: string; imageUrl: string; path: string; employer?: string };
+
+const employerName = (value: string) => value.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ');
+
+// A company in search highlights may be a previous employer. Use only the
+// person entity and the original, uncomposed headline, never the search term.
+function observedEmployer(props: Record<string, unknown>, headline: readonly string[]) {
+  const values = [props.company, props.organization, props.companyName, props.company_name, props.employer];
+  if (headline.length === 3) values.push(headline[2]);
+  else if (headline.length > 1) return undefined; // ambiguous or multiple positions
+  const names = new Set<string>();
+  for (const value of values) {
+    if (value == null) continue;
+    if (typeof value !== 'string' || !value.trim() || value.length > 256) return undefined;
+    names.add(employerName(value));
+  }
+  return names.size === 1 ? [...names][0] : undefined;
+}
 
 // Keep the signed locator off SearchProviderHit and off the closed tool/receipt
 // schema. Only the exact live objects from this invocation can carry the hint.
@@ -32,6 +49,7 @@ export function rememberExaAvatar(
   row: Record<string, unknown>,
   entity: Record<string, unknown> | undefined,
   props: Record<string, unknown> | undefined,
+  headline: readonly string[],
 ): void {
   if (process.env.CONTACT_AVATAR_ENABLED !== 'true' || process.env.CONTACT_AVATAR_EXA_ENABLED !== 'true' || typeof row.image !== 'string' ||
       !Array.isArray(row.entities) || row.entities.length !== 1 || entity?.type !== 'person' ||
@@ -43,7 +61,7 @@ export function rememberExaAvatar(
   }
   const path = profilePhotoPath(row.image);
   if (!path) return;
-  rawHints.set(hit, { profile, name: props.name, imageUrl: row.image, path });
+  rawHints.set(hit, { profile, name: props.name, imageUrl: row.image, path, employer: observedEmployer(props, headline) });
 }
 
 /** Detect shared pictures even when two URLs have different signing parameters.
@@ -59,7 +77,7 @@ export function removeConflictingExaAvatars(hits: readonly object[]): void {
     else if (photos.get(path) !== profile) photos.set(path, '');
     const existing = profiles.get(profile);
     if (existing === undefined) profiles.set(profile, hint);
-    else if (existing && (existing.path !== path || existing.name !== hint.name)) profiles.set(profile, null);
+    else if (existing && (existing.path !== path || existing.name !== hint.name || existing.employer !== hint.employer)) profiles.set(profile, null);
   }
   for (const hit of hits) {
     const hint = rawHints.get(hit);
@@ -94,10 +112,11 @@ export function liveExaAvatar(
   if (!hint || process.env.CONTACT_AVATAR_EXA_ENABLED !== 'true' ||
       hint.workspaceId !== workspaceId || linkedInProfile(pageUrl) !== hint.profile) return undefined;
   const name = normalizePersonName(hint.name);
-  if (!name || normalizePersonName(fullName) !== name) return undefined;
+  if (!name || normalizePersonName(fullName) !== name || !hint.employer ||
+      hint.employer !== employerName(company.name)) return undefined;
   const candidate = Object.freeze(Object.defineProperty({
     source: 'exa' as const, pageUrl, evidence: 'profile_image' as const, imageUrl: hint.imageUrl,
   }, 'imageUrl', { enumerable: false }));
-  employers.set(candidate, { workspaceId, person: name, name: company.name, domain: company.domain });
+  employers.set(candidate, { workspaceId, person: name, name: hint.employer, domain: company.domain });
   return candidate;
 }

@@ -534,7 +534,9 @@ export async function publishPhoto(tx: Tx, row: Row, keys: string[], userId?: st
       imageKey: { in: keys },
       expiresAt: { gt: new Date() },
       OR: [
-        { contactId, status: 'REJECTED' },
+        // Only a human may correct a previous rejection by assigning the
+        // same photo to a different contact. A rejection always binds its owner.
+        { ...(userId ? { contactId } : {}), status: 'REJECTED' },
         { contactId: { not: contactId }, status: { in: ['APPROVED', 'REVIEW'] } },
       ],
     },
@@ -564,7 +566,7 @@ export async function publishPhoto(tx: Tx, row: Row, keys: string[], userId?: st
 export async function holdSharedPhoto(tx: Tx, row: Row, keys: string[]) {
   const held = await tx.contactAvatar.updateManyAndReturn({
     where: { workspaceId: row.workspaceId, contactId: { not: row.contactId },
-      imageKey: { in: keys }, status: 'APPROVED', reviewedBy: automaticReviewer },
+      imageKey: { in: keys }, expiresAt: { gt: new Date() }, status: 'APPROVED', reviewedBy: automaticReviewer },
     data: { status: 'REVIEW', reviewedBy: null },
     select: { workspaceId: true, id: true, grantRef: true, companyId: true },
   });

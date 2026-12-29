@@ -1028,6 +1028,82 @@ test('website observation through encrypted avatar approval, scoped read, expiry
         }
       });
 
+      const rejectFirstProfilePhoto = async () => {
+        await persist([fresh]);
+        assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'APPROVED');
+        const first = await local(tx => tx.contactAvatar.findFirstOrThrow({ where }));
+        assert.equal((await controller.reject(reviewer, first.contactId, first.id)).data.changed, true);
+        return first;
+      };
+
+      await exaTest.test('a rejected photo needs human confirmation for a different person', async () => {
+        try {
+          const first = await rejectFirstProfilePhoto();
+          await persist([repeat]);
+          const second = await local(tx => tx.contactAvatar.findFirstOrThrow({
+            where: { ...where, contactId: { not: first.contactId } },
+          }));
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
+          await assert.rejects(controller.get(admin, first.contactId, first.id), missing);
+          await assert.rejects(controller.get(admin, second.contactId, second.id), missing);
+          await controller.approve(reviewer, second.contactId, second.id, { confirmed: true });
+          assert.equal((await controller.get(admin, second.contactId, second.id)).data.contentBase64, preview.contentBase64);
+        } finally {
+          await local(tx => tx.canonicalContact.deleteMany({ where }));
+        }
+      });
+
+      await exaTest.test('a repeat download of a rejected photo withdraws another automatic attribution', async () => {
+        try {
+          const first = await rejectFirstProfilePhoto();
+          const setRejectionExpiry = (expiresAt: Date) => local(tx => tx.contactAvatar.update({
+            where: { id: first.id }, data: { expiresAt },
+          }));
+          // A temporary expiry recreates the state produced by an earlier
+          // worker that overlooked a valid rejection for a different person.
+          await setRejectionExpiry(new Date(Date.now() - 1000));
+          await persist([repeat]);
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'APPROVED');
+          const second = await local(tx => tx.contactAvatar.findFirstOrThrow({
+            where: { ...where, contactId: { not: first.contactId }, status: 'APPROVED' },
+          }));
+          assert.equal(second.imageKey, first.imageKey);
+          await setRejectionExpiry(first.expiresAt);
+          await controller.get(admin, second.contactId, second.id);
+          const newLocator = photo.replace('/fixture/', '/replacement/');
+          assert.equal(await local(tx => rememberCandidate(tx, workspaceId, employer.id, first.contactId, {
+            ...fresh, avatarCandidate: { ...fresh.avatarCandidate!, imageUrl: newLocator },
+          }, new Date(fresh.observedAt))), true);
+          assert.equal(await processNext(prisma, workspaceId, async (url) => {
+            assert.equal(url, newLocator);
+            return bytes;
+          }), 'SKIPPED');
+          await assert.rejects(controller.get(admin, second.contactId, second.id), missing);
+          const secondAfter = await local(tx => tx.contactAvatar.findUniqueOrThrow({ where: { id: second.id } }));
+          assert.equal(secondAfter.status, 'REVIEW');
+        } finally {
+          await local(tx => tx.canonicalContact.deleteMany({ where }));
+        }
+      });
+
+      await exaTest.test('expired automatic decisions are left to cleanup, not reassigned for review', async () => {
+        try {
+          await persist([fresh]);
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'APPROVED');
+          const expired = await local(tx => tx.contactAvatar.findFirstOrThrow({ where }));
+          await local(tx => tx.contactAvatar.update({
+            where: { id: expired.id }, data: { expiresAt: new Date(Date.now() - 1000) },
+          }));
+          await persist([repeat]);
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'APPROVED');
+          const previous = await local(tx => tx.contactAvatar.findUniqueOrThrow({ where: { id: expired.id } }));
+          assert.equal(previous.status, 'APPROVED');
+          await assert.rejects(controller.get(admin, expired.contactId, expired.id), missing);
+        } finally {
+          await local(tx => tx.canonicalContact.deleteMany({ where }));
+        }
+      });
+
       await exaTest.test('revocation during download prevents publication', async () => {
         const owner = await seedReturning();
         try {
