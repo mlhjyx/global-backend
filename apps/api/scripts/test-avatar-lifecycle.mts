@@ -60,12 +60,14 @@ async function isolatedPostgres(t: TestContext) {
       const reason = (result.stderr || '')
         .replaceAll(ownerPassword, '[redacted]')
         .replaceAll(appPassword, '[redacted]');
+      // The child error can include fixture credentials in stderr. Report only the redacted diagnostic.
+      // eslint-disable-next-line preserve-caught-error
       throw new Error(`${cmd} exited ${result.code}: ${reason.slice(-900)}`);
     }
   };
   const docker = (args: string[], extra?: Record<string, string>, input?: string) =>
     run('docker', ['--host', 'unix:///var/run/docker.sock', ...args], extra, input);
-  let id: string | undefined;
+  const container: { id?: string } = {};
   t.after(async () => {
     try {
       const ids = await docker([
@@ -81,7 +83,7 @@ async function isolatedPostgres(t: TestContext) {
       ]);
       if (ids) {
         assert.match(ids, /^[a-f0-9]{64}$/u);
-        if (id) assert.equal(ids, id);
+        if (container.id) assert.equal(ids, container.id);
         await docker(['rm', '-fv', ids]);
       }
       assert.equal(await docker(['ps', '-aq', '--filter', 'label=' + label]), '');
@@ -91,7 +93,7 @@ async function isolatedPostgres(t: TestContext) {
   });
   const image = candidateImages().postgres;
   await docker(['image', 'inspect', '--format', '{{.Id}}', image]);
-  id = await docker(
+  const id = await docker(
     [
       'create',
       '--pull=never',
@@ -113,6 +115,7 @@ async function isolatedPostgres(t: TestContext) {
     ],
     { POSTGRES_PASSWORD: ownerPassword },
   );
+  container.id = id;
   assert.match(id, /^[a-f0-9]{64}$/u);
   await docker(['start', id]);
   const address = await docker(['port', id, '5432/tcp']);
@@ -871,6 +874,77 @@ test('website observation through encrypted avatar approval, scoped read, expiry
     await local((tx) => tx.canonicalContact.delete({ where: { id: contactId } }));
     assert.equal((await rows()).length, 0);
     assert.equal(await fixture.sql('SELECT count(*) FROM contact_avatar'), '0');
+    await t.test('workspace website grant publishes an unlisted portrait and yields to an explicit denial', async () => {
+      const websiteDomain = 'example.net';
+      const origin = 'https://' + websiteDomain;
+      const teamPage = origin + '/team/';
+      const owner = await local((tx) => tx.canonicalCompany.create({
+        data: { workspaceId, name: 'Website Fixture', domain: websiteDomain, dedupeKey: websiteDomain, country: 'US' },
+      }));
+      const [portrait] = bindWebsitePeople<ProviderContactRecord>(
+        {
+          url: teamPage,
+          text: 'Mira Bell Director',
+          html: '<html><body><article><img src="/mira-bell.jpg" alt="Mira Bell"><h3>Mira Bell</h3><p>Director</p></article></body></html>',
+        },
+        [{
+          externalId: 'website-wide-portrait',
+          fullName: 'Mira Bell',
+          title: 'Director',
+          sourcePage: teamPage,
+          personalData: true,
+          affiliationStatus: 'CURRENT',
+          roleStatus: 'CONFIRMED',
+        }],
+        { domain: websiteDomain },
+      );
+      assert.ok(portrait?.avatarCandidate);
+      const siteGrant = JSON.parse(grants)[0];
+      process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([
+        { ...siteGrant, origin: '*', allowUnlistedDomains: true, autoApprove: true },
+      ]);
+      const where = { workspaceId, companyId: owner.id };
+      try {
+        assert.equal(await fixture.sql("SELECT count(*) FROM source_policy WHERE domain='example.net'"), '0');
+        await local((tx) => persistDiscoveredContacts(tx, {
+          workspaceId, company: owner, adapterKey: 'decision_maker', contacts: [portrait],
+          suppressedEmails: new Set(),
+        }));
+        const queued = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where }));
+        assert.equal(queued.status, 'QUEUED');
+        assert.equal(queued.thumbnail, null);
+        assert.equal(await processNext(prisma, workspaceId, async (url) => {
+          assert.equal(url, origin + '/mira-bell.jpg');
+          return bytes;
+        }), 'APPROVED');
+        const approved = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where }));
+        assert.equal(approved.status, 'APPROVED');
+        assert.equal(approved.reviewedBy, 'system:website-portrait');
+        assert.match(approved.thumbnail!, /^enc:v2:/u);
+        const getLinks = () => local((tx) => avatarLinks(tx, admin, [approved.contactId]));
+        const getPhoto = () => controller.get(admin, approved.contactId, approved.id);
+        assert.equal((await getLinks()).get(approved.contactId),
+          '/api/contact-avatars/' + approved.contactId + '/' + approved.id);
+        assert.equal((await sharp(Buffer.from((await getPhoto()).data.contentBase64, 'base64')).metadata()).format, 'webp');
+
+        await fixture.sql(`
+          INSERT INTO source_policy(id,domain,source_type,access_mode,robots_status,terms_status,
+            personal_data,allowed_purpose,crawl_delay_ms,retention_days,review_status,updated_at)
+          VALUES (gen_random_uuid(),'WWW.EXAMPLE.NET','official_website','crawl','ALLOWS','REVIEWED_RESTRICTED',
+            true,'["enrichment"]'::jsonb,0,7,'APPROVED',now());
+        `);
+        assert.equal((await getLinks()).size, 0);
+        await assert.rejects(getPhoto(), missing);
+        assert.equal(await local((tx) => rememberCandidate(tx, workspaceId, owner.id, approved.contactId, {
+          ...portrait,
+          avatarCandidate: { ...portrait.avatarCandidate!, imageUrl: origin + '/replacement.jpg' },
+        }, new Date())), false);
+        assert.equal(await local((tx) => tx.contactAvatar.count({ where })), 1);
+      } finally {
+        process.env.CONTACT_AVATAR_GRANTS = grants;
+        await local((tx) => tx.canonicalContact.deleteMany({ where }));
+      }
+    });
     await t.test('one Exa discovery attaches photos to new and returning contacts without another search', async exaTest => {
       const { exaSearch } = await import('../src/adapters/search-providers');
       const { createSocialExaPeopleTool } = await import('../src/tools/search-provider-tools');
@@ -947,6 +1021,155 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       const addVariant = (ownerId: string) => local(tx => tx.contactPoint.create({
         data: { workspaceId, contactId: ownerId, type: 'linkedin', value: variant, sourceType: 'provider' },
       }));
+
+      await exaTest.test('LinkedIn backfill queues, thumbnails and serves only the verified portrait', async () => {
+        const { runLinkedinAvatarBackfill } = await import('../src/contact-avatar/backfill-linkedin');
+        const historical = [
+          { fullName: 'Nina Flores', slug: 'nina-flores', photoKey: 'backfill-good', employers: ['Example Robotics GmbH'] },
+          { fullName: 'Liam Hart', slug: 'liam-hart', photoKey: 'backfill-shared', employers: ['Example Robotics'] },
+          { fullName: 'Joy Wells', slug: 'joy-wells', photoKey: 'backfill-shared', employers: ['Example Robotics'] },
+          { fullName: 'Luca Silva', slug: 'luca-silva', photoKey: 'backfill-moved', employers: [] },
+          {
+            fullName: 'Maya Bauer', slug: 'maya-bauer', photoKey: 'backfill-conflict',
+            employers: ['Example Robotics', 'Contoso Robotics'],
+          },
+        ].map((entry) => ({
+          ...entry,
+          url: 'https://www.linkedin.com/in/' + entry.slug,
+          image: photo.replace('/fixture/', '/' + entry.photoKey + '/'),
+        }));
+        const [verified] = historical;
+        try {
+          await persist(historical.map(({ fullName, url, slug }) => ({
+            ...repeat,
+            externalId: slug,
+            fullName,
+            linkedin: url,
+            sourcePage: url,
+            observationRef: url,
+            avatarCandidate: undefined,
+          })));
+          const contacts = await local((tx) => tx.canonicalContact.findMany({ where }));
+          assert.equal(contacts.length, historical.length);
+          const verifiedId = contacts.find(({ fullName }) => fullName === verified.fullName)!.id;
+          // An older, unrelated queued row must not be claimed, even if it sorts first.
+          await persist([repeat]);
+          const unrelated = await local(tx => tx.contactAvatar.findFirstOrThrow({ where }));
+          assert.equal(unrelated.status, 'QUEUED');
+          const result = await runLinkedinAvatarBackfill(prisma, {
+            workspaceId, companyId: employer.id, apply: true, process: true,
+            exaDeps: {
+              apiKey: 'offline',
+              fetchImpl: async (_url, init) => {
+                const { urls } = JSON.parse(String(init?.body));
+                assert.deepEqual([...urls].sort(), historical.map(({ url }) => url).sort());
+                return Response.json({
+                  costDollars: { total: 0.005 },
+                  results: historical.map(({ fullName, url, image, employers }) => ({
+                    url, image, title: fullName, author: '',
+                    entities: [{ type: 'person', properties: url === verified.url ? {
+                      name: fullName, firstName: 'Nina', lastName: 'Flores',
+                      workHistory: [
+                        { title: 'Beirätin', dates: { from: '2023-01-01', to: null }, company: { name: 'Other Board' } },
+                        { title: null, dates: { from: '2020-01-01', to: null }, company: { id: null, name: employers[0] } },
+                        { title: 'Director', dates: { to: '2019-12-31' }, company: { name: 'Former firm' } },
+                      ],
+                    } : {
+                      name: fullName, role: 'Sales Director', company: employers[0], employer: employers[1],
+                    } }],
+                  })),
+                });
+              },
+            },
+            fetchImage: async (url) => {
+              assert.equal(url, verified.image);
+              const queued = await local((tx) => tx.contactAvatar.findMany({ where: { ...where, contactId: verifiedId } }));
+              assert.equal(queued.length, 1);
+              assert.equal(queued[0].contactId, verifiedId);
+              assert.equal(queued[0].status, 'QUEUED');
+              assert.equal(queued[0].thumbnail, null);
+              return bytes;
+            },
+          });
+          assert.equal(result.exaCalls, 1);
+          assert.equal(result.queued, 1);
+          assert.equal(result.duplicatePhoto, 2);
+          assert.equal(result.employerMismatch, 2);
+          assert.deepEqual(result.processed, { approved: 1, review: 0, failed: 0, skipped: 0 });
+          const untouched = await local(tx => tx.contactAvatar.findUniqueOrThrow({ where: { id: unrelated.id } }));
+          assert.equal(untouched.attempts, 0);
+          assert.equal(untouched.status, 'QUEUED');
+          const approved = await local((tx) => tx.contactAvatar.findMany({ where: { ...where, status: 'APPROVED' } }));
+          assert.equal(approved.length, 1);
+          const [entry] = approved;
+          assert.equal(entry.contactId, verifiedId);
+          assert.equal(entry.status, 'APPROVED');
+          assert.equal(entry.reviewedBy, 'system:exa-profile');
+          assert.match(entry.thumbnail!, /^enc:v2:/u);
+          const links = await local((tx) => avatarLinks(tx, admin, contacts.map(({ id }) => id)));
+          assert.deepEqual([...links], [[verifiedId, '/api/contact-avatars/' + verifiedId + '/' + entry.id]]);
+          const served = await controller.get(admin, verifiedId, entry.id);
+          const { makeThumbnail } = await import('../src/contact-avatar/worker');
+          assert.equal(served.data.contentBase64, (await makeThumbnail(bytes)).toString('base64'));
+        } finally {
+          await local((tx) => tx.canonicalContact.deleteMany({ where }));
+        }
+      });
+
+      await exaTest.test('an email suppression prevents any historical Exa request', async () => {
+        const { runLinkedinAvatarBackfill } = await import('../src/contact-avatar/backfill-linkedin');
+        const owner = await seedReturning();
+        const value = 'suppressed-avatar@example.org';
+        let sent = 0;
+        try {
+          const options = { workspaceId, contactId: owner.id, apply: true, exaDeps: {
+            apiKey: 'offline', fetchImpl: async () => {
+              sent++;
+              return Response.json({ results: [] });
+            },
+          } };
+          await local(tx => tx.contactPoint.create({
+            data: { workspaceId, contactId: owner.id, type: 'email', value, sourceType: 'provider' },
+          }));
+          assert.equal((await runLinkedinAvatarBackfill(prisma, { ...options, apply: false })).eligible, 1);
+          await local(tx => tx.suppressionRecord.create({
+            data: { workspaceId, type: 'email', value, reason: 'unsubscribe' },
+          }));
+          const result = await runLinkedinAvatarBackfill(prisma, options);
+          assert.equal(result.paused, false);
+          assert.equal(result.eligible, 0);
+          assert.equal(result.queued, 0);
+          assert.equal(sent, 0);
+        } finally {
+          await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
+        }
+      });
+
+      await exaTest.test('another company claiming an encoded profile after queueing blocks the worker', async () => {
+        const owner = await seedReturning();
+        const alias = await local(tx => tx.canonicalContact.create({
+          data: { workspaceId, companyId: company.id, fullName: 'Alex Smith', dedupeKey: 'cross-company-alias' },
+        }));
+        try {
+          await persist([repeat]);
+          const avatar = await local(tx => tx.contactAvatar.findFirstOrThrow({
+            where: { ...where, contactId: owner.id, status: 'QUEUED' },
+          }));
+          await local(tx => tx.contactPoint.create({
+            data: { workspaceId, contactId: alias.id, type: 'linkedin',
+              value: variant.replace('renee', '%72enee'), sourceType: 'provider' },
+          }));
+          let fetched = false;
+          assert.equal(await processNext(prisma, workspaceId, async () => {
+            fetched = true;
+            return bytes;
+          }, undefined, undefined, avatar.id), 'SKIPPED');
+          assert.equal(fetched, false);
+          assert.equal(await local(tx => tx.contactAvatar.count({ where: { id: avatar.id } })), 0);
+        } finally {
+          await local(tx => tx.canonicalContact.deleteMany({ where: { workspaceId, id: { in: [owner.id, alias.id] } } }));
+        }
+      });
 
       await exaTest.test('a scoped Exa grant covers the image without a second CDN registration', async () => {
         const owner = await seedReturning();

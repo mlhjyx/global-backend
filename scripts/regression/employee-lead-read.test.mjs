@@ -278,13 +278,20 @@ function resourceTables(state, v) {
   return {
     workspacePurgeReceipt: { findUnique: async () => null },
     icpDefinition: { findMany: async ({ where }) => where.id.in.map(id => ({ id, companyAttributes: {} })) },
-    sourcePolicy: { findMany: async ({ where }) => state.policies.filter(p => where.domain.in.includes(p.domain)) },
+    sourcePolicy: { findMany: async ({ where, take }) => {
+      if (!where) {
+        // Avatar reads scan a bounded policy set to catch legacy domain spellings.
+        assert.equal(take, 5000);
+        return state.policies.slice(0, take);
+      }
+      return state.policies.filter(p => where.domain.in.includes(p.domain));
+    } },
     fieldEvidence: {
       findMany: async ({ where }) => {
         if (where.entityType === 'company') {
           assert.equal(where.workspaceId, workspace);
           if (where.id) return state.identity.filter(f => where.id.in.includes(f.id)).map(({ id, value }) => ({ id, value }));
-          return state.identity.filter(f => where.entityId.in.includes(f.entityId)).map(({ value, ...fact }) => fact);
+          return state.identity.filter(f => where.entityId.in.includes(f.entityId)).map(({ value: _value, ...fact }) => fact);
         }
         assert.equal(where.entityType, 'contact');
         assert.deepEqual(where.entityId.in, [contactId]);

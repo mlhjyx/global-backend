@@ -1,4 +1,4 @@
-import { rememberExaAvatar, removeConflictingExaAvatars } from './exa-people-avatar';
+import { exaEmployment, exaPhotoCounts, exaProfilePhotoPath, linkedInProfile, liveExaAvatar, rememberExaAvatar, removeConflictingExaAvatars, transferExaAvatar } from './exa-people-avatar';
 import { placeDetails, type GooglePlaceDetails } from '../discovery/google-place-details';
 import { envFlagEnabled } from '../discovery/public-source-policy';
 import { braveSearchMarket, countryHintQuery, recordSearchMarketStatus, semanticMarketQuery } from './search-market-wire';
@@ -159,6 +159,7 @@ const searchProviderName: Readonly<Record<string, string>> = {
   SERPER_SEARCH: 'serper',
   BRAVE_SEARCH: 'brave',
   EXA_SEARCH: 'exa',
+  EXA_CONTENTS: 'exa',
   GOOGLE_PLACES: 'google_places',
 };
 
@@ -487,7 +488,7 @@ export interface ExaFindSimilarInput {
   excludeDomains?: readonly string[];
 }
 
-const EXA_TITLE_SUFFIX_RE = /\s*[|–—-]\s*Exa\s*$/iu;
+const EXA_TITLE_SUFFIX_RE = /\s*\|\s*(?:LinkedIn|Exa|Xing)\s*$/iu;
 const EXA_HEADLINE_SPLIT_RE = /\s*[|·]\s*|\s+[–—-]\s+/u;
 
 function firstNonEmptyString(...values: readonly unknown[]): string | undefined {
@@ -521,7 +522,7 @@ function extractExaPeopleHighlights(raw: unknown): string[] {
 }
 
 /**
- * 解析 Exa People 搜人命中：兼容标准 `{ url, title }`（剥离尾部 `| Exa` / `- Exa`）
+ * 解析 Exa People 搜人命中：兼容标准 `{ url, title }`（只剥离末尾平台标记）
  * 与 `entities[0].properties` / `author` 结构化字段；若 `url` 为 `exa.ai/library/person/...`
  * 则优先取实体里的 `linkedinUrl` / `profileUrl`；若标题缺职位或公司段则拼合为
  * `"{name} - {role} - {company}"` 以对齐现有三段社媒校验器。
@@ -557,7 +558,7 @@ export function parseExaPeopleHit(item: unknown): SearchProviderHit | null {
     ? rawTitle
         .split(EXA_HEADLINE_SPLIT_RE)
         .map((segment) => segment.trim())
-        .filter((segment) => segment.length > 0 && !/^(linkedin|xing|exa)$/iu.test(segment))
+        .filter((segment) => segment.length > 0)
     : [];
 
   const entityName = firstNonEmptyString(props?.name, props?.fullName, props?.full_name, record.author);
@@ -623,7 +624,7 @@ function parseExaHits(bytes: Buffer, errorCode: string, peopleMode = false, with
       ...(typeof snippet === 'string' ? { snippet } : {}),
     });
   }
-  if (peopleMode) removeConflictingExaAvatars(hits);
+  if (peopleMode) removeConflictingExaAvatars(hits, payload.results);
   return hits;
 }
 
@@ -690,6 +691,135 @@ export async function exaFindSimilar(
     deps,
   });
   return { hits: parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID'), billed: true };
+}
+
+export interface ExaContentsInput {
+  /** Invocation-local collision index shared by backfill batches. Never sent to Exa. */
+  photoCounts?: Map<string, number>;
+  workspaceId?: string;
+  urls: readonly string[];
+  maxHighlightChars?: number;
+}
+
+export interface ExaContentsItem {
+  url: string;
+  title?: string;
+  image?: string;
+  entityName?: string;
+  entityEmployers: string[];
+  headlineSegments: string[];
+  highlights: string[];
+}
+
+export interface ExaContentsResponse {
+  results: ExaContentsItem[];
+  costUsd: number | null;
+  billed: boolean;
+}
+
+// A contents response is transferable neither by copying its fields nor by
+// replaying JSON. Keep the validated provider observation private to this call.
+const contentsHints = new WeakMap<ExaContentsItem, object>();
+
+function rememberExaContentsAvatar(
+  item: ExaContentsItem, workspaceId: string, record: Record<string, unknown>,
+  entity: Record<string, unknown> | undefined, props: Record<string, unknown> | undefined,
+) {
+  const observation = { url: item.url };
+  if (!rememberExaAvatar(observation, record, entity, props, item.headlineSegments, 'contents')) return;
+  transferExaAvatar(observation, observation, workspaceId);
+  contentsHints.set(item, observation);
+}
+
+export function liveExaContentsAvatar(
+  item: ExaContentsItem, workspaceId: string, pageUrl: string, fullName: string,
+  company: { name: string; domain?: string },
+) {
+  const observation = contentsHints.get(item);
+  return observation && liveExaAvatar(observation, workspaceId, pageUrl, fullName, company);
+}
+
+/** Exa /contents 批量元数据读取（按已有公开 URL 读取索引缓存的标题、实体与代表图片）。 */
+export async function exaContents(
+  input: ExaContentsInput,
+  deps: SearchProviderDeps = {},
+): Promise<ExaContentsResponse> {
+  const apiKey = deps.apiKey ?? resolveExaApiKey();
+  if (!apiKey) throw new Error('EXA_API_KEY_NOT_CONFIGURED');
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of input.urls) {
+    const safe = sanitizeSearchProviderUrl(raw);
+    if (!safe || seen.has(safe)) continue;
+    seen.add(safe);
+    urls.push(safe);
+    if (urls.length >= 25) break;
+  }
+  if (!urls.length) return { results: [], costUsd: 0, billed: false };
+  const base = (deps.baseUrl ?? process.env.EXA_API_URL ?? DEFAULT_EXA_URL).replace(/\/+$/u, '');
+  const maxChars = Math.min(500, Math.max(50, Math.trunc(input.maxHighlightChars ?? 200)));
+  const bytes = await postJson({
+    url: `${base}/contents`,
+    headers: { 'x-api-key': apiKey },
+    body: { urls, highlights: { maxCharacters: maxChars } },
+    prefix: 'EXA_CONTENTS',
+    deps,
+  });
+  const payload = decodeJsonBytes<{ results?: unknown; costDollars?: { total?: unknown } }>(
+    bytes,
+    'EXA_CONTENTS_RESPONSE_INVALID',
+  );
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.results)) {
+    throw new Error('EXA_CONTENTS_RESPONSE_INVALID');
+  }
+  const counts = exaPhotoCounts(payload.results, input.photoCounts);
+  const requested = new Set(urls.map(linkedInProfile).filter(Boolean));
+  const results: ExaContentsItem[] = [];
+  for (const item of payload.results) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const entities = Array.isArray(record.entities) ? record.entities : [];
+    const firstEntity = entities.find(
+      (entry) => entry && typeof entry === 'object' && !Array.isArray(entry),
+    ) as Record<string, unknown> | undefined;
+    const props =
+      firstEntity?.properties &&
+      typeof firstEntity.properties === 'object' &&
+      !Array.isArray(firstEntity.properties)
+        ? (firstEntity.properties as Record<string, unknown>)
+        : undefined;
+    const url = sanitizeSearchProviderUrl(record.url);
+    if (!url) continue;
+    const rawTitle =
+      typeof record.title === 'string' ? record.title.replace(EXA_TITLE_SUFFIX_RE, '').trim() : '';
+    const headlineSegments = rawTitle
+      ? rawTitle
+          .split(EXA_HEADLINE_SPLIT_RE)
+          .map((segment) => segment.trim())
+          .filter((segment) => segment.length > 0)
+      : [];
+    const entityName = firstNonEmptyString(props?.name, props?.fullName, props?.full_name, record.author);
+    const image = typeof record.image === 'string' && record.image.trim() ? record.image.trim() : undefined;
+    const result: ExaContentsItem = {
+      url,
+      ...(rawTitle ? { title: rawTitle } : {}),
+      ...(entityName ? { entityName } : {}),
+      entityEmployers: exaEmployment(props ?? {}, headlineSegments, 'contents').employers,
+      headlineSegments,
+      highlights: extractExaPeopleHighlights(record.highlights),
+    };
+    // Even invalid identity records can veto a shared photo. Keep their
+    // locators available for collision checks without serializing signatures.
+    if (image) Object.defineProperty(result, 'image', { value: image, enumerable: false });
+    const path = image && exaProfilePhotoPath(image);
+    if (input.workspaceId && path && counts.get(path) === 1 && requested.has(linkedInProfile(url))) {
+      rememberExaContentsAvatar(result, input.workspaceId, record, firstEntity, props);
+    }
+    results.push(Object.freeze(result));
+  }
+  const totalCost = payload.costDollars?.total;
+  const costUsd = typeof totalCost === 'number' && Number.isFinite(totalCost) && totalCost >= 0 ? totalCost : null;
+  return { results, costUsd, billed: true };
 }
 
 export interface GooglePlacesSearchInput {

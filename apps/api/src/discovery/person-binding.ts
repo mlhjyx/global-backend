@@ -232,7 +232,7 @@ export function normalizedLinkedinForIdentity(raw: string): string | null {
   const strict = normalizedChannel('linkedin', raw);
   if (strict) return strict;
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || /[\p{Cc}\\]/u.test(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
@@ -241,6 +241,11 @@ export function normalizedLinkedinForIdentity(raw: string): string | null {
     const path = parsed.pathname.replace(/\/+/gu, '/').replace(/\/$/u, '').toLowerCase();
     if (!/^\/(?:in|pub|mwlite\/in|profile\/view|sales\/(?:people|lead)|talent\/profile)(?:\/|$)/u.test(path)) {
       return null;
+    }
+    if (path.startsWith('/in/')) {
+      const slug = decodeURIComponent(path.slice(4)).toLowerCase().normalize('NFC');
+      if (!/^[\p{L}\p{N}\p{M}_-]+$/u.test(slug)) return null;
+      return 'https://www.linkedin.com/in/' + slug;
     }
     return `https://www.linkedin.com${path}`;
   } catch {
