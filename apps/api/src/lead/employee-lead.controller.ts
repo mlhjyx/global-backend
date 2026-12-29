@@ -39,13 +39,18 @@ const channels = listOf(closed({ kind: enumeration('email', 'contact_form'), val
 const contacts = closed({ contacts: listOf(closed({
   contactId: uuid, contactPointId: uuid, name: nullableText, nameDerivedPendingReview: flag, email: { ...text, format: 'email' },
 })) });
+const avatarPoint = {
+  contactId: uuid, contactPointId: uuid, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },
+  email: { ...text, format: 'email' }, avatarVersion: uuid,
+};
 const leadTarget = { leadId: uuid, buyerCompanyId: uuid, icpId: uuid, engagementId: uuid, engagementVersion: version };
 const deliveryTarget = {
   ...leadTarget, deliveryId: uuid, qualifiedLeadId: uuid, qualificationEventId: uuid,
   contactRevision: { ...version, nullable: true }, contactSetDigest: hex,
 };
 function response(action: EmployeeLeadAction, data: SchemaObject, target?: SchemaObject) {
-  const purpose = action === 'candidates' ? enumeration('employee.customer', 'legacy.assigned-draft')
+  const purpose = action === 'avatars' || action === 'avatar' ? enumeration('employee.customer', 'legacy.assigned-avatar')
+    : action === 'candidates' ? enumeration('employee.customer', 'legacy.assigned-draft')
     : enumeration(['legacy-handoff', 'company-check', 'verify'].includes(action) ? 'legacy.assigned-draft' : 'employee.customer');
   const meta = closed({
     requestId: uuid, requestDigest: hex, workspaceId: uuid, membershipId: uuid, authorityRef: hex,
@@ -156,6 +161,20 @@ export class EmployeeLeadController {
     response('verify', contacts, closed({ ...deliveryTarget, contactId: uuid, contactPointId: uuid })),
   )
   contacts(@Ctx() ctx: RequestContext) {
+    return this.read(ctx);
+  }
+
+  @Get(':leadId/avatars')
+  @EmployeeLeadRoute('avatars')
+  @ApiOperation({ operationId: 'EmployeeLeadController_avatars_v1', summary: '按员工签名范围读取已审核的联系人头像' })
+  @ApiParam({ name: 'leadId', schema: uuid })
+  @readResponses(
+    response('avatars', closed({ contacts: listOf(closed(avatarPoint)) }), closed(deliveryTarget)),
+    response('avatar', closed({ contacts: { ...listOf(closed({
+      ...avatarPoint, contentBase64: { type: 'string', maxLength: 86000 },
+    })), minItems: 1, maxItems: 1 } }), closed({ ...deliveryTarget, contactId: uuid, contactPointId: uuid, avatarVersion: uuid })),
+  )
+  avatars(@Ctx() ctx: RequestContext) {
     return this.read(ctx);
   }
 }

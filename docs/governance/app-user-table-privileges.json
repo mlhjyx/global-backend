@@ -144,6 +144,18 @@
     "conformal_threshold": [
       "SELECT"
     ],
+    "contact_avatar": [
+      "DELETE",
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
+    "contact_avatar_refresh": [
+      "DELETE",
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "contact_enrichment_attempt": [
       "INSERT",
       "SELECT",

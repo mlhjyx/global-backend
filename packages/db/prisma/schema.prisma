@@ -2468,6 +2468,7 @@ model CanonicalCompany {
   lastCheckedAt               DateTime? @map("last_checked_at") @db.Timestamptz(3)
   profileHash                 String?   @map("profile_hash") @db.VarChar(64)
 
+  avatarRefresh           ContactAvatarRefresh?
   contacts                CanonicalContact[]
   companyContactPoints    CompanyContactPoint[]
   companyContactChannels  CompanyContactChannel[]
@@ -2545,6 +2546,7 @@ model CanonicalContact {
   company               CanonicalCompany              @relation(fields: [companyId], references: [id], onDelete: Cascade)
   contactPoints         ContactPoint[]
   contactNumbers        CompanyContactNumber[]
+  avatars               ContactAvatar[]
   enrichmentAttempts    ContactEnrichmentAttempt[]
   pointOwnershipReviews ContactPointOwnershipReview[]
   registryObservations  ContactRegistryObservation[]
@@ -2558,6 +2560,51 @@ model CanonicalContact {
   @@index([workspaceId, lastSeenAt], map: "canonical_contact_workspace_last_seen_at_idx")
   @@index([workspaceId, titleLastSeenAt], map: "canonical_contact_workspace_title_last_seen_at_idx")
   @@map("canonical_contact")
+}
+
+model ContactAvatarRefresh {
+  workspaceId String @map("workspace_id") @db.Uuid
+  companyId String @map("company_id") @db.Uuid
+  cursor String?
+  attempts Int @default(0)
+  retryAt DateTime @default(now()) @map("retry_at") @db.Timestamptz(3)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(3)
+  company CanonicalCompany @relation(fields:[workspaceId,companyId],references:[workspaceId,id],onDelete:Cascade,onUpdate:Restrict)
+
+  @@id([workspaceId,companyId])
+  @@index([workspaceId,retryAt])
+  @@map("contact_avatar_refresh")
+}
+
+/// Private, tenant-bound candidate and one bounded encrypted WebP. Partial unique
+/// index in SQL permits at most one APPROVED version per contact.
+model ContactAvatar {
+  id            String   @id @default(uuid()) @db.Uuid
+  workspaceId   String   @map("workspace_id") @db.Uuid
+  companyId     String   @map("company_id") @db.Uuid
+  contactId     String   @map("contact_id") @db.Uuid
+  source        String
+  origin        String
+  evidence      String
+  sourceKey     String   @map("source_key")
+  sourceCipher  String?  @map("source_cipher")
+  grantRef      String   @map("grant_ref")
+  status        String   @default("QUEUED")
+  imageKey      String?  @map("image_key")
+  thumbnail     String?
+  observedAt    DateTime @map("observed_at") @db.Timestamptz(3)
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+  reviewedBy    String?  @map("reviewed_by")
+  retryAt       DateTime? @map("retry_at") @db.Timestamptz(3)
+  attempts      Int      @default(0)
+  contact       CanonicalContact @relation(fields: [workspaceId, companyId, contactId], references: [workspaceId, companyId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([workspaceId, contactId, sourceKey])
+  @@index([workspaceId, status, expiresAt])
+  @@index([workspaceId, imageKey])
+  @@map("contact_avatar")
 }
 
 /// 联系方式（PRD 7.4/8.9）：带验证状态生命周期，发送前必须 VALID。

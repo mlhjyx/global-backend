@@ -2271,7 +2271,21 @@ export function buildPublicContacts(
 
   const bound = mergedPages.flatMap(page => {
     const records = verifiedContacts.filter(c => c.sourcePage === page.url && !c.emailOcrEvidence);
-    return bindWebsitePeople(page, records, companyInfo, options?.verifiedOrigins, isStatutoryDisclosurePageUrl(page.url)).map(record => ({
+    const statutory = isStatutoryDisclosurePageUrl(page.url);
+    let avatarExcludedNames: string[] | undefined;
+    if (process.env.CONTACT_AVATAR_ENABLED === 'true' && page.html && !statutory) {
+      const admittedNames = new Set(records.map(contact => normEvalName(contact.fullName)));
+      const sourceUrl = provenanceUrl(page.url);
+      avatarExcludedNames = [
+        ...pendingContacts.filter(contact => contact.sourcePage === sourceUrl).map(contact => contact.fullName),
+        ...people.filter(person => person.sourcePage === page.url && !admittedNames.has(normEvalName(person.fullName)))
+          .map(person => person.fullName),
+      ];
+    }
+    return bindWebsitePeople(
+      page, records, companyInfo, options?.verifiedOrigins, statutory,
+      [], { avatarExcludedNames },
+    ).map(record => ({
       ...record, sourcePage: provenanceUrl(page.url) ?? undefined,
       emailSourcePage: record.email ? provenanceUrl(page.url) ?? undefined : undefined,
     }));

@@ -1,3 +1,4 @@
+import { avatarLinks } from '../contact-avatar/store';
 import { loadRunIcp } from './run-icp-snapshot';
 import { representativeLeadWhere } from '../lead/lead-query-hygiene';
 import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } from "../runtime/acquisition-call-observation";
@@ -191,6 +192,7 @@ interface ContactSourceTiming {
 }
 
 export interface ContactDiscoveryAudit {
+  avatarReader?: import('../auth/request-context').RequestContext;
   actorId: string;
   actorKind: PersonalDataAccessActorKind;
   purpose: Extract<
@@ -554,8 +556,11 @@ export async function readAndAuditContactDiscovery(
     visibleContacts.map(contact => contact.id),
   );
   const annotatedContacts = await annotateContactsWithSuppression(tx, visibleContacts);
+  const photos = input.audit.avatarReader && input.audit.avatarReader.workspaceId===input.workspaceId
+    ? await avatarLinks(tx,input.audit.avatarReader,annotatedContacts.map(c=>c.id)):null;
   return annotatedContacts.map(contact => ({
     ...contact,
+    ...(photos?{avatarUrl:derivedPendingIds.has(contact.id)||contact.suppression.suppressed?null:photos.get(contact.id)??null}:{}),
     nameDerivedPendingReview: derivedPendingIds.has(contact.id),
   }));
 }

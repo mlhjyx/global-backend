@@ -275,7 +275,7 @@ function parseMailtoHref(rawHref: string): string[] {
 }
 
 /** O(subtree) text extraction preserving block/br line breaks without mutating the DOM. */
-function extractElementTextWithLines(el: Element, maxChars = 4_000): { text: string; lines: string[] } {
+export function extractElementTextWithLines(el: Element, maxChars = 4_000): { text: string; lines: string[] } {
   const parts: string[] = [];
   let len = 0;
   const walk = (node: Node, depth: number): void => {
@@ -322,7 +322,7 @@ function extractElementTextWithLines(el: Element, maxChars = 4_000): { text: str
   return { text: lines.join('\n'), lines };
 }
 
-function collectEmailsInSubtree(el: Element, text: string): string[] {
+export function collectEmailsInSubtree(el: Element, text: string): string[] {
   const out = new Set<string>();
   for (const a of Array.from(el.querySelectorAll('a[href]'))) {
     for (const e of parseMailtoHref(a.getAttribute('href') ?? '')) out.add(e);
@@ -411,7 +411,7 @@ function elementContainsOwnPersonOrHeading(el: Element): boolean {
 }
 
 /** Detect whether `container` wraps >= 2 distinct sibling person cards (must NOT be used as a single-person block). */
-function isMultiCardParentContainer(container: Element): boolean {
+export function isMultiCardParentContainer(container: Element): boolean {
   const tag = (container.tagName ?? '').toUpperCase();
   if (tag === 'P' || tag === 'ADDRESS' || tag === 'DD' || tag === 'BLOCKQUOTE') return false;
 

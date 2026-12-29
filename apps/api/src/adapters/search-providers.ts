@@ -1,3 +1,4 @@
+import { rememberExaAvatar, removeConflictingExaAvatars } from './exa-people-avatar';
 import { placeDetails, type GooglePlaceDetails } from '../discovery/google-place-details';
 import { envFlagEnabled } from '../discovery/public-source-policy';
 import { braveSearchMarket, countryHintQuery, recordSearchMarketStatus, semanticMarketQuery } from './search-market-wire';
@@ -590,11 +591,13 @@ export function parseExaPeopleHit(item: unknown): SearchProviderHit | null {
   }
 
   const highlights = extractExaPeopleHighlights(record.highlights);
-  return {
+  const hit = {
     url,
     ...(title ? { title } : {}),
     ...(highlights.length > 0 ? { highlights } : {}),
   };
+  rememberExaAvatar(hit, record, firstEntity, props);
+  return hit;
 }
 
 function parseExaHits(bytes: Buffer, errorCode: string, peopleMode = false, withHighlights = false): SearchProviderHit[] {
@@ -620,6 +623,7 @@ function parseExaHits(bytes: Buffer, errorCode: string, peopleMode = false, with
       ...(typeof snippet === 'string' ? { snippet } : {}),
     });
   }
+  if (peopleMode) removeConflictingExaAvatars(hits);
   return hits;
 }
 

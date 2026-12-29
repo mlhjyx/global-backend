@@ -1,3 +1,4 @@
+import { collectOptionalAvatar } from '../contact-avatar/store';
 import { websiteObservationDigest } from './website-observation';
 import { normalizePersonName } from './person-name';
 import { ContactWrites, personDeltaSelect, type ContactWriteDelta } from './contact-write-delta';
@@ -12,6 +13,7 @@ import {
   loadCompanyPeople,
   loadCompanySharedPhoneAndWhatsappNumbers,
   normalizedChannel,
+  normalizedLinkedinForIdentity,
   recordRegistryObservation,
   registryPointValues,
   similarNames,
@@ -1426,6 +1428,34 @@ export async function persistDiscoveredContacts(
         });
       }
     };
+    // An index hit can be ambiguous for creating a person just because a
+    // channel is already claimed. Only reuse a photo for the owner selected
+    // by normal persistence, with the same name AND profile before upsert.
+    // This never selects a merge target or changes contact permissions.
+    const returningExaOwner = (() => {
+      if (!ambiguous || args.adapterKey !== 'social_presence' || c.avatarCandidate?.source !== 'exa' ||
+          !c.linkedin) return;
+      const profile = normalizedLinkedinForIdentity(c.avatarCandidate.pageUrl);
+      const name = normalizePersonName(c.fullName);
+      if (!profile || !name || normalizedLinkedinForIdentity(c.linkedin) !== profile) return;
+      const claimants = people.filter(person =>
+        similarNames(person.fullName, c.fullName) ||
+        person.contactPoints.some(p => p.type === 'linkedin' && normalizedLinkedinForIdentity(p.value) === profile) ||
+        channels.some(channel => carriesChannel(person, channel)));
+      const [owner] = claimants;
+      if (!owner || claimants.length !== 1 || normalizePersonName(owner.fullName) !== name) return;
+      const links = owner.contactPoints.filter(point => point.type === 'linkedin');
+      if (links.length && links.every(p => normalizedLinkedinForIdentity(p.value) === profile)) return owner.id;
+    })();
+    // New point evidence is written after upsert. Collect only after the
+    // channel-specific permission is visible in this transaction.
+    const observeAvatar = async (targetContactId: string): Promise<void> => {
+      if ((!ambiguous || returningExaOwner === targetContactId) && c.personalData && c.avatarCandidate &&
+          ((website && c.avatarCandidate.source === 'website' && binding?.status === 'CURRENT' && c.sourcePage === c.avatarCandidate.pageUrl) ||
+           (args.adapterKey === 'social_presence' && c.avatarCandidate.source === 'exa'))) {
+        await collectOptionalAvatar(tx,args.workspaceId,args.company.id,targetContactId,c,observedAt);
+      }
+    };
 
     // M4：招投标与监管官方源（ted / samgov / openfda）同一采购官/官方联络人跨多条公告出现时，
     // 在同 companyId 内按规范化邮箱（或姓名+电话）收敛到已有联系人，避免每条公告新建重复人。
@@ -1443,6 +1473,7 @@ export async function persistDiscoveredContacts(
         (!c.phone || carriesChannel(officialMatch.person, { type: 'phone', value: c.phone }));
       if (hasAllChannels) {
         await promoteAndUpsertObservedPoints(officialMatch.contactId);
+        await observeAvatar(officialMatch.contactId);
         touched.set(officialMatch.contactId, true);
         runContactIds.add(officialMatch.contactId);
         merged += 1;
@@ -1529,6 +1560,7 @@ export async function persistDiscoveredContacts(
         await writePersonProfile(existingObserved.id);
       }
       await promoteAndUpsertObservedPoints(existingObserved.id);
+      await observeAvatar(existingObserved.id);
       if (!touched.has(existingObserved.id)) touched.set(existingObserved.id, false);
       runContactIds.add(existingObserved.id);
       const cached = people.find(person => person.id === existingObserved.id);
@@ -1653,6 +1685,7 @@ export async function persistDiscoveredContacts(
       }
     }
     if (c.personalData) await writePersonProfile(contactId);
+    await observeAvatar(contactId);
     const inferredAllowed =
       !binding || (binding.status === 'CURRENT' && !binding.rejected.includes('email'));
     const inferred =

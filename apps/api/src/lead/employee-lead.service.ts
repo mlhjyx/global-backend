@@ -1,3 +1,5 @@
+import { avatarEnabled, unseal } from '../contact-avatar/policy';
+import { checkedRows } from '../contact-avatar/store';
 import { HttpException, Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { isDeepStrictEqual } from 'node:util';
@@ -628,6 +630,41 @@ async function employeeContacts(
   });
 }
 
+// Derive photos only after the delivery, live contact points, red-data
+// rights and pending-name filters. No caller-supplied IDs broaden this set.
+async function employeePhotos(
+  tx: Tx, workspaceId: string, lead: Lead, read: EmployeeLeadRead,
+  contacts: Awaited<ReturnType<typeof employeeContacts>>, access: Access,
+) {
+  const single = read.claim.action === 'avatar';
+  const target = read.claim.target;
+  const points = contacts.filter(p => p.name && !p.nameDerivedPendingReview);
+  if (single && (!target?.avatarVersion || points.length !== 1 ||
+      target.contactId !== points[0].contactId || target.contactPointId !== points[0].contactPointId)) {
+    return employeeLeadError('NOT_FOUND');
+  }
+  if (!points.length) return { contacts: [] };
+  const rows = await tx.contactAvatar.findMany({
+    where: {
+      workspaceId, companyId: lead.buyerCompanyId, status: 'APPROVED', expiresAt: { gt: new Date() },
+      contactId: { in: points.map(p => p.contactId) },
+      ...(single ? { id: target!.avatarVersion } : {}),
+    },
+    omit: { thumbnail: !single },
+  });
+  const allowed = await checkedRows(tx, rows);
+  const byPerson = new Map(allowed.map(row => [row.contactId, row]));
+  const result = points.flatMap(point => {
+    const row = byPerson.get(point.contactId);
+    if (!row || !point.name || (single && !row.thumbnail)) return [];
+    access.fields.add('contact_avatar');
+    return [{ ...point, name: point.name, nameDerivedPendingReview: false, avatarVersion: row.id,
+      ...(single ? { contentBase64: unseal(row, row.thumbnail!, true) } : {}) }];
+  });
+  if (single && result.length !== 1) return employeeLeadError('NOT_FOUND');
+  return { contacts: result };
+}
+
 function responseMeta(authority: Authority) {
   const {
     requestId, requestDigest, workspaceId, membershipId, authorityRef,
@@ -776,6 +813,11 @@ export class EmployeeLeadService {
     tx: Tx, read: EmployeeLeadRead, authority: Authority, row: EmployeeLeadRow, lead: Lead, access: Access,
   ) {
     const { workspaceId, action } = authority;
+    const wantsAvatar = action === 'avatar' || action === 'avatars';
+    if (wantsAvatar && (!avatarEnabled(workspaceId) ||
+        !process.env.CONTACT_AVATAR_EMPLOYEE_WORKSPACES?.split(',').some(value => value.trim() === workspaceId))) {
+      return employeeLeadError('CUSTOMER_ACTION_DENIED');
+    }
     const hold = await sanctionsHold(tx, workspaceId, lead);
     if (action === 'legacy-handoff') {
       const hasChannel = !lead.suppressed && !hold && (await currentChannels(tx, workspaceId, lead)).length > 0;
@@ -814,6 +856,8 @@ export class EmployeeLeadService {
         companyChannels: channels, publicRoles: publicRoles(refs, people) };
     }
     this.check(read, authority);
-    return { contacts: await employeeContacts(tx, workspaceId, lead, row, people, access) };
+    const contacts = await employeeContacts(tx, workspaceId, lead, row, people, access);
+    if (wantsAvatar) return employeePhotos(tx, workspaceId, lead, read, contacts, access);
+    return { contacts };
   }
 }

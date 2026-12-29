@@ -312,6 +312,7 @@ const CANONICAL_CONTACT_SCHEMA = {
     buyingRole: { type: 'string', nullable: true },
     affiliationStatus: { type: 'string', nullable: true },
     roleStatus: { type: 'string', nullable: true },
+    avatarUrl: { type: 'string', nullable: true, description: 'GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。' },
     nameDerivedPendingReview: {
       type: 'boolean',
       description:

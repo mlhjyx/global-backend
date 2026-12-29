@@ -1,0 +1,230 @@
+import { createHash } from 'node:crypto';
+import type { ContactAvatar, Prisma } from '@prisma/client';
+import { blindContactKeyCandidates, decryptPii, encryptPii, PII_PURPOSE } from '../compliance/pii-crypto';
+import { sourcePolicyDomainSuffixes } from '../discovery/source-policy-domain';
+import type { ContactAvatarCandidate } from '../discovery/provider-contract';
+import { normalizedLinkedinForIdentity } from '../discovery/person-binding';
+import { isValidCanonicalOrigin } from '../discovery/web-origin/web-origin-contract';
+
+export type Tx = Prisma.TransactionClient;
+export type Candidate = ContactAvatarCandidate & {
+  fullName: string;
+  title?: string;
+  pageGrantRef?: string;
+};
+export type Grant = { ref: string; until: Date; pageRef?: string };
+export const hashKey = (...values: string[]) =>
+  createHash('sha256').update(JSON.stringify(values)).digest('hex');
+
+export function avatarKeys(workspaceId: string, kind: 'image' | 'source', ...parts: string[]) {
+  return blindContactKeyCandidates(JSON.stringify(parts), {
+    workspaceId,
+    purpose: 'contact-avatar.' + kind,
+    includeLegacyV1: false,
+  });
+}
+
+// This list survives removal of a site's grant. It permits maintenance only.
+// Each actual fetch still needs the workspace, origin, source and action grant.
+export function maintenanceWorkspaces(): string[] {
+  const ids = (process.env.CONTACT_AVATAR_WORKSPACES ?? '').split(',').map((id) => id.trim());
+  return [...new Set(ids.filter((id) => /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(id)))];
+}
+
+export function avatarEnabled(workspaceId: string) {
+  return process.env.CONTACT_AVATAR_ENABLED === 'true' && maintenanceWorkspaces().includes(workspaceId);
+}
+
+// Exact workspace + provider + origin. A general search or crawl grant is not
+// permission to copy or display a person's photograph.
+export function photoGrant(workspaceId: string, source: string, origin: string): Grant | null {
+  return lookupGrant(workspaceId, source, origin);
+}
+
+function lookupGrant(
+  workspaceId: string,
+  source: string,
+  origin: string,
+  media?: { page: URL; image: URL },
+): Grant | null {
+  if (
+    !avatarEnabled(workspaceId) ||
+    (source === 'exa' && process.env.CONTACT_AVATAR_EXA_ENABLED !== 'true')
+  )
+    return null;
+  try {
+    const list = JSON.parse(process.env.CONTACT_AVATAR_GRANTS ?? '[]');
+    if (!Array.isArray(list)) return null;
+    const found = list.filter(
+      (g) =>
+        g?.workspaceId === workspaceId &&
+        g.source === source &&
+        g.origin === origin &&
+        (media
+          ? g.pageOrigin === media.page.origin &&
+            typeof g.pathPrefix === 'string' &&
+            /^(?:\/[A-Za-z0-9_-]+){2,}\/$/u.test(g.pathPrefix) &&
+            media.image.pathname.startsWith(g.pathPrefix)
+          : g.pageOrigin === undefined && g.pathPrefix === undefined),
+    );
+    if (found.length !== 1) return null;
+    const g = found[0];
+    if (
+      typeof g.ref !== 'string' ||
+      !/^[a-zA-Z0-9._-]{1,100}$/u.test(g.ref) ||
+      g.store !== true ||
+      g.display !== true ||
+      typeof g.until !== 'string'
+    )
+      return null;
+    const until = new Date(g.until);
+    return until.getTime() > Date.now() ? { ref: g.ref, until } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function httpsUrl(raw: string) {
+  if (typeof raw !== 'string' || !raw || raw.length > 4096 || /[\s\\]/u.test(raw)) return null;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && !u.password && !u.username && !u.hash && !u.port ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+/** URL syntax only. The caller must independently establish ownership and both source permissions. */
+export function validWebsiteImageLocator(page: URL, image: URL): boolean {
+  if (
+    !httpsUrl(page.href) ||
+    !httpsUrl(image.href) ||
+    page.search ||
+    !isValidCanonicalOrigin(page.origin) ||
+    !isValidCanonicalOrigin(image.origin)
+  )
+    return false;
+  const external = page.origin !== image.origin;
+  if (
+    external &&
+    !/^(?:\/[A-Za-z0-9_-]+){2,}\/[A-Za-z0-9_.-]+\.(?:avif|png|webp|jpe?g)$/iu.test(image.pathname)
+  )
+    return false;
+  const seen = new Set<string>();
+  for (const [key, value] of image.searchParams) {
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (!external && key === 'x-version' && /^\d{1,12}$/u.test(value)) continue;
+    if (external && key === 'auto' && value === 'format') continue;
+    if (!/^(?:w|h|width|height|q|v)$/u.test(key) || !/^\d{1,20}$/u.test(value)) return false;
+  }
+  return true;
+}
+
+export function websiteImageGrant(workspaceId: string, page: URL, image: URL): Grant | null {
+  if (!validWebsiteImageLocator(page, image)) return null;
+  const site = photoGrant(workspaceId, 'website', page.origin);
+  if (!site || page.origin === image.origin) return site;
+  const media = lookupGrant(workspaceId, 'website', image.origin, {
+    page,
+    image,
+  });
+  return (
+    media && {
+      ...media,
+      pageRef: site.ref,
+      until: new Date(Math.min(+media.until, +site.until)),
+    }
+  );
+}
+
+export function candidateGrant(workspaceId: string, candidate: ContactAvatarCandidate): Grant | null {
+  if (!validCandidate(candidate)) return null;
+  const page = new URL(candidate.pageUrl);
+  const image = new URL(candidate.imageUrl);
+  return candidate.source === 'website'
+    ? websiteImageGrant(workspaceId, page, image)
+    : photoGrant(workspaceId, candidate.source, image.origin);
+}
+
+export function validCandidate(c: ContactAvatarCandidate): boolean {
+  if (!c) return false;
+  const page = httpsUrl(c.pageUrl);
+  const image = httpsUrl(c.imageUrl);
+  if (!page || !image || page.search || !c.evidence) return false;
+  if (c.source === 'website')
+    return (
+      ['same_card', 'personal_channel', 'named_image'].includes(c.evidence) &&
+      (page.origin === image.origin || (c.evidence === 'personal_channel' && image.href === c.imageUrl)) &&
+      validWebsiteImageLocator(page, image)
+    );
+  return (
+    c.source === 'exa' &&
+    c.evidence === 'profile_image' &&
+    !!normalizedLinkedinForIdentity(page.href) &&
+    image.hostname === 'media.licdn.com' &&
+    /profile-displayphoto/iu.test(image.pathname)
+  );
+}
+
+export function seal(workspaceId: string, id: string, payload: string, thumbnail = false) {
+  return encryptPii(payload, {
+    workspaceId,
+    deterministic: false,
+    purpose: (thumbnail ? PII_PURPOSE.AVATAR_WEBP : PII_PURPOSE.AVATAR_SOURCE) + '.' + id,
+  });
+}
+export function unseal(row: Pick<ContactAvatar, 'workspaceId' | 'id'>, cipher: string, thumbnail = false) {
+  return decryptPii(cipher, {
+    workspaceId: row.workspaceId,
+    purpose: (thumbnail ? PII_PURPOSE.AVATAR_WEBP : PII_PURPOSE.AVATAR_SOURCE) + '.' + row.id,
+    allowLegacyPlaintext: false,
+  });
+}
+
+type Policy = import('@prisma/client').SourcePolicy;
+export async function permittedPaths(tx: Tx, urls: URL[], cache?: Map<string, Promise<Policy[]>>) {
+  const domains = [...new Set(urls.flatMap((u) => sourcePolicyDomainSuffixes(u.hostname)))];
+  const key = JSON.stringify(domains);
+  const query =
+    cache?.get(key) ??
+    tx.sourcePolicy.findMany({
+      where: { domain: { in: domains } },
+    });
+  cache?.set(key, query);
+  const policies = await query;
+  let days = 30;
+  let delay = 0;
+  for (const u of urls) {
+    const applicable = policies.filter((p) => sourcePolicyDomainSuffixes(u.hostname).includes(p.domain));
+    if (!applicable.length) return null;
+    for (const p of applicable) {
+      if (
+        p.reviewStatus !== 'APPROVED' ||
+        p.accessMode !== 'crawl' ||
+        p.termsStatus !== 'REVIEWED_OK' ||
+        p.robotsStatus !== 'ALLOWS' ||
+        !p.personalData ||
+        !Array.isArray(p.allowedPurpose) ||
+        !p.allowedPurpose.includes('enrichment') ||
+        p.retentionDays < 1
+      )
+        return null;
+      if (
+        p.allowedPaths !== null &&
+        (!Array.isArray(p.allowedPaths) ||
+          !p.allowedPaths.some((s) => typeof s === 'string' && u.pathname.startsWith(s)))
+      )
+        return null;
+      if (
+        p.disallowedPaths !== null &&
+        (!Array.isArray(p.disallowedPaths) ||
+          p.disallowedPaths.some((s) => typeof s !== 'string' || u.pathname.startsWith(s)))
+      )
+        return null;
+      days = Math.min(days, p.retentionDays);
+      delay = Math.max(delay, p.crawlDelayMs);
+    }
+  }
+  return { delay, days };
+}

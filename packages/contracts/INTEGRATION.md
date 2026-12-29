@@ -45,13 +45,18 @@ SaaS 在返回前再次核实原审批。下载的二进制响应头仅供服务
 
 ## 员工客户与联系人读取
 
-这三条 GET 只供 SaaS 服务端代当前员工读取。没有请求体。每次由 SaaS 重新检查原会话、企业、任职、责任和动作权限，签发单次调用使用的短票。引擎按本次授权核对工作空间内的线索、买方、画像、卖方和指定交付。SaaS 返回前再次核对当前权限和版本。
+以下 GET 只供 SaaS 服务端代当前员工读取。没有请求体。每次由 SaaS 重新检查原会话、企业、任职、责任和动作权限，签发单次调用使用的短票。引擎按本次授权核对工作空间内的线索、买方、画像、卖方和指定交付。SaaS 返回前再次核对当前权限和版本。
 
 | 引擎接口 | 受限动作与返回范围 |
 | --- | --- |
 | `GET /employee-leads` | `query` 先过滤可见资源，再检索、统计线索和去重买方、按队列计数和分页。`detail` 只给单条摘要，有资料权才附可见交付引用。`legacy-handoff` 只给原跟进摘要和公司渠道、抑制及制裁判断。 |
 | `GET /employee-leads/{leadId}/delivery` | `delivery` 限本人获准的单份交付，给公司信息、合规的公司邮箱或联系表单及去重后的公开职务。`company-check` 只复核公司渠道，不取个人候选。 |
 | `GET /employee-leads/{leadId}/contacts` | `candidates` 限同一交付逐人获准的候选。`verify` 只复核原跟进绑定的一人和一个邮箱点。待核姓名为 null。SaaS 保留内部待核判断，对员工只返回人员编号、点编号、姓名和邮箱。 |
+| `GET /employee-leads/{leadId}/avatars` | `avatars` 列出可见头像版本，`avatar` 读取本次签名指定的照片。 |
+
+员工头像使用独立路由与签名动作。原联系人读取授权不能用于读取照片。仅在 API 和 SaaS 都开启 `CONTACT_AVATAR_ENABLED` 且 `CONTACT_AVATAR_EMPLOYEE_WORKSPACES` 明确列出该工作空间时启用。企业员工沿用 `employee.customer` 及本人客户、交付、个人联系人读取授权。旧工作台获分配成员使用专用 `legacy.assigned-avatar`。两种场景都要求本人当前负责、会话在职、联系人在有效交付中，客户共享与草稿权限均不能代替。空白或未审核姓名、无个人有效邮箱点、无合规授权或已禁联时不显示。
+
+`avatars` 绑定同次交付的联系人集合，只投影已审核且仍有效的照片版本。`avatar` 只读签名中的 `contactId`、`contactPointId` 和 `avatarVersion`，每次读取均重新确认归属与本地限制。引擎向 SaaS 返回的邮箱仅供检查同意与禁联，不透传到浏览器。员工页面使用 `/api/employees/customers/{leadId}/contact-avatars` 返回的同源私有图片地址，图片请求不携带令牌参数。转交、停权、授权或版本失效后，旧地址不再提供图片。已显示内容在页面下次重新核权时清除。停用时先关闭 SaaS 员工入口，再关闭引擎授权，不改变管理员标错权限。
 
 引擎用 `404 EMPLOYEE_LEAD_NOT_FOUND` 统一表示对象缺失或不可见，SaaS 对员工返回 `404 NOT_FOUND`。旧版引擎没有该路由时会给出通用 404，进入依赖不可用分支，返回 503。旧核验仅在确认业务拒绝时返回原有否定结果，缺路由不得把客户当作不存在。
 
@@ -139,6 +144,20 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 ## 外联禁联查询
 
 `POST /outreach/dnc/check` 和 `POST /outreach/dnc/workspace/check-channels` 接受 `outreach:dnc:read`。已有 `compliance:manage` 仍可查询和管理。部署时在 `AUTH_ROLE_SCOPE_MAP_JSON` 的 `saas-member` 增加只读权限，另登记 `"saas-outreach-reader":["outreach:dnc:read"]`。该服务角色只允许单角色 RS256，主体为发信服务 UUID，`service_kind=outreach_send`，有效期最长 60 秒，空间来自已验证的 JWT。仅允许上述两条 POST，不得借请求体指定其他空间。只读响应按输入摘要匹配，不披露操作人和时间，不授予撤回权。资格查询沿用现有服务端点，禁联写入及撤回权限不变。
+
+## 联系人真人头像（默认关闭）
+
+企业联系人、线索详情与手动发现联系人共用可空的 `avatarUrl`。它是 SaaS 同源相对路径 `/api/contact-avatars/{contactId}/{version}`。浏览器带同源会话读取 WebP，不能拼接引擎域名、缓存图片或展示供应商链接。无图、权限不足、身份不明、读取失败时显示姓名缩写。图片仅用于识别，不影响外联权限。此路径只开放给具备联系人读取权限的工作空间管理员。销售人员使用上文单独的员工头像入口。
+
+引擎内部 `GET /api/v1/contact-avatars/{contactId}/{version}` 返回 `data.contentBase64`。管理员需要 `acquisition:read` 和 `contact-discovery:read`。同一前缀下，`GET company/{companyId}/candidates` 与版本的 `GET preview` 还要求 `compliance:manage`。核对姓名、任职公司、来源使用权和图片确为本人后，调用版本的 `POST approve` 并传 `{"confirmed":true}`。未确认的一律不发布。写操作另需 `acquisition:write`。管理员在页面标错后，版本的 `POST reject` 删除对应图片和来源密文，原链接失效，保留期内按联系人阻止同图重新出现。
+
+在独立环境先完成数据库迁移和合同配对。API 与客户侧 Worker 的 `CONTACT_AVATAR_WORKSPACES` 为逗号分隔的工作空间 UUID，只登记需要处理与清理的空间。`CONTACT_AVATAR_GRANTS` 为 JSON 数组，每条按 `workspaceId`、`source`（website 或 exa）、`origin`（精确 HTTPS 图片来源）唯一匹配，含授权依据 `ref`、`store=true`、`display=true` 与截止时间 `until`。运营人员还须事先在来源策略表 `source_policy` 为相应域名登记并通过条款、个人数据用途和抓取审查（`APPROVED`、`REVIEWED_OK`、`ALLOWS` 与 `enrichment`），通用官网种子不授予此权利。实时挖掘直接复用当次页面。历史补全仅在有有效人员证据且缺图时重新读取授权页面，现存 Markdown 缓存缺少图片与人员的位置关系。API、Worker 与 SaaS 需同时打开 `CONTACT_AVATAR_ENABLED`。自动官网补全另需 `CONTACT_AVATAR_REFRESH_ENABLED`。外部图片严格遵守来源政策与 robots 明确许可。Exa 的 `CONTACT_AVATAR_EXA_ENABLED` 只允许复用现有调用的候选，当前受限的 LinkedIn 图片仍不可用。
+
+靠邮箱或 LinkedIn 个人主页确认归属时，同站和外部图片均需保留本次匹配的加密证据。入队、获取图片和显示时核对该联系人当前的联系方式和对应值最新的来源许可。不能用猜测、无效、风险、复验超期、条款禁止、被其他联系人共用的相同地址。邮箱还需来自同一获准官网页面，个人主页地址不写入明文来源字段。联系方式被删除或撤权后，不再展示依赖该证据的旧照片。具名照片可依靠独立的官网归属证据。头像核对不授予发信权限，也不触发邮箱验证服务。
+
+官网使用独立图片域时，需在同一工作空间配置两条授权。一条授权官网自身的精确 `origin`。另一条授权图片的精确 `origin`，同时指定 `pageOrigin` 为该官网，`pathPrefix` 为该站获准使用的项目目录。例如图片域 `https://media.example.org` 可限定在 `/images/project/production/`。目录至少两级并以斜线结尾。两个来源均须有有效来源策略。照片须有个人渠道匹配证据。图片读取禁止重定向，并复查当前 robots 许可与两条授权。任一授权过期、撤回或换发时，旧候选和已存头像会失效并进入清理。
+
+历史官网补全使用 `apps/api/scripts/backfill-contact-avatars.mts`，指定 `--workspace`，可按公司或联系人筛选。默认仅试算，显式 `--apply` 才可发起受控请求和入队。Worker 启动后按已登记空间轮询，每轮最多核查 25 条、消费一个刷新批次及 5 张图片。关闭展示后到期清理继续运行。撤回来源时保留工作空间登记，先撤销对应授权并核实清理；下线前确认该空间无剩余记录再移除登记。换钥期间保留旧密钥直至重新加密完成、旧版标错记录过期。通过 `process-contact-avatars.mts --workspace` 可查看队列与到期数量，使用独立的 `--cleanup --apply` 批量清理。
 
 ## 公司渠道和图片联系方式的人工复核
 

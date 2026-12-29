@@ -685,6 +685,7 @@ export class LeadController {
               properties: {
                 id: { type: 'string', format: 'uuid' },
                 fullName: { type: 'string' },
+                avatarUrl: { type: 'string', nullable: true, description: 'GainOS SaaS 同源受保护图片路径，按会话返回 WebP。缺失或失效时显示姓名缩写。' },
                 nameDerivedPendingReview: {
                   type: 'boolean',
                   description:

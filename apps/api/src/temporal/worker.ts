@@ -103,6 +103,7 @@ import {
 } from "../runtime/worker-dependency-admission";
 import { startWorkerDependencyHeartbeat } from "../runtime/worker-dependency-heartbeat";
 import { startDiscoveryProviderResultRetention } from "../discovery/discovery-provider-result-retention";
+import { startAvatarProcessing } from "../contact-avatar/runtime";
 import { startImportedBuyerRawRowRetention } from "../compliance/imported-buyer-raw-row-retention";
 import { startHttpCacheMaintenance } from "../runtime/http-cache-maintenance";
 import {
@@ -635,6 +636,7 @@ async function main(): Promise<void> {
   workerShutdown.markRunning();
   const stopProviderResultRetention = startDiscoveryProviderResultRetention(prisma);
   const stopImportedBuyerRawRowRetention = startImportedBuyerRawRowRetention(workerOpsDb);
+  const stopAvatarProcessing = startAvatarProcessing(prisma, broker);
   try {
     await runPromise;
   } finally {
@@ -645,6 +647,7 @@ async function main(): Promise<void> {
     leaseLostExitDeadline?.clear();
     stopProviderResultRetention();
     stopImportedBuyerRawRowRetention();
+    stopAvatarProcessing();
     await controlledSignals.stop();
     stopCredentialBinding();
     machine.client.close();

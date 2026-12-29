@@ -152,6 +152,7 @@ interface RobotsRule {
 }
 
 const cache = new Map<string, RobotsRule>();
+const avatarCacheKey = (origin: string) => `avatar:${origin}`;
 const TTL_MS = 60 * 60 * 1000; // 1h（生产可对齐 SourcePolicy）
 export const MAX_ROBOTS_CACHE_ENTRIES = 2_000;
 
@@ -159,12 +160,20 @@ export const MAX_ROBOTS_CACHE_ENTRIES = 2_000;
 export function clearRobotsCache(origin?: string): void {
   if (origin) {
     cache.delete(origin);
+    cache.delete(avatarCacheKey(origin));
     return;
   }
   cache.clear();
 }
 
-function writeRobotsCache(origin: string, rule: RobotsRule): void {
+function writeRobotsCache(origin: string, rule: RobotsRule, avatarImage = false): void {
+  // A header-only 404 is never evidence for general crawls. Likewise, an
+  // oversized response can have different outcomes for the two readers.
+  if (avatarImage && (rule.robotsBasis === '404_absent' || rule.egressCode === 'response_too_large')) {
+    origin = avatarCacheKey(origin);
+  } else {
+    cache.delete(avatarCacheKey(origin));
+  }
   if (cache.has(origin)) cache.delete(origin);
   while (cache.size >= MAX_ROBOTS_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value;
@@ -175,6 +184,8 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 }
 
 export interface RobotsDependencies {
+  /** Private contact photo reads only. Never taken from tool input. */
+  avatarImage?: boolean;
   /** Internal seller homepage only. No permission to skip path checks or the shared reservation. */
   deferredSellerHomepage?: boolean;
   scope?: import('./public-http-pool').PublicHttpScope;
@@ -235,11 +246,12 @@ async function loadRobots(
   admitUrlFailed: () => boolean = () => false,
   nowFn: () => number = Date.now,
   bypassCache = false,
+  avatarImage = false,
 ): Promise<{ readonly rule: RobotsRule; readonly fromCache: boolean }> {
   const nowMs = nowFn();
   if (!bypassCache) {
-    const cached = cache.get(origin);
-    if (cached && nowMs - cached.fetchedAt < (cached.ttlMs ?? TTL_MS)) {
+    const cached = cachedRobotsRule(origin, nowMs, avatarImage);
+    if (cached) {
       return { rule: cached, fromCache: true };
     }
   }
@@ -269,6 +281,7 @@ async function loadRobots(
       timeoutMs: 10_000,
       maxBytes: PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
       maxRedirects: SAME_SITE_REDIRECT_MAX_HOPS,
+      ...(avatarImage ? { skipRobots404Body: true } : {}),
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
     const parsedFinal = URL.parse(res.finalUrl);
@@ -390,7 +403,7 @@ async function loadRobots(
   };
   // 暂时性 DNS 解析失败不写入全局缓存；真限流以短 TTL（>=60s，匹配退避窗口）写入缓存防重复请求。
   if (dnsErrorKind !== 'temporary') {
-    writeRobotsCache(origin, rule);
+    writeRobotsCache(origin, rule, avatarImage);
     // 双键写入：仅当同站跳转最终落到最终 origin 的 `/robots.txt` 时，同时缓存最终 origin，
     // 避免紧随其后抓取最终 origin 页面时重复拉取第 3 次 `/robots.txt`，且不误把首页 HTML 当作最终 origin 的 robots 规则。
     if (
@@ -399,7 +412,7 @@ async function loadRobots(
       finalPath === '/robots.txt' &&
       isAdmissibleSameSiteRedirect(origin, finalOrigin)
     ) {
-      writeRobotsCache(finalOrigin, rule);
+      writeRobotsCache(finalOrigin, rule, avatarImage);
     }
   }
   return { rule, fromCache: false };
@@ -513,9 +526,26 @@ export function advertisedSitemaps(origin: string, text: string): string[] {
   return [...roots];
 }
 
-export function cachedRobotsRule(origin: string, nowMs = Date.now()) {
-  const rule = cache.get(origin);
-  return rule && nowMs - rule.fetchedAt < (rule.ttlMs ?? TTL_MS) ? rule : undefined;
+export function cachedRobotsRule(origin: string, nowMs = Date.now(), avatarImage = false) {
+  const current = (key: string) => {
+    const rule = cache.get(key);
+    return rule && nowMs - rule.fetchedAt < (rule.ttlMs ?? TTL_MS) ? rule : undefined;
+  };
+  const shared = current(origin);
+  // Always respect shared rules and denials. A size error alone says nothing
+  // about the HTTP status, so a photo read must still obtain its own decision.
+  return avatarImage && (!shared || shared.egressCode === 'response_too_large')
+    ? current(avatarCacheKey(origin)) : shared;
+}
+
+/** Additional restriction for personal images. Never grants permission on its
+ * own: callers must also pass the normal broker and evaluateRobotsAccess gates.
+ * Explicit disallows still apply when general website discovery only observes them. */
+export function cachedExplicitRobotsPermission(url: URL, avatarImage = false): boolean {
+  const rule = cachedRobotsRule(url.origin, Date.now(), avatarImage);
+  return !!rule?.known && !!rule.robotsBasis && !rule.homepageOnly && !rule.blockReason &&
+    !matchedRobotsExceptionDomain(url.hostname) && !rule.crossSiteTargetDomain &&
+    !isPathDisallowedByRule(rule, url.pathname + url.search);
 }
 
 /** Scheduling hint only. The actual request must still pass evaluateRobotsAccess. */
@@ -711,7 +741,7 @@ export async function evaluateRobotsAccess(
     fetchedAt = policy.fetchedAt;
   } else {
     const nowFn = dependencies.now ?? Date.now;
-    const cachedBeforeLoad = !dependencies.bypassCache ? cachedRobotsRule(u.origin, nowFn()) : undefined;
+    const cachedBeforeLoad = !dependencies.bypassCache ? cachedRobotsRule(u.origin, nowFn(), dependencies.avatarImage) : undefined;
     if (!cachedBeforeLoad && dependencies.crawlRateLimitFence) {
       const checkNowMs = nowFn();
       const fence = await dependencies.crawlRateLimitFence.check(u.href, checkNowMs);
@@ -746,6 +776,7 @@ export async function evaluateRobotsAccess(
       () => admitUrlFailed,
       dependencies.now,
       dependencies.bypassCache,
+      dependencies.avatarImage,
     );
     dependencies.signal?.throwIfAborted();
     let rateLimitDecision: CrawlRateLimitDecision | undefined;

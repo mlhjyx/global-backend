@@ -72,6 +72,8 @@
 
 [长期回归](../../scripts/regression/discovery-stop.test.mjs)直接调用现有生产逻辑，仅用虚构材料。执行 `node --experimental-strip-types --test scripts/regression/discovery-stop.test.mjs`。本地 full 和 CI 都执行，fast 仅作快速检查。新增长期用例须有明确不变量、正常与失败对照、能使测试失败的反例，并同步登记到仓库检查、本地 full 和 CI。普通临时探针仍留在任务证据目录，不整目录放行。脚本和规则不得依赖个人目录。
 
+[联系人头像回归](../../scripts/regression/contact-avatar.mjs)按文件逐项登记。本地 full 与 CI 的非文档构建均执行 `node scripts/regression/contact-avatar.mjs offline`，用合成输入核对[官网同卡归属](../../apps/api/scripts/test-website-avatar.mts)、[Exa 当次结果和历史回放](../../apps/api/scripts/test-exa-avatar.mts)、[来源授权及请求代理](../../apps/api/scripts/test-avatar-fetch.mts)、[历史补全](../../apps/api/scripts/test-backfill-contact-avatars.mts)和[企业刷新](../../apps/api/scripts/test-avatar-refresh.mts)。重点反例包括跨员工错配、来源撤权、标错后旧照片重新出现和过期任务覆盖进度。仅本地 full 在 API 构建和 Docker 旅程通过后执行 `node scripts/regression/contact-avatar.mjs lifecycle`，通过[隔离数据库与 HTTP](../../apps/api/scripts/test-avatar-lifecycle.mts)核验加密入库、跨空间拒读、审批和撤下。使用已有的固定 PostgreSQL 镜像及合成资料，脚本不拉取镜像或请求真实供应商。
+
 [受管调查的原确认与执行预览](../../scripts/regression/employee-confirmation-evidence.test.mjs)调用已构建的确认、准入与执行服务，使用合成身份和事务。运行 `node --test scripts/regression/employee-confirmation-evidence.test.mjs`。只在首次确认时保存可选的 SaaS 内部引用。同号重放和旧记录不得补写。带引用的新准入须核对原确认人、实际用户与请求发起人。原确认回执不返回该引用，只有通过受管任务核验的新执行预览向 SaaS 返回原依据。引用本身不授予执行权。发布时先迁移引擎库，再切兼容引擎，最后按同版本合同切换 SaaS。真实迁移、历史数据、数据库隔离及跨服务一致性须另外核验。
 
 [员工停权后的原调查保护](../../scripts/regression/employee-discovery-protection.test.mjs)用独立合成身份核登记与查回的用途、签发有效期、路由范围、重放和冲突。构建后执行 `node --test scripts/regression/employee-discovery-protection.test.mjs`。涉及原单写入时另用临时 PostgreSQL 验证同单并发、回滚、行级隔离和旧版兼容，保留[保护登记的边界](../../packages/contracts/INTEGRATION.md#员工暂停后的原单保护)。

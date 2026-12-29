@@ -62,15 +62,17 @@ after(() => mock.restoreAll());
 function vector(action, { contactRevision = null, q = '杭州' } = {}) {
   const iat = Math.floor(Date.now() / 1000);
   const method = ['query', 'detail', 'legacy-handoff'].includes(action) ? 'list' :
-    ['delivery', 'company-check'].includes(action) ? 'delivery' : 'contacts';
+    ['delivery', 'company-check'].includes(action) ? 'delivery' :
+    ['avatars', 'avatar'].includes(action) ? 'avatars' : 'contacts';
   const path = '/api/v1/employee-leads' + (method === 'list' ? '' : '/' + relation.leadId + '/' + method);
-  const list = action === 'query', single = action === 'verify';
+  const list = action === 'query', single = action === 'verify' || action === 'avatar';
   const lead = { ...relation, engagementId: id(11), engagementVersion: 2 };
   const ref = { deliveryId: id(12), qualifiedLeadId: id(13), qualificationEventId: id(14), contactRevision };
   const delivery = { ...ref, snapshotVersion: 2, icpVersion: 3, evidenceDigest: hash('event'),
     validUntil: iso(iat + 60), deliveredAt: iso(iat - 60) };
   const target = method === 'list' ? lead : { ...lead, ...ref,
-    contactSetDigest: hash(method === 'contacts' ? [contactId] : []), ...(single && { contactId, contactPointId }) };
+    contactSetDigest: hash(['contacts', 'avatars'].includes(method) ? [contactId] : []), ...(single && { contactId, contactPointId }),
+    ...(action === 'avatar' && { avatarVersion: id(88) }) };
   const legacy = ['legacy-handoff', 'company-check', 'verify'].includes(action);
   const claim = { v: 1, actorKind: 'employee', enterpriseId: legacy ? null : id(15),
     membershipId, sessionRef, authorityRef: hash('grant'), requestId: id(16), issuedAt: iat,
@@ -83,7 +85,7 @@ function vector(action, { contactRevision = null, q = '杭州' } = {}) {
   const read = bindEmployeeLeadRequest(parseEmployeeLeadToken(jwt, header, audience, 'workspace', 'roles'), method, request);
   const row = { ...(list ? relation : lead), sellerBinding: 'resolveFromIcp', expectedSellerId: null,
     ...(method !== 'list' && delivery), ...(action === 'detail' && { deliveries: [delivery] }),
-    ...(action === 'candidates' && { contactIds: [contactId] }), ...(single && { contactId, contactPointId }) };
+    ...(['candidates','avatars'].includes(action) && { contactIds: [contactId] }), ...(single && { contactId, contactPointId }) };
   const reply = { allowed: true, complete: true, requestId: claim.requestId, requestDigest: claim.requestDigest,
     workspaceId: workspace, membershipId, sessionRef, authorityRef: claim.authorityRef, action, purpose: claim.purpose,
     fieldProfile: action, scopeVersion: hash('scope'), validUntil: iso(iat + 14), rows: [row] };
@@ -107,14 +109,23 @@ async function authenticate({ jwt, request, method }, protectedHeader = header, 
   }
 }
 
-test('all three GET handlers actually install authentication, scope and no-store metadata', () => {
+test('all employee GET handlers actually install authentication, scope and no-store metadata', () => {
   assert.deepEqual(Reflect.getMetadata(GUARDS_METADATA, EmployeeLeadController), [AuthGuard, ScopesGuard]);
   assert.equal(Reflect.getMetadata(PATH_METADATA, EmployeeLeadController), 'employee-leads');
-  for (const [name, path] of Object.entries({ list: '/', delivery: ':leadId/delivery', contacts: ':leadId/contacts' })) {
+  for (const [name, path] of Object.entries({ list: '/', delivery: ':leadId/delivery', contacts: ':leadId/contacts', avatars: ':leadId/avatars' })) {
     const fn = EmployeeLeadController.prototype[name];
     assert.equal(Reflect.getMetadata(METHOD_METADATA, fn), RequestMethod.GET);
     assert.equal(Reflect.getMetadata(PATH_METADATA, fn), path);
     assert.deepEqual(Reflect.getMetadata(HEADERS_METADATA, fn), [{ name: 'Cache-Control', value: 'private, no-store' }]);
+  }
+});
+
+test('avatar and contact credentials are restricted to their own route', () => {
+  for (const action of ['candidates', 'verify', 'avatars', 'avatar']) {
+    const v = vector(action);
+    const other = ['avatars', 'avatar'].includes(action) ? 'contacts' : 'avatars';
+    const originalUrl = '/api/v1/employee-leads/' + relation.leadId + '/' + other;
+    assert.throws(() => bindEmployeeLeadRequest(v.read, other, { ...v.request, originalUrl }), denied('TOKEN_SCOPE_INVALID'));
   }
 });
 
@@ -136,7 +147,7 @@ test('exclusive scope and optional, dedicated authority configuration', () => {
   assert.equal(readEmployeeLeadReadConfig({ ...config, MACHINE_BOOTSTRAP_CERT_FILE: config.EMPLOYEE_LEAD_AUTHORITY_CERT_FILE }), null);
 });
 
-for (const action of ['query', 'detail', 'legacy-handoff', 'delivery', 'company-check', 'candidates', 'verify']) {
+for (const action of ['query', 'detail', 'legacy-handoff', 'delivery', 'company-check', 'candidates', 'verify', 'avatars', 'avatar']) {
   test('signed action, actual guard metadata and T2 response agree: ' + action, async () => {
     const v = vector(action);
     const ctx = await authenticate(v);
@@ -326,7 +337,7 @@ function resourceTables(state, v) {
           return match ? [{ contactId }] : [];
         }
         assert.deepEqual(where.contact, { workspaceId: workspace, companyId });
-        assert.equal(where.id, v.reply.action === 'verify' ? contactPointId : undefined);
+        assert.equal(where.id, ['verify','avatar'].includes(v.reply.action) ? contactPointId : undefined);
         state.personalReads.push('point');
         return state.points.filter(p => p.contactId === contactId && (!where.id || p.id === where.id));
       },
@@ -430,6 +441,7 @@ function integration(t, v) {
       state.audits.push(data);
     } },
   };
+  state.tx = tx;
   const prisma = { withWorkspace: async (ws, fn, options) => {
     assert.equal(ws, workspace);
     assert.equal(options.isolationLevel, 'RepeatableRead');
@@ -910,4 +922,79 @@ test('delivery redacts unsupported domain and country just like the summary', as
   assert.equal(data.companyName, summary.companyName);
   assert.equal(data.domain, null);
   assert.equal(data.country, null);
+});
+
+function assignedAvatar(t, action, legacy = false) {
+  const v = vector(action);
+  if (legacy) {
+    v.jwt.employeeLeadRead = { ...v.jwt.employeeLeadRead, purpose: 'legacy.assigned-avatar', enterpriseId: null };
+    v.reply.purpose = 'legacy.assigned-avatar';
+  }
+  const state = integration(t, v);
+  const { seal } = require('./dist/contact-avatar/policy.js');
+  const avatarVersion = id(88), origin = 'https://' + summary.domain;
+  const contentBase64 = Buffer.from('synthetic private image').toString('base64');
+  Object.assign(process.env, {
+    CONTACT_AVATAR_ENABLED: 'true', CONTACT_AVATAR_WORKSPACES: workspace, CONTACT_AVATAR_EMPLOYEE_WORKSPACES: workspace,
+    CONTACT_AVATAR_GRANTS: JSON.stringify([{workspaceId:workspace, source:'website', origin, ref:'employee-fixture',
+      store:true, display:true, until:new Date(Date.now()+60000).toISOString()}]),
+  });
+  const photo = {id:avatarVersion, companyId, contactId, workspaceId:workspace, source:'website', origin,
+    status:'APPROVED', grantRef:'employee-fixture', observedAt:new Date(), expiresAt:new Date(Date.now()+60000),
+    thumbnail:seal(workspace,avatarVersion,contentBase64,true),
+    sourceCipher:seal(workspace,avatarVersion,JSON.stringify({fullName:person.name,source:'website',
+      evidence:'same_card',pageUrl:sourceUrl,imageUrl:origin+'/sam.jpg'}))};
+  const {tx} = state;
+  const profiles = tx.canonicalContact.findMany;
+  tx.canonicalContact.findMany = async args => {
+    if (args.include?.company) return [{...state.contact,fullName:person.name,contactPoints:[],
+      company:{domain:summary.domain,name:summary.companyName,status:'ENRICHED'}}];
+    if (!args.where.id) return [{fullName:person.name}];
+    return profiles(args);
+  };
+  const evidence = tx.fieldEvidence.findMany;
+  tx.fieldEvidence.findMany = async args => args.where.entityType ? evidence(args) : [{
+    ...state.profile, entityType:'contact',field:'person.page_binding',dataClass:'red',
+    value:encryptPii(JSON.stringify({companyId,status:'CURRENT'}),{workspaceId:workspace,purpose:PII_PURPOSE.FIELD_EVIDENCE_VALUE}),
+  }];
+  tx.sanctionsScreeningResult.findFirst = async () => null;
+  tx.contactAvatar = {findMany:async ({where,omit})=>{
+    assert.equal(where.workspaceId,workspace);
+    assert.equal(where.companyId,companyId);
+    assert.deepEqual(where.contactId.in,[contactId]);
+    assert.equal(where.status,'APPROVED');
+    assert.equal(where.id,action==='avatar'?avatarVersion:undefined);
+    assert.equal(omit.thumbnail,action==='avatars');
+    return state.revoked ? [] : [photo];
+  }};
+  return {state,v,avatarVersion,contentBase64};
+}
+for(const action of ['avatars','avatar']) for(const legacy of [false,true]){
+  test('employee photo uses exact assignment, current version and audited point: '+action+' legacy='+legacy,async t=>{
+    const {state,avatarVersion,contentBase64}=assignedAvatar(t,action,legacy);
+    const {data}=await state.run();
+    assert.deepEqual(data.contacts,[{...person,avatarVersion,...(action==='avatar'?{contentBase64}:{})}]);
+    assert.equal(state.audits.length,2);
+    assert.ok(state.audits.every(record=>record.fieldClasses.includes('contact_avatar')));
+    assert.ok(!JSON.stringify(state.audits).includes(contentBase64));
+    state.revoked=true;
+    if(action==='avatar') await assert.rejects(state.run(),denied('EMPLOYEE_LEAD_NOT_FOUND'));
+    else assert.deepEqual((await state.run()).data.contacts,[]);
+  });
+}
+test('employee photo release fails on missing enrollment or mid-read revocation',async t=>{
+  const {state}=assignedAvatar(t,'avatar');
+  process.env.CONTACT_AVATAR_EMPLOYEE_WORKSPACES=id(99);
+  await assert.rejects(state.run(),denied('CUSTOMER_ACTION_DENIED'));
+  process.env.CONTACT_AVATAR_EMPLOYEE_WORKSPACES=workspace;
+  state.afterRead=()=>{state.revoked=true;};
+  await assert.rejects(state.run(),denied('EMPLOYEE_LEAD_NOT_FOUND'));
+});
+test('legacy draft and generic contact tokens cannot request employee photos',()=>{
+  const photo=vector('avatar').jwt, generic=vector('candidates').jwt;
+  for(const [jwt,override] of [[photo,{purpose:'legacy.assigned-draft'}],[generic,{purpose:'legacy.assigned-avatar'}],
+    [photo,{target:{...photo.employeeLeadRead.target,avatarVersion:'bad'}}],[photo,{target:{...photo.employeeLeadRead.target,contactId:id(77)}}]]){
+    const claim={...jwt.employeeLeadRead,...override};
+    assert.throws(()=>parseEmployeeLeadToken({...jwt,employeeLeadRead:claim},header,audience,'workspace','roles'));
+  }
 });

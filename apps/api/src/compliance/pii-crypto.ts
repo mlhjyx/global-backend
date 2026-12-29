@@ -39,6 +39,8 @@ const MAX_CACHED_SCOPE_SUBKEYS = 4096;
 
 export const PII_PURPOSE = Object.freeze({
   DEFAULT: 'default',
+  AVATAR_SOURCE: 'ContactAvatar.source',
+  AVATAR_WEBP: 'ContactAvatar.thumbnail',
   CANONICAL_CONTACT_FULL_NAME: 'CanonicalContact.fullName',
   CONTACT_POINT_VALUE: 'ContactPoint.value',
   FIELD_EVIDENCE_VALUE: 'FieldEvidence.value',

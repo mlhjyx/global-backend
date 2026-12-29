@@ -1,3 +1,4 @@
+import { transferExaAvatar } from '../adapters/exa-people-avatar';
 import { placeDetails, type GooglePlaceDetails } from '../discovery/google-place-details';
 import type { SearchMarket } from '../discovery/search-localization';
 import { rememberSearchJudgeEvidence, searchJudgeSourceEnabled, type SearchJudgeSource } from './search-judge-snippets';
@@ -627,7 +628,7 @@ export function createBraveSearchTool(
 
 export const braveSearchTool = createBraveSearchTool();
 
-function durablePersonSearchHits(hits: readonly SearchProviderHit[]): SearchProviderResultItem[] {
+function durablePersonSearchHits(hits: readonly SearchProviderHit[], liveExaWorkspace?: string): SearchProviderResultItem[] {
   return hits
     .flatMap((hit): SearchProviderResultItem[] => {
       const url = normalizeSocialProfileUrl(hit?.url);
@@ -635,14 +636,14 @@ function durablePersonSearchHits(hits: readonly SearchProviderHit[]): SearchProv
       const title = redactSocialSearchText(hit.title, TITLE_MAX_CHARS);
       const snippet = redactSocialSearchText(hit.snippet);
       const highlights = redactSocialSearchHighlights(hit.highlights);
-      return [
-        {
-          url,
-          ...(title !== undefined ? { title } : {}),
-          ...(snippet !== undefined ? { snippet } : {}),
-          ...(highlights !== undefined ? { highlights } : {}),
-        },
-      ];
+      const result = {
+        url,
+        ...(title !== undefined ? { title } : {}),
+        ...(snippet !== undefined ? { snippet } : {}),
+        ...(highlights !== undefined ? { highlights } : {}),
+      };
+      if (liveExaWorkspace) transferExaAvatar(hit, result, liveExaWorkspace);
+      return [result];
     })
     .slice(0, SEARCH_PROVIDER_MAX_RESULTS);
 }
@@ -781,7 +782,7 @@ export function createSocialExaPeopleTool(
         },
       );
       return {
-        data: { results: durablePersonSearchHits(response.hits) },
+        data: { results: durablePersonSearchHits(response.hits, ctx.workspaceId) },
         costCents: response.billed ? EXA_REQUEST_COST_CENTS : 0,
       };
     },
