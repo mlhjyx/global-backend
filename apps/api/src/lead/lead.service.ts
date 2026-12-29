@@ -26,6 +26,7 @@ import {
   leadCandidateBatchRef,
 } from './lead-qualified-snapshot';
 import { buildLeadPackage, type LeadPackage } from './lead-package';
+import { packageRecommendation, type PackageRecommendation } from './lead-package-recommendation';
 import { allowsUnboundBuyer, pendingBuyerGapFields, verifiedBuyerProof } from '../discovery/buyer-verification';
 import { companyWebsiteDisplayAllowed, loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
 import { companyChannelEventsEnabled } from './company-channel-delivery';
@@ -403,7 +404,7 @@ export class LeadService {
    * 交付读模型（设计 §2/§3）：只读事务里组装 `LeadPackage`，不含具名联系人，只要 `acquisition:read`。
    * 与 accept 快照、周报同一口径；合成来源（historical sandbox）不进产品读取。
    */
-  async leadPackage(ctx: RequestContext, leadId: string): Promise<LeadPackage> {
+  async leadPackage(ctx: RequestContext, leadId: string): Promise<LeadPackage & PackageRecommendation> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       // 鲜度按联系人 ID 查证据；公司渠道与人员联系点重合时，交付前另作排除。
       const found = await tx.lead.findUnique({
@@ -452,7 +453,7 @@ export class LeadService {
         !['REJECTED', 'SUPPRESSED'].includes(lead.status) &&
         await lockedBuyerRevision(tx, { workspaceId: ctx.workspaceId, icpId: lead.icpId, runId },
           company.id, company.domain, lead.fitReasons);
-      return buildLeadPackage({
+      const pkg = buildLeadPackage({
         lead: leadFields,
         buyerContactEligible, buyerSource, buyerEvidenceUnavailable,
         company,
@@ -473,6 +474,9 @@ export class LeadService {
           company.attributes, manufacturerProofExpiresAt,
         ),
       });
+      // Match the list's visibility check on the original row, before the
+      // display-only buyer projection. Keep this out of qualification events.
+      return { ...pkg, ...packageRecommendation(ctx, found, undeliverable) };
     }, { isolationLevel: 'RepeatableRead' });
   }
 

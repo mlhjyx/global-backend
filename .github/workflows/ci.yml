@@ -107,6 +107,7 @@ jobs:
           node --test scripts/regression/document-signing.test.mjs
           node --test scripts/regression/document-limits-bytes.test.mjs
           node --test scripts/regression/employee-lead-read.test.mjs
+          node --test scripts/regression/outreach-lead-package.test.mjs
           node --test scripts/regression/employee-resource-read.test.mjs scripts/regression/employee-run-results.test.mjs scripts/regression/employee-document-evidence.test.mjs
           node --test scripts/regression/employee-confirmation-evidence.test.mjs
           node --test scripts/regression/employee-discovery-protection.test.mjs

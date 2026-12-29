@@ -138,6 +138,7 @@ function runChecks({ changed, base, head }) {
         add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
         add('document-limits-bytes', run(process.execPath, ['--test', 'scripts/regression/document-limits-bytes.test.mjs']));
         add('employee-lead-read', run(process.execPath, ['--test', 'scripts/regression/employee-lead-read.test.mjs']));
+        add('outreach-lead-package', run(process.execPath, ['--test', 'scripts/regression/outreach-lead-package.test.mjs']));
         add('employee-resource-read', run(process.execPath, [
           '--test', 'scripts/regression/employee-resource-read.test.mjs', 'scripts/regression/employee-run-results.test.mjs',
           'scripts/regression/employee-document-evidence.test.mjs',

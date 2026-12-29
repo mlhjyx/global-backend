@@ -174,6 +174,15 @@ const LEAD_PACKAGE_SCHEMA = {
   properties: {
     lead_id: { type: 'string', format: 'uuid' },
     status: { type: 'string' },
+    outreach_recommendation: {
+      type: 'object',
+      description: '仅后台按原单核验这条线索的当前推荐条件，不代表允许发送。缺少时不能确认。',
+      required: ['icp_id', 'recommended'],
+      properties: {
+        icp_id: { type: 'string', format: 'uuid' },
+        recommended: { type: 'boolean' },
+      },
+    },
     company: {
       type: 'object',
       required: ['canonical_company_id', 'name', 'domain', 'country', 'city'],
