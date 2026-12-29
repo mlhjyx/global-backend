@@ -43,6 +43,7 @@ export async function processNext(
   fetchImage?: (url: string) => Promise<Buffer>,
   broker?: AvatarFetchContext['broker'],
   signal?: AbortSignal,
+  candidateId?: string,
 ) {
   if (!avatarEnabled(workspaceId)) return 'DISABLED';
   if (!fetchImage && !broker) throw Error('AVATAR_BROKER_REQUIRED');
@@ -50,6 +51,7 @@ export async function processNext(
     const [next] = await tx.$queryRaw<{ id: string }[]>`
       SELECT pending.id FROM public.contact_avatar pending
       WHERE pending.workspace_id=${workspaceId}::uuid AND pending.status='QUEUED' AND pending.expires_at>now()
+        AND (${candidateId ?? null}::uuid IS NULL OR pending.id=${candidateId ?? null}::uuid)
         AND (pending.retry_at IS NULL OR pending.retry_at<=now())
         -- Prefer an existing Exa observation for this person only. Keep the
         -- website fallback available if the photo fails or is rejected.
@@ -145,8 +147,10 @@ export async function processNext(
     await holdSharedPhoto(tx, fresh, keys);
     if (blocked) return 'SKIPPED';
     await audit(tx, fresh, 'store');
-    if (current.candidate.source === 'exa' && current.candidate.exaEmployer &&
-        await publishPhoto(tx, fresh, keys)) return 'APPROVED';
+    const canAutoApprove =
+      (current.candidate.source === 'exa' && Boolean(current.candidate.exaEmployer)) ||
+      (current.candidate.source === 'website' && current.grant.autoApprove === true);
+    if (canAutoApprove && (await publishPhoto(tx, fresh, keys))) return 'APPROVED';
     return 'REVIEW';
   });
 }

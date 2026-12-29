@@ -14,7 +14,13 @@ export type Candidate = ContactAvatarCandidate & {
   pageGrantRef?: string;
   exaEmployer?: { name: string; domain?: string };
 };
-export type Grant = { ref: string; until: Date; pageRef?: string };
+export type Grant = {
+  ref: string;
+  until: Date;
+  pageRef?: string;
+  allowUnlistedDomains?: boolean;
+  autoApprove?: boolean;
+};
 export const hashKey = (...values: string[]) =>
   createHash('sha256').update(JSON.stringify(values)).digest('hex');
 
@@ -48,6 +54,7 @@ function lookupGrant(
   source: string,
   origin: string,
   media?: { page: URL; image: URL },
+  allowWildcard = true,
 ): Grant | null {
   if (
     !avatarEnabled(workspaceId) ||
@@ -57,18 +64,25 @@ function lookupGrant(
   try {
     const list = JSON.parse(process.env.CONTACT_AVATAR_GRANTS ?? '[]');
     if (!Array.isArray(list)) return null;
-    const found = list.filter(
-      (g) =>
-        g?.workspaceId === workspaceId &&
-        g.source === source &&
-        g.origin === origin &&
-        (media
-          ? g.pageOrigin === media.page.origin &&
-            typeof g.pathPrefix === 'string' &&
-            /^(?:\/[A-Za-z0-9_-]+){2,}\/$/u.test(g.pathPrefix) &&
-            media.image.pathname.startsWith(g.pathPrefix)
-          : g.pageOrigin === undefined && g.pathPrefix === undefined),
-    );
+    const matchEntry = (g: Record<string, unknown>, targetOrigin: string) =>
+      g?.workspaceId === workspaceId &&
+      g.source === source &&
+      g.origin === targetOrigin &&
+      (media
+        ? g.pageOrigin === media.page.origin &&
+          typeof g.pathPrefix === 'string' &&
+          /^(?:\/[A-Za-z0-9_-]+){2,}\/$/u.test(g.pathPrefix) &&
+          media.image.pathname.startsWith(g.pathPrefix)
+        : g.pageOrigin === undefined && g.pathPrefix === undefined);
+    const exact = list.filter((g) => g && typeof g === 'object' && matchEntry(g, origin));
+    // Allow an explicit workspace-wide website grant (origin: "*") so tenants do
+    // not have to hand-list hundreds of customer company domains individually.
+    const found =
+      exact.length > 0
+        ? exact
+        : allowWildcard && !media && source === 'website'
+          ? list.filter((g) => g && typeof g === 'object' && matchEntry(g, '*'))
+          : [];
     if (found.length !== 1) return null;
     const g = found[0];
     if (
@@ -80,7 +94,13 @@ function lookupGrant(
     )
       return null;
     const until = new Date(g.until);
-    return until.getTime() > Date.now() ? { ref: g.ref, until } : null;
+    if (!(until.getTime() > Date.now())) return null;
+    return {
+      ref: g.ref,
+      until,
+      ...(g.allowUnlistedDomains === true ? { allowUnlistedDomains: true } : {}),
+      ...(g.autoApprove === true ? { autoApprove: true } : {}),
+    };
   } catch {
     return null;
   }
@@ -125,15 +145,17 @@ export function validWebsiteImageLocator(page: URL, image: URL): boolean {
 
 export function websiteImageGrant(workspaceId: string, page: URL, image: URL): Grant | null {
   if (!validWebsiteImageLocator(page, image)) return null;
-  const site = photoGrant(workspaceId, 'website', page.origin);
-  if (!site || page.origin === image.origin) return site;
+  if (page.origin === image.origin) return photoGrant(workspaceId, 'website', page.origin);
+  const site = lookupGrant(workspaceId, 'website', page.origin, undefined, false);
+  if (!site) return null;
   const media = lookupGrant(workspaceId, 'website', image.origin, {
     page,
     image,
   });
   return (
     media && {
-      ...media,
+      ref: media.ref,
+      ...(site.autoApprove && media.autoApprove ? { autoApprove: true } : {}),
       pageRef: site.ref,
       until: new Date(Math.min(+media.until, +site.until)),
     }
@@ -196,36 +218,36 @@ export async function candidatePermission(
   const image = new URL(c.imageUrl);
   const paths = c.source === 'exa'
     ? await checkPaths(tx, [image], cache, Boolean(exaProfilePhotoPath(c.imageUrl)))
-    : await permittedPaths(tx, [new URL(c.pageUrl), image], cache);
+    : await permittedPaths(tx, [new URL(c.pageUrl), image], cache, grant.allowUnlistedDomains === true);
   return paths && { grant, paths };
 }
 
-export function permittedPaths(tx: Tx, urls: URL[], cache?: Map<string, Promise<Policy[]>>) {
-  return checkPaths(tx, urls, cache, false);
+export function permittedPaths(
+  tx: Tx,
+  urls: URL[],
+  cache?: Map<string, Promise<Policy[]>>,
+  allowUnlisted = false,
+) {
+  return checkPaths(tx, urls, cache, allowUnlisted);
 }
 
 async function checkPaths(
-  tx: Tx, urls: URL[], cache: Map<string, Promise<Policy[]>> | undefined, grantedExaImage: boolean,
+  tx: Tx, urls: URL[], cache: Map<string, Promise<Policy[]>> | undefined, allowUnlisted: boolean,
 ) {
-  const domains = [...new Set(urls.flatMap((u) => sourcePolicyDomainSuffixes(u.hostname)))];
-  const key = JSON.stringify([grantedExaImage, domains]);
-  const query =
-    cache?.get(key) ??
-    tx.sourcePolicy.findMany({
-      where: { domain: grantedExaImage ? {
-        in: domains.flatMap(d => [d, 'www.' + d, d + '.', 'www.' + d + '.']),
-        mode: 'insensitive',
-      } : { in: domains } },
-    });
-  cache?.set(key, query);
+  // Equality in SQL misses legacy Unicode, case and trailing-dot spellings.
+  // A truncated list cannot establish that an overriding denial is absent.
+  const limit = 5000;
+  const query = cache?.get('all') ?? Promise.resolve(tx.sourcePolicy.findMany({ take: limit }));
+  cache?.set('all', query);
   const policies = await query;
+  if (policies.length >= limit) return null;
   let days = 30;
   let delay = 0;
   for (const u of urls) {
     const applicable = matchSourcePolicyDomains(policies, sourcePolicyDomainSuffixes(u.hostname));
     if (!applicable.length) {
       // The standard http.get path still checks live robots and host limits.
-      if (!grantedExaImage) return null;
+      if (!allowUnlisted) return null;
       delay = Math.max(delay, 2000);
       continue;
     }

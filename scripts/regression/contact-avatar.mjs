@@ -7,6 +7,7 @@ export const avatarOffline = [
   'apps/api/scripts/test-exa-avatar.mts',
   'apps/api/scripts/test-avatar-fetch.mts',
   'apps/api/scripts/test-backfill-contact-avatars.mts',
+  'apps/api/scripts/test-backfill-linkedin-avatars.mts',
   'apps/api/scripts/test-avatar-refresh.mts',
 ];
 export const avatarLifecycle = 'apps/api/scripts/test-avatar-lifecycle.mts';

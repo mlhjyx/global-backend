@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { randomBytes } from 'node:crypto';
 import { parseAvatarBackfillArgs } from './backfill-contact-avatars.mts';
+import { candidatePermission, permittedPaths, websiteImageGrant, type Tx } from '../src/contact-avatar/policy';
 import { runContactAvatarBackfill } from '../src/contact-avatar/backfill';
 import { encryptPii, PII_PURPOSE } from '../src/compliance/pii-crypto';
 import type { PrismaService } from '../src/prisma/prisma.service';
@@ -257,4 +258,120 @@ test('applying without a broker or an injected fixture does not fall back to net
   assert.equal(result.failedPages, 1);
   assert.equal(result.fetched, 0);
   assert.equal(x.seen.size, 0);
+});
+
+test('workspace-wide website grant allows unlisted customer domains while explicit source_policy denial still blocks', async t => {
+  const x = fixture(t);
+  process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([
+    {
+      workspaceId,
+      source: 'website',
+      origin: '*',
+      allowUnlistedDomains: true,
+      autoApprove: true,
+      ref: 'workspace-website-wide',
+      store: true,
+      display: true,
+      until: '2099-12-31T00:00:00Z',
+    },
+  ]);
+  // Unlisted domain (no matching source_policy row) succeeds under workspace-wide grant.
+  x.policy.domain = 'other-domain.invalid';
+  const ok = await runContactAvatarBackfill(x.db, { workspaceId, apply: true }, async (_page, delay) => {
+    assert.equal(delay, 2000);
+    return html;
+  });
+  assert.equal(ok.fetched, 1);
+  assert.equal(ok.queued, 2);
+
+  // Explicit denial in source_policy STILL overrides the workspace-wide grant.
+  const denied = fixture(t);
+  process.env.CONTACT_AVATAR_GRANTS = JSON.stringify([
+    {
+      workspaceId,
+      source: 'website',
+      origin: '*',
+      allowUnlistedDomains: true,
+      ref: 'workspace-website-wide',
+      store: true,
+      display: true,
+      until: '2099-12-31T00:00:00Z',
+    },
+  ]);
+  denied.policy.termsStatus = 'DENIED';
+  const blocked = await runContactAvatarBackfill(denied.db, { workspaceId, apply: true }, denied.fetchPage);
+  assert.equal(blocked.eligible, 0);
+  assert.equal(denied.calls(), 0);
+});
+
+test('cross-origin portrait needs both exact grants and cannot inherit unlisted or media-only approval', t => {
+  fixture(t);
+  const page = new URL(url);
+  const image = new URL('https://media.example.org/site/images/portrait.jpg');
+  const site = { ...JSON.parse(process.env.CONTACT_AVATAR_GRANTS!)[0], allowUnlistedDomains: true };
+  const media = { ...site, origin: image.origin, pageOrigin: page.origin, pathPrefix: '/site/images/', ref: 'media', autoApprove: true };
+  const wildcard = { ...site, origin: '*', autoApprove: true };
+  const grant = (...list: unknown[]) => {
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify(list);
+    return websiteImageGrant(workspaceId, page, image);
+  };
+  assert.equal(grant(wildcard, media), null);
+  assert.equal(grant(site, wildcard), null);
+  assert.equal(grant(site, { ...media, pageOrigin: 'https://other.example.org' }), null);
+  assert.equal(grant(site, { ...media, pathPrefix: '/other/images/' }), null);
+  const approvedMediaOnly = grant(wildcard, site, media);
+  assert.ok(approvedMediaOnly);
+  assert.equal(approvedMediaOnly.allowUnlistedDomains, undefined);
+  assert.equal(approvedMediaOnly.autoApprove, undefined);
+  assert.equal(grant({ ...site, autoApprove: true }, { ...media, autoApprove: false })?.autoApprove, undefined);
+  assert.equal(grant({ ...site, autoApprove: true }, media)?.autoApprove, true);
+  grant(wildcard);
+  assert.equal(websiteImageGrant(workspaceId, page, new URL('/photo.jpg', page))?.allowUnlistedDomains, true);
+});
+
+test('cached unlisted lookup canonicalizes suspended Unicode, case and trailing dots before granting', async () => {
+  let reads = 0;
+  const tx = { sourcePolicy: { async findMany(args?: unknown) {
+    reads++;
+    assert.deepEqual(args, { take: 5000 });
+    return ['bücher.de', 'WWW.EXAMPLE.ORG.'].map(domain => ({ domain, reviewStatus: 'SUSPENDED' }));
+  } } } as unknown as Tx;
+  const cache = new Map();
+  assert.ok(await permittedPaths(tx, [new URL('https://example.com/team')], cache, true));
+  for (const host of ['www.xn--bcher-kva.de', 'team.xn--bcher-kva.de', 'example.org']) {
+    assert.equal(await permittedPaths(tx, [new URL('https://' + host + '/team')], cache, true), null);
+  }
+  assert.equal(reads, 1);
+});
+
+test('seven grant combinations respect canonical denials and mandatory cross-origin registrations', async t => {
+  const { policy } = fixture(t);
+  const site = { ...JSON.parse(process.env.CONTACT_AVATAR_GRANTS!)[0], origin: 'https://xn--bcher-kva.de' };
+  const wildcard = { ...site, origin: '*', allowUnlistedDomains: true };
+  const media = { ...site, origin: 'https://cdn.example.com', pageOrigin: site.origin, pathPrefix: '/site/images/' };
+  const allowed = { ...policy, domain: 'xn--bcher-kva.de' };
+  const allowedMedia = { ...policy, domain: 'cdn.example.com' };
+  const denied = { ...policy, domain: 'bücher.de', reviewStatus: 'SUSPENDED' };
+  const deniedMedia = { ...denied, domain: 'WWW.CDN.EXAMPLE.COM.' };
+  const check = async (grants: unknown[], policies: unknown[], external: boolean) => {
+    process.env.CONTACT_AVATAR_GRANTS = JSON.stringify(grants);
+    const tx = { sourcePolicy: { async findMany(args: unknown) {
+      assert.deepEqual(args, { take: 5000 });
+      return policies;
+    } } } as unknown as Tx;
+    return candidatePermission(tx, workspaceId, {
+      source: 'website', evidence: 'personal_channel', pageUrl: site.origin + '/team',
+      imageUrl: (external ? media : site).origin + '/site/images/portrait.jpg',
+    });
+  };
+  assert.ok(await check([site], [allowed], false));
+  assert.ok(await check([site, media], [allowed, allowedMedia], true));
+  assert.equal(await check([wildcard], [allowed, denied], false), null);
+  assert.equal(await check([site], [allowed, denied], false), null);
+  assert.equal(await check([wildcard, site], [allowed, denied], false), null);
+  assert.equal(await check([site, media], [allowed, allowedMedia, denied], true), null);
+  assert.equal(await check([site, media], [allowed, allowedMedia, deniedMedia], true), null);
+  assert.equal(await check([wildcard, media], [allowed, allowedMedia], true), null);
+  assert.equal(await check([site, media], [allowed], true), null);
+  assert.equal(await check([wildcard], Array(5000).fill(allowed), false), null);
 });

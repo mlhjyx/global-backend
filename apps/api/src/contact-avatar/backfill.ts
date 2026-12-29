@@ -159,6 +159,7 @@ export async function runContactAvatarBackfill(
     result.scannedPages++;
     result.scannedPeople += page.people;
     const url = httpsUrl(page.url);
+    const siteGrant = url ? photoGrant(workspaceId, 'website', url.origin) : null;
     if (
       !url ||
       !isValidCanonicalOrigin(url.origin) ||
@@ -166,7 +167,7 @@ export async function runContactAvatarBackfill(
       isNewsPageUrl(page.url) ||
       isStatutoryDisclosurePageUrl(page.url) ||
       !page.ids.length ||
-      !photoGrant(workspaceId, 'website', url.origin)
+      !siteGrant
     ) {
       result.skipped += page.people;
       continue;
@@ -193,8 +194,13 @@ export async function runContactAvatarBackfill(
         if (t && counts.get(normEvalName(t.person.fullName)) === 1) targets.push(t);
       }
     }
-    const paths = targets.length && (await db.withWorkspace(workspaceId, (tx) => permittedPaths(tx, [url])));
-    if (!paths || !photoGrant(workspaceId, 'website', url.origin)) {
+    const currentGrant = photoGrant(workspaceId, 'website', url.origin);
+    const allowUnlisted = currentGrant?.allowUnlistedDomains === true;
+    const paths =
+      targets.length &&
+      currentGrant &&
+      (await db.withWorkspace(workspaceId, (tx) => permittedPaths(tx, [url], undefined, allowUnlisted)));
+    if (!paths || !currentGrant) {
       result.skipped += page.people;
       continue;
     }
@@ -214,11 +220,17 @@ export async function runContactAvatarBackfill(
           source: 'website',
           signal,
           authorizeExternalAction: async () => {
-            if (signal?.aborted || !photoGrant(workspaceId, 'website', url.origin)) return false;
+            const liveGrant = photoGrant(workspaceId, 'website', url.origin);
+            if (signal?.aborted || !liveGrant) return false;
+            const liveAllowUnlisted = liveGrant.allowUnlistedDomains === true;
             for (const target of targets) {
               const stillEligible = await db.withWorkspace(workspaceId, async (tx) => {
                 const now = await eligible(tx, workspaceId, page, target.contactId);
-                return !!now && now.fingerprint === target.fingerprint && !!(await permittedPaths(tx, [url]));
+                return (
+                  !!now &&
+                  now.fingerprint === target.fingerprint &&
+                  !!(await permittedPaths(tx, [url], undefined, liveAllowUnlisted))
+                );
               });
               if (stillEligible) return !signal?.aborted && !!photoGrant(workspaceId, 'website', url.origin);
             }

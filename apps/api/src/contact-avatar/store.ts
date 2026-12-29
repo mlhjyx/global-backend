@@ -55,29 +55,37 @@ export function usableAvatarPoint(p: ContactPoint) {
 }
 
 // Encrypted raw URL equality misses tracking parameters and regional hosts.
-// Resolve owners in the same company, including people ineligible for display.
-// Do not reuse an ownership decision across transactions.
-async function profileOwners(tx: Tx, workspaceId: string, companyId: string) {
-  const points = await tx.contactPoint.findMany({
-    where: { workspaceId, contact: { companyId }, type: 'linkedin' },
-    select: { contactId: true, value: true },
-  });
+// Scan every company (including ineligible people) in bounded pages.
+// Never carry the decrypted ownership decision beyond the current transaction.
+export async function profileOwners(tx: Tx, workspaceId: string, signal?: AbortSignal) {
   const owners = new Map<string, string | null>();
-  for (const point of points) {
-    const profile = normalizedLinkedinForIdentity(point.value);
-    if (!profile) continue;
-    const prior = owners.get(profile);
-    owners.set(profile, prior === undefined || prior === point.contactId ? point.contactId : null);
+  let last: string | undefined;
+  const take = 200;
+  for (;;) {
+    signal?.throwIfAborted();
+    const points = await tx.contactPoint.findMany({
+      where: { workspaceId, type: 'linkedin', ...(last ? { id: { gt: last } } : {}) },
+      select: { id: true, contactId: true, value: true },
+      orderBy: { id: 'asc' },
+      take,
+    });
+    for (const point of points) {
+      const profile = normalizedLinkedinForIdentity(point.value);
+      if (!profile) continue;
+      const prior = owners.get(profile);
+      owners.set(profile, prior === undefined || prior === point.contactId ? point.contactId : null);
+    }
+    if (points.length < take) return owners;
+    last = points.at(-1)!.id;
   }
-  return owners;
 }
 
-async function channelAllowed(
+export async function channelAllowed(
   tx: Tx,
   workspaceId: string,
   contactId: string,
-  candidate: ContactAvatarCandidate,
-  observedAt: Date,
+  candidate: Pick<ContactAvatarCandidate, 'source' | 'pageUrl' | 'matchedChannel'>,
+  observedAt: Date | null,
   owners: () => ReturnType<typeof profileOwners>,
   known?: ContactPoint[],
 ): Promise<boolean> {
@@ -85,14 +93,15 @@ async function channelAllowed(
     ? { type: 'linkedin', value: normalizedLinkedinForIdentity(candidate.pageUrl) }
     : candidate.matchedChannel;
   if (!match?.value || !['linkedin', 'email'].includes(match.type)) return false;
-  const points = (known ?? await tx.contactPoint.findMany({ where: { workspaceId, contactId, type: match.type } }))
+  const points = (known ?? await tx.contactPoint.findMany({ where: { workspaceId, contactId, type: match.type }, take: 201 }))
     .filter(p => p.type === match.type);
   const matches = points.filter(p => match.type === 'email'
     ? p.value.trim().toLowerCase() === match.value
     : normalizedLinkedinForIdentity(p.value) === match.value);
-  if (!matches.length || !matches.every(usableAvatarPoint)) return false;
+  if (points.length > 200 || !matches.length || !matches.every(usableAvatarPoint)) return false;
+  if (match.type === 'linkedin' && (await owners()).get(match.value) !== contactId) return false;
   if (candidate.source === 'exa') {
-    if (matches.length !== points.length || (await owners()).get(match.value) !== contactId) return false;
+    if (matches.length !== points.length) return false;
   } else if (matches.length !== 1 || (match.type === 'linkedin' && points.length !== 1)) return false;
   const point = matches[0]!;
 
@@ -101,12 +110,14 @@ async function channelAllowed(
   const aliases = [...new Set(matches.map(p => p.value))];
   const values = aliases.flatMap(value => encryptPiiCandidates(value, { workspaceId, purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE }));
   const proofs = await tx.fieldEvidence.findMany({
+    take: 1001,
     where: { workspaceId, entityId: contactId, entityType: 'contact', field: point.type,
       OR: values.map(value => ({ value: { equals: value } })) },
     orderBy: [{ fetchedAt: 'desc' }, { id: 'desc' }],
     select: { providerKey: true, license: true, rawRecordId: true, dataClass: true,
       sourceUrl: true, allowedActions: true, fetchedAt: true },
   });
+  if (proofs.length > 1000) return false;
   const proof = candidate.source === 'website'
     ? proofs.find((entry) => isWebsiteChannelProvider(entry.providerKey) &&
       (point.type === 'email' ? entry.sourceUrl === candidate.pageUrl : entry.sourceUrl === null))
@@ -116,7 +127,7 @@ async function channelAllowed(
   // Identical observations only advance the contact point's lastSeenAt.
   // A live Exa photo and a matching point observed at that time corroborate
   // this profile for this photo only. Keep checking the original rights below.
-  const reobserved = candidate.source === 'exa' && observedAt.getTime() <= now &&
+  const reobserved = candidate.source === 'exa' && observedAt !== null && observedAt.getTime() <= now &&
     matches.some(p => p.lastSeenAt >= observedAt && p.lastSeenAt.getTime() <= now);
   for (const entry of proofs) {
     if (entry.fetchedAt < proof.fetchedAt) break;
@@ -143,7 +154,7 @@ async function channelAllowed(
     select: { id: true },
   }));
 }
-export async function rememberCandidate(
+export async function rememberCandidateId(
   tx: Tx,
   workspaceId: string,
   companyId: string,
@@ -166,16 +177,16 @@ export async function rememberCandidate(
     person.identityReview === 'PENDING' ||
     ['FORMER_SUSPECTED', 'PENDING_VERIFY'].includes(person.affiliationStatus ?? '')
   )
-    return false;
+    return null;
   const img = new URL(a.imageUrl),
     origin = img.origin;
   const permission = await candidatePermission(tx, workspaceId, a);
-  if (!permission) return false;
+  if (!permission) return null;
   const { grant, paths } = permission;
   if ((a.evidence === 'personal_channel' || a.source === 'exa') &&
-      !(await channelAllowed(tx, workspaceId, contactId, a, observedAt, () => profileOwners(tx, workspaceId, companyId)))) return false;
+      !(await channelAllowed(tx, workspaceId, contactId, a, observedAt, () => profileOwners(tx, workspaceId)))) return null;
   const expiresAt = new Date(Math.min(grant.until.getTime(), observedAt.getTime() + 86400000 * paths.days));
-  if (!(expiresAt.getTime() > Date.now()) || observedAt.getTime() > Date.now() + 60000) return false;
+  if (!(expiresAt.getTime() > Date.now()) || observedAt.getTime() > Date.now() + 60000) return null;
   const data: Candidate = {
     source: a.source,
     imageUrl: a.imageUrl,
@@ -195,7 +206,7 @@ export async function rememberCandidate(
   await tx.contactAvatar.deleteMany({
     where: { ...existing, expiresAt: { lte: new Date() } },
   });
-  if (await tx.contactAvatar.findFirst({ where: existing, select: { id: true } })) return false;
+  if (await tx.contactAvatar.findFirst({ where: existing, select: { id: true } })) return null;
   const made = await tx.contactAvatar.createMany({
     data: [
       {
@@ -213,7 +224,11 @@ export async function rememberCandidate(
     skipDuplicates: true,
   });
   if (made.count) await audit(tx, { workspaceId, id, grantRef: grant.ref, companyId }, 'collect');
-  return made.count === 1;
+  return made.count === 1 ? id : null;
+}
+
+export async function rememberCandidate(...args: Parameters<typeof rememberCandidateId>) {
+  return (await rememberCandidateId(...args)) !== null;
 }
 
 export async function collectOptionalAvatar(
@@ -252,6 +267,7 @@ async function companyChecks(tx: Tx, workspaceId: string, companyId: string, ids
     select: { id: true },
   });
   const evidence = await tx.fieldEvidence.findMany({
+    take: 5001,
     where: { workspaceId, entityId: { in: [...ids, companyId] } },
     select: {
       id: true,
@@ -276,6 +292,7 @@ async function companyChecks(tx: Tx, workspaceId: string, companyId: string, ids
     const review = evidence.find((e) => e.entityId === c.id && e.field === 'identity.review')?.value as
       { status?: string; reason?: string } | undefined;
     if (
+      evidence.length > 5000 ||
       hold ||
       blocked.has(companyId) ||
       blocked.has(c.id) ||
@@ -378,7 +395,7 @@ async function prepareChecks(tx: Tx, workspaceId: string, companyId: string, ids
       names.set(name, (names.get(name) ?? 0) + 1);
     }
   let owners: ReturnType<typeof profileOwners> | undefined;
-  return { ...batch, names, owners: () => owners ??= profileOwners(tx, workspaceId, companyId) };
+  return { ...batch, names, owners: () => owners ??= profileOwners(tx, workspaceId) };
 }
 type Row = Omit<ContactAvatar, 'thumbnail'>;
 export async function checkedRows<T extends Row>(tx: Tx, rows: T[]) {
@@ -441,7 +458,7 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
       (c.exaEmployer.domain && normalized(c.exaEmployer.domain) !== normalized(person.company.domain ?? ''))))
     return null;
   if (row.observedAt.getTime() + paths.days * 86400000 <= Date.now()) return null;
-  return { candidate: c, person, paths };
+  return { candidate: c, person, paths, grant };
 }
 export async function avatarLinks(tx: Tx, ctx: RequestContext, ids: string[]) {
   const links = new Map<string, string>();
@@ -521,7 +538,7 @@ export async function reviewImage(
   return { changed: true };
 }
 
-const automaticReviewer = 'system:exa-profile';
+const automaticReviewers = ['system:exa-profile', 'system:website-portrait'];
 
 // Called only under the workspace lock after the final identity and grant
 // checks. Manual and automatic publication share the same conflict rules.
@@ -547,13 +564,13 @@ export async function publishPhoto(tx: Tx, row: Row, keys: string[], userId?: st
       where: { workspaceId, contactId, status: 'APPROVED', expiresAt: { gt: new Date() } },
       select: { reviewedBy: true, observedAt: true },
     });
-    if (existing && (existing.reviewedBy !== automaticReviewer || existing.observedAt >= row.observedAt))
+    if (existing && (!automaticReviewers.includes(existing.reviewedBy ?? '') || existing.observedAt >= row.observedAt))
       return false;
   }
   await tx.contactAvatar.deleteMany({ where: { workspaceId, contactId, status: 'APPROVED' } });
   const changed = await tx.contactAvatar.updateMany({
     where: { workspaceId, contactId, id, status: 'REVIEW', expiresAt: { gt: new Date() } },
-    data: { status: 'APPROVED', reviewedBy: userId ?? automaticReviewer },
+    data: { status: 'APPROVED', reviewedBy: userId ?? (row.source === 'exa' ? automaticReviewers[0] : automaticReviewers[1]) },
   });
   if (!changed.count) throw hidden();
   await audit(tx, row, userId ? 'approve' : 'auto-approve', userId);
@@ -565,7 +582,7 @@ export async function publishPhoto(tx: Tx, row: Row, keys: string[], userId?: st
 export async function holdSharedPhoto(tx: Tx, row: Row, keys: string[]) {
   const held = await tx.contactAvatar.updateManyAndReturn({
     where: { workspaceId: row.workspaceId, contactId: { not: row.contactId },
-      imageKey: { in: keys }, expiresAt: { gt: new Date() }, status: 'APPROVED', reviewedBy: automaticReviewer },
+      imageKey: { in: keys }, expiresAt: { gt: new Date() }, status: 'APPROVED', reviewedBy: { in: automaticReviewers } },
     data: { status: 'REVIEW', reviewedBy: null },
     select: { workspaceId: true, id: true, grantRef: true, companyId: true },
   });
