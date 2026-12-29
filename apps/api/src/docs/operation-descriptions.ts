@@ -100,7 +100,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'POST /api/v1/admin/document-limits':
     '仅独立管理改额身份可用。按操作号、前置版本和用量摘要在空间锁内重核并应用，重复同一命令只返回当前状态。回执不确定时先查原操作，不重复申请。',
   'POST /api/v1/companies/{companyId}/seller-documents/presign':
-    '为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。',
+    '为卖家资料上传签发短时 presigned PUT（15 分钟）。校验 MIME 白名单与单文件上限（PDF ≤200MB，Word/PPT/Excel ≤50MB，文本/Markdown ≤10MB）与配额（支持按空间配置的份数与总字节上限，默认每空间 500 份/2 GiB、每公司 200 份，env 可调）；超限返回 409。返回 documentId 与 uploadUrl，上传对象带 1 天过期的 staging 生命周期标签。',
   'PUT /api/v1/companies/{companyId}/seller-documents/{documentId}/content':
     '浏览器直传流式中转：把文件原始字节以 5 MiB 滚动分片流式经引擎写入 presign 时的暂存对象（API 不将整份文件读入内存；浏览器访问不到对象存储内网地址时使用）。仅 pending_upload 可用；Content-Type 必须与 presign 申报一致，字节数必须等于申报大小；超限（PDF >200MB）立即返回 413。写入后照常调 commit 校验并入队。',
   'POST /api/v1/companies/{companyId}/seller-documents/{documentId}/multipart/init':
@@ -110,7 +110,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'POST /api/v1/companies/{companyId}/seller-documents/{documentId}/multipart/complete':
     '按分片清单合并所有已上传分片为完整 staging 对象（仅 pending_upload 可用）；合并完成后客户端照常调用 commit 完成魔数/SHA-256 核验与入队解析。',
   'POST /api/v1/companies/{companyId}/seller-documents/{documentId}/commit':
-    '确认上传完成：对 staging 对象做 HEAD、流式 sha256 与魔数校验（声明的 MIME 必须与实际内容相符），通过后转存 canonical 对象并将文档置为 queued、入队解析。上传未完成返回 409 并留在 pending_upload；内容不符置 rejected；同一公司已存在相同内容时返回 409 并清理已复制副本。',
+    '确认上传时校验实际字节、SHA-256 和文件类型。持久保存后进入 queued，解析启动失败会自动补发。存储暂不可用返回 503，可用原文档号重试。保存中为 committing，不能下载。暂存内容已过期返回 409 并释放额度，需重新上传。上传未完成或同公司内容重复返回 409，内容不符置 rejected。',
   'GET /api/v1/companies/{companyId}/seller-documents':
     '游标分页列出公司的卖家资料（软删不可见）：limit 默认 20、上限 100，返回 { data, page: { next_cursor, has_more } }。每条含状态（pending_upload/committing/queued/processing/ready/failed_terminal/rejected）、类型与字节数。',
   'GET /api/v1/companies/{companyId}/seller-documents/search':
@@ -124,7 +124,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/seller-documents/{documentId}/pages/{pageNumber}/image':
     '按页流式读取已渲染存档的 PDF 原页图片（image/jpeg），供成组审核与已完成页预览对照原页使用。强制校验 workspace 隔离、文档未软删及页码范围（跨租户、已删除或该页未存档均返回 404，非法页码返回 400），文档删除后随清理管线一并物理擦除。需要 acquisition:read。',
   'POST /api/v1/seller-documents/{documentId}/retry':
-    '重试解析：失败、排队或处理租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 acquisition:write。',
+    '重试保存或解析失败的资料，或在排队、解析租约过期时重新入队。ready PDF 从未处理页继续或追加新一轮待审草稿，保留现有分块与已确认内容（202）。需要 claims:review:formal。',
   'DELETE /api/v1/seller-documents/{documentId}':
     '软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。',
   'GET /api/v1/companies/{companyId}/seller-documents/{documentId}/chunks/{seq}':

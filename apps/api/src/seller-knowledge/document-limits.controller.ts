@@ -21,6 +21,15 @@ class DocumentLimitCommandDto {
   @ApiProperty() @IsInt() @Min(1) @Max(2147483647) version!: number;
   @ApiProperty() @IsInt() @Min(1) @Max(100000) maxPerWorkspace!: number;
   @ApiProperty() @IsInt() @Min(1) @Max(50000) maxPerCompany!: number;
+  @ApiProperty({
+    required: false,
+    pattern: '^[1-9]\\d{0,12}$',
+    description:
+      '每空间资料总字节上限（单位：字节，十进制正整数字符串，有效范围 1 到 1099511627776 即 1 TiB，不允许 null；省略时若存在前一版本自定义字节上限则沿用该上限，否则在 v0 沿用环境默认值）。',
+  })
+  @IsOptional()
+  @Matches(/^[1-9]\d{0,12}$/)
+  maxBytesPerWorkspace?: string;
 }
 
 class DocumentDecisionDto {
@@ -59,8 +68,11 @@ class DocumentLimitsDto {
   @ApiProperty() version!: number;
   @ApiProperty() maxPerWorkspace!: number;
   @ApiProperty() maxPerCompany!: number;
+  @ApiProperty() maxBytesPerWorkspace!: string;
   @ApiProperty() workspaceCount!: number;
   @ApiProperty() pendingCount!: number;
+  @ApiProperty() workspaceBytes!: string;
+  @ApiProperty() pendingBytes!: string;
   @ApiProperty() observedAt!: string;
   @ApiProperty({ type: [DocumentUsageDto] }) companies!: DocumentUsageDto[];
   @ApiProperty({ type: [DocumentDecisionDto] }) recent!: DocumentDecisionDto[];
@@ -86,7 +98,7 @@ export class DocumentLimitsController {
   @Post()
   @HttpCode(200)
   @RequireScopes('document-limits:apply')
-  @ApiOperation({ summary: '按操作号和前置版本应用已授权的资料份数' })
+  @ApiOperation({ summary: '按操作号和前置版本应用已授权的资料份数与总字节上限' })
   @ApiEnvelope(DocumentLimitsDto)
   async apply(@Ctx() ctx: RequestContext, @Body() command: DocumentLimitCommandDto) {
     return envelope(await this.limits.apply(ctx, command));

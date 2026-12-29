@@ -705,13 +705,15 @@ model UnderstandingStageRun {
 
 /// Immutable quota revisions. No row means the existing environment defaults (version zero).
 model SellerDocumentLimit {
-  workspaceId     String   @map("workspace_id") @db.Uuid
-  version         Int
-  operationId     String   @map("operation_id") @db.Uuid
-  maxPerWorkspace Int      @map("max_per_workspace")
-  maxPerCompany   Int      @map("max_per_company")
-  expectedUsage   String   @map("expected_usage") @db.VarChar(64)
-  appliedAt       DateTime @default(now()) @map("applied_at") @db.Timestamptz(3)
+  workspaceId          String   @map("workspace_id") @db.Uuid
+  version              Int
+  operationId          String   @map("operation_id") @db.Uuid
+  maxPerWorkspace      Int      @map("max_per_workspace")
+  maxPerCompany        Int      @map("max_per_company")
+  maxBytesPerWorkspace BigInt?  @map("max_bytes_per_workspace")
+  maxBytesExplicit     Boolean  @default(false) @map("max_bytes_explicit")
+  expectedUsage        String   @map("expected_usage") @db.VarChar(64)
+  appliedAt            DateTime @default(now()) @map("applied_at") @db.Timestamptz(3)
 
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
 
@@ -758,12 +760,18 @@ model SellerDocument {
   unissuedSigners     Int?      @map("unissued_signers")
   admissionKey        String?   @map("admission_key") @db.Uuid
   admissionVersion    Int       @default(0) @map("admission_version")
+  /// Admission used measured workspace usage. Separate from verifying this file after upload.
+  admissionBytesChecked Boolean @default(false) @map("admission_bytes_checked")
+  /// Serialized order of a legacy writer's reservation during rollout. Older rows have no sequence.
+  legacyAdmissionOrder BigInt? @map("legacy_admission_order")
   uploadActivityAt    DateTime? @map("upload_activity_at") @db.Timestamptz(3)
   multipartUploadId   String?   @map("multipart_upload_id") @db.VarChar(512)
   multipartCompleteHash String? @map("multipart_complete_hash") @db.VarChar(64)
   filename            String
   mime                String
   sizeBytes           BigInt    @map("size_bytes")
+  /// Measured from the upload snapshot or the historical canonical object. False for reservations.
+  storageSizeVerified Boolean  @default(false) @map("storage_size_verified")
   kind                String // pdf | docx | pptx | txt | md | other
   objectKey           String    @map("object_key")
   contentHash         String?   @map("content_hash") @db.VarChar(64)

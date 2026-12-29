@@ -6,7 +6,7 @@ import type {
   LocatedDeletionTargets,
 } from '../compliance/deletion.types';
 import { SellerDocumentsStorage } from '../seller-knowledge/seller-documents.storage';
-import { sellerDocumentPageImagesPrefix } from '../seller-knowledge/seller-documents.service';
+import { sellerDocumentCanonicalPrefix } from '../seller-knowledge/seller-documents.service';
 import {
   buildSellerDocumentCleanupCompletedPayload,
   SELLER_DOCUMENT_CLEANUP_BATCH_SIZE,
@@ -357,12 +357,12 @@ async function deleteSellerDocumentBlobWithRetry(
     select: { objectKey: true },
   });
   if (!document) return { blobDeleted: false, blobFailures: 1 };
-  const pageImagesPrefix = sellerDocumentPageImagesPrefix(workspaceId, located.companyId, located.documentId);
+  const canonicalPrefix = sellerDocumentCanonicalPrefix(workspaceId, located.companyId, located.documentId);
   for (let attempt = 1; attempt <= BLOB_DELETE_MAX_ATTEMPTS; attempt += 1) {
     try {
       await storage.delete(document.objectKey);
       if (typeof storage.deletePrefix === 'function') {
-        await storage.deletePrefix(pageImagesPrefix);
+        await storage.deletePrefix(canonicalPrefix);
       }
       return { blobDeleted: true, blobFailures: 0 };
     } catch {

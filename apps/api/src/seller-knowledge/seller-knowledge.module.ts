@@ -25,6 +25,6 @@ import { EmbeddingsClient } from '../infra-clients/embeddings.client';
     { provide: SellerDocumentsStorage, useFactory: () => new SellerDocumentsStorage() },
     { provide: SELLER_DOCUMENTS_INGEST_LAUNCHER, useClass: TemporalSellerDocumentsIngestLauncher },
   ],
-  exports: [SellerDocumentsService, SellerDocumentClaimsService],
+  exports: [SellerDocumentsService, SellerDocumentClaimsService, SellerDocumentsStorage],
 })
 export class SellerKnowledgeModule {}

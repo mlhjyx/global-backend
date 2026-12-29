@@ -5,6 +5,7 @@ import {
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  DeleteObjectTaggingCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
@@ -60,6 +61,14 @@ export function isS3NotFoundError(error: unknown): boolean {
 
 const PRESIGN_PUT_TTL_S = 900;
 const PRESIGN_GET_TTL_S = 600;
+
+export function sellerDocumentCanonicalPrefix(
+  workspaceId: string,
+  companyId: string,
+  documentId: string,
+): string {
+  return `ws/${workspaceId}/companies/${companyId}/seller-documents/${documentId}/`;
+}
 
 export class SellerDocumentsStorage {
   readonly bucket: string;
@@ -494,15 +503,40 @@ export class SellerDocumentsStorage {
     return Buffer.concat(chunks, size);
   }
 
-  async copy(fromKey: string, toKey: string): Promise<void> {
+  async copy(fromKey: string, toKey: string, options?: { staging?: boolean }): Promise<void> {
     await this.client.send(
       new CopyObjectCommand({
         Bucket: this.bucket,
         CopySource: `${this.bucket}/${encodeURIComponent(fromKey).replace(/%2F/g, '/')}`,
         Key: toKey,
-        // staging 带过期 tag；canonical 必须换成空 tag（TaggingDirective=REPLACE）。
+        // staging 快照保留 1 天过期 tag；canonical 必须换成空 tag（TaggingDirective=REPLACE）。
         TaggingDirective: 'REPLACE',
-        Tagging: '',
+        Tagging: options?.staging
+          ? `${SELLER_DOCUMENTS_STAGING_TAG_KEY}=${SELLER_DOCUMENTS_STAGING_TAG_VALUE}`
+          : '',
+      }),
+    );
+  }
+
+  /** HEAD 404 alone cannot distinguish a missing bucket from a missing key. */
+  async confirmMissing(key: string): Promise<boolean> {
+    try {
+      const response = await this.client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: 'bytes=0-0' }),
+      );
+      (response.Body as Readable | undefined)?.destroy();
+      return false;
+    } catch (error) {
+      if ((error as { name?: string })?.name === 'NoSuchKey') return true;
+      throw error;
+    }
+  }
+
+  async clearStagingTag(key: string): Promise<void> {
+    await this.client.send(
+      new DeleteObjectTaggingCommand({
+        Bucket: this.bucket,
+        Key: key,
       }),
     );
   }
@@ -545,5 +579,53 @@ export class SellerDocumentsStorage {
       deleted += objects.length;
     }
     throw new Error('Seller documents prefix deletion exceeded page safety bound');
+  }
+
+  async deleteOtherObjectsUnderPrefix(prefix: string, keepKey: string | null): Promise<number> {
+    if (!prefix.endsWith('/') || prefix.includes('..')) {
+      throw new Error('invalid object deletion prefix');
+    }
+    let deleted = 0;
+    let continuationToken: string | undefined;
+    for (let page = 0; page < 10_000; page += 1) {
+      const listed = await this.client.send(
+        new ListObjectsV2Command({
+          Bucket: this.bucket,
+          Prefix: prefix,
+          Delimiter: '/',
+          MaxKeys: 1000,
+          ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+        }),
+      );
+      // Only delete direct sibling canonical blobs under prefix; never descend into subdirectories such as pages/.
+      const objects = (listed.Contents ?? [])
+        .map(({ Key }) => Key)
+        .filter(
+          (key): key is string =>
+            typeof key === 'string' &&
+            key.length > 0 &&
+            key !== keepKey &&
+            key.startsWith(prefix) &&
+            !key.slice(prefix.length).includes('/'),
+        );
+      if (objects.length > 0) {
+        const result = await this.client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.bucket,
+            Delete: {
+              Objects: objects.map((Key) => ({ Key })),
+              Quiet: true,
+            },
+          }),
+        );
+        if ((result.Errors?.length ?? 0) > 0) {
+          throw new Error('Seller documents sibling cleanup returned object errors');
+        }
+        deleted += objects.length;
+      }
+      if (!listed.IsTruncated || !listed.NextContinuationToken) return deleted;
+      continuationToken = listed.NextContinuationToken;
+    }
+    throw new Error('Seller documents sibling cleanup exceeded page safety bound');
   }
 }
