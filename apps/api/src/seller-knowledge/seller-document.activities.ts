@@ -420,6 +420,7 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           AND "workspace_id" = ${input.workspaceId}::uuid
           AND "company_id" = ${input.companyId}::uuid
           AND "deleted_at" IS NULL
+          AND "processing_stage" IS DISTINCT FROM 'promoting_storage'
           AND (
             ("status" = 'queued' AND ("retry_at" IS NULL OR "retry_at" <= now()))
             OR ("status" = 'processing' AND ("lease_until" IS NULL OR "lease_until" <= now()))

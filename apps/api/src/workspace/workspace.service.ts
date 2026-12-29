@@ -2,7 +2,9 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { PrismaService } from '../prisma/prisma.service';
-import { readDocumentLimits, SELLER_DOCUMENT_QUOTA } from '../seller-knowledge/document-limits.service';
+import { lockDocumentQuota, readDocumentLimits } from '../seller-knowledge/document-limits.service';
+import { measureHistoricalDocuments, verifiedSizes } from '../seller-knowledge/document-size-verification';
+import { SellerDocumentsStorage } from '../seller-knowledge/seller-documents.storage';
 import type {
   UpdateWorkspaceDto,
   WorkspaceUsageSummaryDto,
@@ -44,6 +46,7 @@ function summarizeCompanies(
 
 function summarizeSellerDocuments(
   limits: Awaited<ReturnType<typeof readDocumentLimits>>,
+  correction: Awaited<ReturnType<typeof verifiedSizes>>,
   rows: ReadonlyArray<{
     status: string;
     _count: { _all: number; contentHash: number };
@@ -56,13 +59,13 @@ function summarizeSellerDocuments(
     pendingUpload: 0,
     processing: 0,
     failed: 0,
-    totalBytes: 0,
-    readyBytes: 0,
-    pendingUploadBytes: 0,
+    totalBytes: Number(correction.total),
+    readyBytes: Number(correction.ready),
+    pendingUploadBytes: Number(correction.pendingUpload),
     quota: {
       maxPerWorkspace: limits.maxPerWorkspace,
       maxPerCompany: limits.maxPerCompany,
-      maxBytesPerWorkspace: SELLER_DOCUMENT_QUOTA.bytesPerWorkspace,
+      maxBytesPerWorkspace: Number(limits.maxBytesPerWorkspace),
     },
   };
   for (const row of rows) {
@@ -112,7 +115,10 @@ function summarizeCanonicalCompanies(
 
 @Injectable()
 export class WorkspaceService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly storage: SellerDocumentsStorage,
+  ) {}
 
   async update(ctx: RequestContext, dto: UpdateWorkspaceDto) {
     return this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
@@ -125,7 +131,10 @@ export class WorkspaceService {
   }
 
   async usageSummary(ctx: RequestContext): Promise<WorkspaceUsageSummaryDto> {
+    const measured = await measureHistoricalDocuments(this.prisma, this.storage, ctx.workspaceId);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockDocumentQuota(tx, ctx.workspaceId);
+      const correction = await verifiedSizes(tx, ctx.workspaceId, measured);
       const [
         companyGroups,
         sellerDocGroups,
@@ -168,7 +177,7 @@ export class WorkspaceService {
       return {
         workspaceId: ctx.workspaceId,
         companies: summarizeCompanies(companyGroups),
-        sellerDocuments: summarizeSellerDocuments(documentLimits, sellerDocGroups),
+        sellerDocuments: summarizeSellerDocuments(documentLimits, correction, sellerDocGroups),
         icps: { total: icpsTotal },
         discoveryRuns: summarizeDiscoveryRuns(discoveryGroups),
         canonicalCompanies: summarizeCanonicalCompanies(canonicalCompanyGroups),

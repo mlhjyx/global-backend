@@ -3,15 +3,17 @@ import type { Prisma, SellerDocument } from '@prisma/client';
 import { isUUID } from 'class-validator';
 import type { RequestContext } from '../auth/request-context';
 import type { PrismaService } from '../prisma/prisma.service';
+import type { SellerDocumentsStorage } from './seller-documents.storage';
+import { confirmLegacyReservations, measureHistoricalDocuments, recordVerifiedSizes, verifiedSizes } from './document-size-verification';
 import {
   countedDocuments,
   lockDocumentQuota,
   readDocumentLimits,
-  SELLER_DOCUMENT_QUOTA,
   uploadRequestHash,
 } from './document-limits.service';
 
-export const PENDING_UPLOAD_EXPIRED_CODE = 'PENDING_UPLOAD_EXPIRED';
+import { PENDING_UPLOAD_EXPIRED_CODE, PROMOTING_STORAGE } from './seller-document-finalization';
+export { PENDING_UPLOAD_EXPIRED_CODE };
 export const DEFAULT_SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS = 24;
 const PRESIGN_FAILED_CODE = 'PRESIGN_FAILED';
 
@@ -56,7 +58,8 @@ export async function reserveUpload(
   input: { filename: string; mime: string; size: number },
   candidate: { id: string; objectKey: string; kind: string },
   requestId: string,
-  operationId?: string,
+  operationId: string | undefined,
+  storage: SellerDocumentsStorage,
 ) {
   const { workspaceId, userId } = ctx;
   if (operationId !== undefined && !isUUID(operationId)) {
@@ -65,6 +68,7 @@ export async function reserveUpload(
     });
   }
   const requestHash = uploadRequestHash(workspaceId, companyId, userId, input);
+  const measured = await measureHistoricalDocuments(prisma, storage, workspaceId);
   const result = await prisma.withWorkspace(workspaceId, async (tx) => {
     await lockUploadCompany(tx, workspaceId, companyId);
     const limits = await readDocumentLimits(tx, workspaceId);
@@ -104,21 +108,28 @@ export async function reserveUpload(
       if (denied && denied.requestHash !== requestHash) throw operationConflict();
     }
 
+    // This can be the first post-upgrade write, even on v0 or a count-only revision.
+    // Persist corrected sizes under the same lock before aggregating and auditing.
+    const correction = await verifiedSizes(tx, workspaceId, measured);
+    await recordVerifiedSizes(tx, workspaceId, correction.records);
     const totals = await tx.sellerDocument.aggregate({
       where: { workspaceId, deletedAt: null }, _sum: { sizeBytes: true },
     });
+    if (correction.records.length) {
+      await confirmLegacyReservations(tx, workspaceId, totals._sum.sizeBytes ?? 0n, limits.maxBytesPerWorkspace, 'reserve');
+    }
     const workspaceCount = await tx.sellerDocument.count({ where: { workspaceId, ...countedDocuments } });
     const companyCount = await tx.sellerDocument.count({ where: { workspaceId, companyId, ...countedDocuments } });
     const workspaceFull = workspaceCount >= limits.maxPerWorkspace;
     const companyFull = companyCount >= limits.maxPerCompany;
-    const bytesFull = (totals._sum.sizeBytes ?? 0n) + BigInt(input.size) > BigInt(SELLER_DOCUMENT_QUOTA.bytesPerWorkspace);
+    const bytesFull = (totals._sum.sizeBytes ?? 0n) + BigInt(input.size) > limits.maxBytesPerWorkspace;
     if (workspaceFull || companyFull || bytesFull) {
       const dimension = workspaceFull ? (companyFull ? 'both' : 'workspace') : companyFull ? 'company' : 'bytes';
       await tx.sellerDocumentRejection.create({ data: {
         workspaceId, companyId, requestId, requestHash, operationId,
         version: limits.version, maxPerWorkspace: limits.maxPerWorkspace, maxPerCompany: limits.maxPerCompany,
         workspaceBytes: totals._sum.sizeBytes ?? 0n, requestedBytes: BigInt(input.size),
-        maxBytesPerWorkspace: BigInt(SELLER_DOCUMENT_QUOTA.bytesPerWorkspace),
+        maxBytesPerWorkspace: limits.maxBytesPerWorkspace,
         workspaceCount, companyCount, dimension, decidedAt: new Date(),
       } });
       return { dimension };
@@ -128,12 +139,13 @@ export async function reserveUpload(
       where: { id: previous.id },
       data: {
         status: 'pending_upload', deletedAt: null, processingErrorCode: null,
-        admissionVersion: limits.version, uploadActivityAt: new Date(), unissuedSigners: 1,
+        admissionVersion: limits.version, admissionBytesChecked: true, uploadActivityAt: new Date(), unissuedSigners: 1,
       },
     }) : await tx.sellerDocument.create({ data: {
       ...candidate, workspaceId, companyId, uploadedBy: userId,
       filename: input.filename, mime: input.mime, sizeBytes: BigInt(input.size),
-      admissionKey: operationId, admissionVersion: limits.version, status: 'pending_upload', unissuedSigners: 1,
+      admissionKey: operationId, admissionVersion: limits.version, admissionBytesChecked: true,
+      status: 'pending_upload', unissuedSigners: 1,
     } });
     return { document };
   });
@@ -164,6 +176,7 @@ export async function finishSigning(prisma: PrismaService, document: SellerDocum
       data: issued ? { unissuedSigners: null } :
         row.unissuedSigners > 1 ? { unissuedSigners: { decrement: 1 } } : {
           unissuedSigners: null, status: 'deleted', deletedAt: new Date(), processingErrorCode: PRESIGN_FAILED_CODE,
+          admissionBytesChecked: false,
         },
     });
   });
@@ -195,7 +208,8 @@ export function claimUpload(
     if (row.unissuedSigners !== null) {
       throw new ConflictException({ error: { code: 'SELLER_DOCUMENT_NOT_UPLOADABLE', message: '上传签发尚未完成' } });
     }
-    if (step.mode === 'commit' && ['queued', 'processing', 'ready'].includes(row.status)) {
+    if (step.mode === 'commit' && (['queued', 'processing', 'ready'].includes(row.status) ||
+        (row.status === 'committing' && row.processingStage === PROMOTING_STORAGE))) {
       return { row, replay: true };
     }
     if (step.mode === 'commit' && row.status === 'committing' && (!row.leaseUntil || row.leaseUntil.getTime() <= Date.now())) {

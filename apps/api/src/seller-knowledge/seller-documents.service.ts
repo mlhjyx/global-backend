@@ -1,6 +1,14 @@
 import { readChunkHeadingPath } from '../company/claim-evidence-grounding';
-import { lockDocumentQuota } from './document-limits.service';
-import { claimUpload, finishPendingStep, finishSigning, lockUploadCompany, reserveUpload } from './seller-document-reservation';
+import { lockDocumentQuota, readDocumentLimits } from './document-limits.service';
+import { confirmLegacyReservations, measureHistoricalDocuments, recordVerifiedSizes, verifiedSizes } from './document-size-verification';
+import { claimUpload, finishPendingStep, finishSigning, reserveUpload, resolveSellerDocumentPendingUploadTtlHours } from './seller-document-reservation';
+import {
+  claimDocumentDispatch,
+  finishDocumentStorage,
+  INGEST_PENDING,
+  PENDING_UPLOAD_EXPIRED_CODE,
+  PROMOTING_STORAGE as SELLER_DOCUMENT_PROMOTING_STAGE,
+} from './seller-document-finalization';
 import {
   BadRequestException,
   ConflictException,
@@ -24,6 +32,7 @@ import { mimeMatchesSniffed, sniffMime } from '../infra-clients/object-mime';
 import { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import {
   isS3NotFoundError,
+  sellerDocumentCanonicalPrefix,
   SELLER_DOCUMENT_MULTIPART_PART_SIZE,
   SellerDocumentPayloadTooLargeError,
   SellerDocumentSizeMismatchError,
@@ -109,14 +118,27 @@ export function sellerDocumentStagingKey(workspaceId: string, documentId: string
   return `ws/${workspaceId}/seller-documents/staging/${documentId}`;
 }
 
+export function sellerDocumentCommitSnapshotKey(
+  workspaceId: string,
+  documentId: string,
+  token: string,
+): string {
+  return `ws/${workspaceId}/seller-documents/staging-commits/${documentId}-${token}`;
+}
+
+export { sellerDocumentCanonicalPrefix };
+export { SELLER_DOCUMENT_PROMOTING_STAGE };
+
 export function sellerDocumentCanonicalKey(
   workspaceId: string,
   companyId: string,
   documentId: string,
   sha256: string,
   ext: string,
+  attemptToken?: string,
 ): string {
-  return `ws/${workspaceId}/companies/${companyId}/seller-documents/${documentId}/${sha256}.${ext}`;
+  const safeToken = attemptToken ? `-${attemptToken.toLowerCase()}` : '';
+  return `${sellerDocumentCanonicalPrefix(workspaceId, companyId, documentId)}${sha256}${safeToken}.${ext}`;
 }
 
 export function sellerDocumentPageImagesPrefix(
@@ -141,7 +163,7 @@ export function sellerDocumentPageImageKey(
   return `${sellerDocumentPageImagesPrefix(workspaceId, companyId, documentId)}p${pageNumber}.jpg`;
 }
 
-/** ingest 工作流启动器（2b 接 Temporal；本 PR 用占位实现，文档停在 queued）。 */
+/** 资料解析工作流按空间和文档标识启动。 */
 export const SELLER_DOCUMENTS_INGEST_LAUNCHER = Symbol('SELLER_DOCUMENTS_INGEST_LAUNCHER');
 export interface SellerDocumentsIngestLauncher {
   launchIngest(input: {
@@ -230,7 +252,7 @@ export class SellerDocumentsService {
     const id = randomUUID();
     const document = await reserveUpload(this.prisma, ctx, companyId, input, {
       id, kind: spec.kind, objectKey: sellerDocumentStagingKey(ctx.workspaceId.toLowerCase(), id),
-    }, requestId, operationId);
+    }, requestId, operationId, this.storage);
     const documentId = document.id;
     let signed: { url: string; expiresAt: Date };
     try {
@@ -457,94 +479,259 @@ export class SellerDocumentsService {
     return row;
   }
 
-  async commit(ctx: RequestContext, companyId: string, documentId: string): Promise<SellerDocumentRow> {
+  async commit(ctx: RequestContext, requestedCompanyId: string, requestedDocumentId: string): Promise<SellerDocumentRow> {
     const token = randomUUID();
-    const { row, replay } = await claimUpload(this.prisma, ctx, companyId, documentId, { mode: 'commit' }, token);
-    if (replay) return row;
-    const { objectKey: stagingKey, mime, sizeBytes: declaredSize } = row;
+    const { row, replay } = await claimUpload(
+      this.prisma, ctx, requestedCompanyId, requestedDocumentId, { mode: 'commit' }, token,
+    );
+    if (replay) {
+      if (row.processingStage === SELLER_DOCUMENT_PROMOTING_STAGE) {
+        return this.finishUpload(ctx, row, false);
+      }
+      await this.cleanupSiblingCanonicalObjects(row.workspaceId, row.companyId, row.id, row.objectKey);
+      if (row.status === 'queued' && row.processingStage === INGEST_PENDING) {
+        return this.dispatchIngest(ctx, row);
+      }
+      return row;
+    }
+    // UUID lookups accept mixed case. Compare the same stored IDs in memory and under the quota lock.
+    const { id: documentId, companyId, objectKey: stagingKey, mime, sizeBytes: declaredSize } = row;
+    const commitKey = sellerDocumentCommitSnapshotKey(row.workspaceId, row.id, token);
 
-    let head: { size: number } | null;
+    const leaseLost = () =>
+      new ConflictException({ error: { code: 'SELLER_DOCUMENT_NOT_UPLOADABLE', message: '上传占位已失效' } });
+
     let hashed: { sha256: string; head: Buffer; size: number };
+    let snapshotted = false;
     try {
-      head = await this.storage.head(stagingKey);
-      if (!head) {
-        await this.resetToPendingUpload(ctx, documentId, token);
-        throw new ConflictException({
-          error: { code: 'SELLER_DOCUMENT_UPLOAD_INCOMPLETE', message: '尚未检测到上传完成，请重试' },
+      try {
+        const head = await this.storage.head(stagingKey);
+        if (!head) {
+          const owned = await this.resetToPendingUpload(ctx, documentId, token);
+          if (!owned) throw leaseLost();
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_UPLOAD_INCOMPLETE', message: '尚未检测到上传完成，请重试' },
+          });
+        }
+        // Snapshot staging into an immutable per-commit key before hashing so an in-flight
+        // direct upload overwriting stagingKey cannot diverge validated bytes from canonical bytes.
+        snapshotted = true;
+        await this.storage.copy(stagingKey, commitKey, { staging: true });
+        hashed = await this.storage.hashObject(commitKey);
+      } catch (error) {
+        if (error instanceof HttpException) throw error;
+        const owned = await this.resetToPendingUpload(ctx, documentId, token);
+        if (!owned) throw leaseLost();
+        if (isS3NotFoundError(error)) {
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_UPLOAD_INCOMPLETE', message: '尚未检测到上传完成，请重试' },
+          });
+        }
+        throw storageUnavailable();
+      }
+
+      const spec = MIME_KIND[mime];
+      const declaredCap = Number(declaredSize) * SIZE_TOLERANCE + SIZE_SLACK_BYTES;
+      const preLimits = row.admissionKey === null
+        ? await this.prisma.withWorkspace(ctx.workspaceId, (tx) => readDocumentLimits(tx, ctx.workspaceId))
+        : null;
+      const strictReservedSize = row.admissionKey !== null || (preLimits?.version ?? 0) > 0;
+      const reservedSizeChanged = strictReservedSize && hashed.size !== Number(declaredSize);
+      if (!spec || hashed.size <= 0 || reservedSizeChanged || hashed.size > spec.maxBytes || hashed.size > declaredCap) {
+        const owned = await this.markTerminal(ctx, documentId, token, 'SIZE_OR_TYPE_MISMATCH');
+        if (!owned) throw leaseLost();
+        await this.cleanupSiblingCanonicalObjects(row.workspaceId, row.companyId, row.id, null);
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_REJECTED', message: '文件大小或内容与声明不符' },
         });
       }
-      hashed = await this.storage.hashObject(stagingKey);
-    } catch (error) {
-      if (error instanceof HttpException) throw error;
-      await this.resetToPendingUpload(ctx, documentId, token);
-      throw storageUnavailable();
-    }
-
-    const spec = MIME_KIND[mime];
-    const declaredCap = Number(declaredSize) * SIZE_TOLERANCE + SIZE_SLACK_BYTES;
-    const reservedSizeChanged = row.admissionKey !== null && hashed.size !== Number(declaredSize);
-    if (!spec || reservedSizeChanged || hashed.size > spec.maxBytes || hashed.size > declaredCap) {
-      await this.markTerminal(ctx, documentId, token, 'SIZE_OR_TYPE_MISMATCH');
-      throw new BadRequestException({
-        error: { code: 'SELLER_DOCUMENT_REJECTED', message: '文件大小或内容与声明不符' },
-      });
-    }
-    const sniffed = sniffMime(hashed.head);
-    if (!mimeMatchesSniffed(mime, sniffed)) {
-      await this.markTerminal(ctx, documentId, token, 'CONTENT_TYPE_MISMATCH');
-      throw new BadRequestException({
-        error: { code: 'SELLER_DOCUMENT_REJECTED', message: '文件内容与声明的类型不符' },
-      });
-    }
-
-    const ext = EXT_FOR_MIME[mime] ?? 'bin';
-    const canonicalKey = sellerDocumentCanonicalKey(row.workspaceId, row.companyId, row.id, hashed.sha256, ext);
-    try {
-      await this.storage.copy(stagingKey, canonicalKey);
-    } catch {
-      await this.resetToPendingUpload(ctx, documentId, token);
-      throw storageUnavailable();
-    }
-
-    let committed: SellerDocumentRow;
-    try {
-      committed = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-        await lockUploadCompany(tx, ctx.workspaceId, companyId);
-        return tx.sellerDocument.update({
-          where: { id: documentId, deletedAt: null, status: 'committing', leaseToken: token },
-          data: {
-            objectKey: canonicalKey,
-            contentHash: hashed.sha256,
-            status: 'queued',
-            leaseToken: null,
-            leaseUntil: null,
-            retryAt: null,
-            processingErrorCode: null,
-            processingStage: null,
-          },
-        });
-      });
-    } catch (error) {
-      // 部分唯一索引（活跃内容）冲突：同一公司下已存在同一份文件（按稳定错误码判定，
-      // 不依赖 Prisma 错误类在运行时入口间的 instanceof 一致性）。
-      if ((error as { code?: string }).code === 'P2002') {
-        await this.markTerminal(ctx, documentId, token, 'DUPLICATE_CONTENT');
-        await this.storage.delete(canonicalKey).catch(() => undefined);
-        throw new ConflictException({
-          error: { code: 'SELLER_DOCUMENT_DUPLICATE', message: '公司已存在相同内容的资料' },
+      const sniffed = sniffMime(hashed.head);
+      if (!mimeMatchesSniffed(mime, sniffed)) {
+        const owned = await this.markTerminal(ctx, documentId, token, 'CONTENT_TYPE_MISMATCH');
+        if (!owned) throw leaseLost();
+        await this.cleanupSiblingCanonicalObjects(row.workspaceId, row.companyId, row.id, null);
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_REJECTED', message: '文件内容与声明的类型不符' },
         });
       }
-      // An unknown commit outcome or a newer lease can own the same object.
-      // Never delete a copy that might already be the live canonical object.
-      await this.resetToPendingUpload(ctx, documentId, token).catch(() => undefined);
-      if ((error as { code?: string }).code === 'P2025') {
-        throw new ConflictException({ error: { code: 'SELLER_DOCUMENT_NOT_UPLOADABLE', message: '上传占位已失效' } });
+
+      if (!(await this.ownsCommitLease(ctx, documentId, token))) {
+        throw leaseLost();
       }
-      throw error;
+
+      const ext = EXT_FOR_MIME[mime] ?? 'bin';
+      // Each attempt owns one private, expiring candidate. Persist the intent before
+      // clearing its tag, and do not expose it as queued until storage confirms durability.
+      const canonicalKey = sellerDocumentCanonicalKey(
+        row.workspaceId,
+        row.companyId,
+        row.id,
+        hashed.sha256,
+        ext,
+        token,
+      );
+      try {
+        await this.storage.copy(commitKey, canonicalKey, { staging: true });
+      } catch {
+        // Attempt token is private to this invocation and DB has not committed yet, so cleaning up
+        // a possibly-written object on uncertain CopyObject errors is unconditionally safe.
+        await this.deleteObjectWithRetry(canonicalKey);
+        const owned = await this.resetToPendingUpload(ctx, documentId, token);
+        if (!owned) throw leaseLost();
+        throw storageUnavailable();
+      }
+
+      const actualBytes = BigInt(hashed.size);
+      type CommitOutcome =
+        | { kind: 'prepared'; row: SellerDocumentRow }
+        | { kind: 'rejected'; message: string }
+        | { kind: 'lease_lost' }
+        | { kind: 'company_deleted' };
+      let outcome: CommitOutcome;
+      try {
+        // A pre-upgrade reservation may have used understated historical bytes.
+        // The old writer did not establish the publication guard at admission.
+        const historical = row.admissionBytesChecked ? null :
+          await measureHistoricalDocuments(this.prisma, this.storage, ctx.workspaceId);
+        outcome = await this.prisma.withWorkspace(ctx.workspaceId, async (tx): Promise<CommitOutcome> => {
+          await lockDocumentQuota(tx, ctx.workspaceId, companyId);
+          const currentDoc = await tx.sellerDocument.findUnique({
+            where: { id: documentId },
+            select: { status: true, deletedAt: true, leaseToken: true, admissionBytesChecked: true },
+          });
+          const stillOwned =
+            currentDoc !== null &&
+            currentDoc.deletedAt === null &&
+            currentDoc.status === 'committing' &&
+            currentDoc.leaseToken === token;
+          if (!stillOwned) {
+            return { kind: 'lease_lost' };
+          }
+          const company = await tx.companyProfile.findFirst({
+            where: { id: companyId, workspaceId: ctx.workspaceId, deletedAt: null },
+            select: { id: true },
+          });
+          if (!company) {
+            await tx.sellerDocument.updateMany({
+              where: { id: documentId, deletedAt: null, status: 'committing', leaseToken: token },
+              data: { status: 'pending_upload', leaseToken: null, leaseUntil: null },
+            });
+            return { kind: 'company_deleted' };
+          }
+          // The limit transaction can finish checking this reservation while
+          // the upload snapshot is being prepared. Use the row under the lock.
+          const needsVerification = historical && !currentDoc.admissionBytesChecked;
+          if (needsVerification) {
+            const correction = await verifiedSizes(tx, ctx.workspaceId, historical);
+            await recordVerifiedSizes(tx, ctx.workspaceId, correction.records);
+          }
+          if (needsVerification || actualBytes !== declaredSize) {
+            const activeLimits = await readDocumentLimits(tx, ctx.workspaceId);
+            let rejectMessage: string | null = null;
+            if (actualBytes !== declaredSize && activeLimits.version > 0) {
+              rejectMessage = '文件大小或内容与声明不符';
+            } else {
+              const agg = await tx.sellerDocument.aggregate({
+                where: { workspaceId: ctx.workspaceId, deletedAt: null, id: { not: documentId } },
+                _sum: { sizeBytes: true },
+              });
+              const otherBytes = agg._sum.sizeBytes ?? 0n;
+              const retained = needsVerification && await confirmLegacyReservations(
+                tx, ctx.workspaceId, otherBytes + declaredSize, activeLimits.maxBytesPerWorkspace, { commit: documentId },
+              );
+              if (!(retained && actualBytes === declaredSize) && otherBytes + actualBytes > activeLimits.maxBytesPerWorkspace) {
+                rejectMessage = '文件大小超过空间总容量上限';
+              }
+            }
+            if (rejectMessage !== null) {
+              const marked = await tx.sellerDocument.updateMany({
+                where: { id: documentId, deletedAt: null, status: 'committing', leaseToken: token },
+                data: {
+                  status: 'rejected',
+                  processingErrorCode: 'SIZE_OR_TYPE_MISMATCH',
+                  leaseToken: null,
+                  leaseUntil: null,
+                },
+              });
+              if (marked.count !== 1) {
+                throw leaseLost();
+              }
+              return { kind: 'rejected', message: rejectMessage };
+            }
+          }
+          const prepared = await tx.sellerDocument.update({
+            where: { id: documentId, deletedAt: null, status: 'committing', leaseToken: token },
+            data: {
+              objectKey: canonicalKey,
+              contentHash: hashed.sha256,
+              admissionBytesChecked: true,
+              storageSizeVerified: true,
+              ...(actualBytes !== declaredSize ? { sizeBytes: actualBytes } : {}),
+              status: 'committing',
+              leaseToken: null,
+              // Older uploaders must not reclaim the immutable candidate as mutable staging.
+              leaseUntil: new Date(Date.now() + resolveSellerDocumentPendingUploadTtlHours() * 3600_000),
+              retryAt: null,
+              processingErrorCode: null,
+              processingStage: SELLER_DOCUMENT_PROMOTING_STAGE,
+            },
+          });
+          return { kind: 'prepared', row: prepared };
+        });
+      } catch (error) {
+        if (error instanceof ConflictException) {
+          await this.resetToPendingUpload(ctx, documentId, token).catch(() => undefined);
+          await this.deleteObjectWithRetry(canonicalKey);
+          throw error;
+        }
+        // 部分唯一索引（活跃内容）冲突：同一公司下已存在同一份文件（按稳定错误码判定，
+        // 不依赖 Prisma 错误类在运行时入口间的 instanceof 一致性）。
+        if ((error as { code?: string }).code === 'P2002') {
+          const owned = await this.markTerminal(ctx, documentId, token, 'DUPLICATE_CONTENT');
+          await this.deleteObjectWithRetry(canonicalKey);
+          if (!owned) {
+            throw leaseLost();
+          }
+          await this.cleanupSiblingCanonicalObjects(row.workspaceId, row.companyId, row.id, null);
+          throw new ConflictException({
+            error: { code: 'SELLER_DOCUMENT_DUPLICATE', message: '公司已存在相同内容的资料' },
+          });
+        }
+        if ((error as { code?: string }).code === 'P2025') {
+          await this.deleteObjectWithRetry(canonicalKey);
+          throw leaseLost();
+        }
+        // Unknown DB transport outcome: never delete canonicalKey unless DB confirms it was not committed.
+        await this.resetToPendingUpload(ctx, documentId, token).catch(() => undefined);
+        const safeToDelete = await this.canCleanupUnreferencedCanonical(ctx, documentId, canonicalKey).catch(
+          () => false,
+        );
+        if (safeToDelete) {
+          await this.deleteObjectWithRetry(canonicalKey);
+        }
+        throw error;
+      }
+      if (outcome.kind === 'lease_lost') {
+        await this.deleteObjectWithRetry(canonicalKey);
+        throw leaseLost();
+      }
+      if (outcome.kind === 'company_deleted') {
+        await this.deleteObjectWithRetry(canonicalKey);
+        throw new NotFoundException('company not found');
+      }
+      if (outcome.kind === 'rejected') {
+        await this.deleteObjectWithRetry(canonicalKey);
+        await this.cleanupSiblingCanonicalObjects(row.workspaceId, row.companyId, row.id, null);
+        throw new BadRequestException({
+          error: { code: 'SELLER_DOCUMENT_REJECTED', message: outcome.message },
+        });
+      }
+      return await this.finishUpload(ctx, outcome.row, false);
+    } finally {
+      if (snapshotted) {
+        await this.storage.delete(commitKey).catch(() => undefined);
+      }
     }
-    await this.storage.delete(stagingKey).catch(() => undefined);
-    await this.launchIngest(ctx, companyId, documentId);
-    return committed;
   }
 
   async list(ctx: RequestContext, companyId: string, limit: number, cursor?: string) {
@@ -569,7 +756,10 @@ export class SellerDocumentsService {
 
   async downloadUrl(ctx: RequestContext, documentId: string): Promise<string> {
     const row = await this.get(ctx, documentId);
-    if (row.status !== 'ready' && row.status !== 'queued' && row.status !== 'processing') {
+    if (
+      (row.status !== 'ready' && row.status !== 'queued' && row.status !== 'processing') ||
+      row.processingStage === SELLER_DOCUMENT_PROMOTING_STAGE
+    ) {
       throw new ConflictException({
         error: { code: 'SELLER_DOCUMENT_NOT_READY', message: '资料尚未上传完成' },
       });
@@ -586,7 +776,10 @@ export class SellerDocumentsService {
     documentId: string,
   ): Promise<{ stream: Readable; mime: string; filename: string; contentLength?: number }> {
     const row = await this.get(ctx, documentId);
-    if (row.status !== 'ready' && row.status !== 'queued' && row.status !== 'processing') {
+    if (
+      (row.status !== 'ready' && row.status !== 'queued' && row.status !== 'processing') ||
+      row.processingStage === SELLER_DOCUMENT_PROMOTING_STAGE
+    ) {
       throw new ConflictException({
         error: { code: 'SELLER_DOCUMENT_NOT_READY', message: '资料尚未上传完成' },
       });
@@ -1086,34 +1279,44 @@ export class SellerDocumentsService {
       }
       return claimResult.updatedRow;
     }
-    const expiredProcessing =
-      row.status === 'processing' &&
-      (!row.leaseUntil || row.leaseUntil.getTime() <= Date.now());
-    if (row.status === 'processing' && !expiredProcessing) {
-      throw new ConflictException({
-        error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '该资料正在解析中，请稍后再试' },
-      });
+    if (row.processingStage === SELLER_DOCUMENT_PROMOTING_STAGE &&
+        (row.status === 'committing' || row.status === 'queued')) {
+      // A later retry must never issue a second unconditional reset after this asynchronous step.
+      return this.finishUpload(ctx, row, true);
     }
-    if (row.status !== 'failed_terminal' && row.status !== 'queued' && !expiredProcessing) {
+    if (row.status === 'queued' && row.processingStage === INGEST_PENDING) {
+      return this.dispatchIngest(ctx, row);
+    }
+    if (!['failed_terminal', 'queued', 'processing'].includes(row.status)) {
       throw new ConflictException({
         error: { code: 'SELLER_DOCUMENT_NOT_RETRYABLE', message: '只有失败、排队中或租约过期的资料可以重试' },
       });
     }
-    const updated = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sellerDocument.update({
-        where: { id: documentId },
+    if (row.leaseUntil && row.leaseUntil.getTime() > Date.now()) throw this.concurrentRetry();
+    const changed = await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+      tx.sellerDocument.updateMany({
+        where: {
+          id: documentId, workspaceId: ctx.workspaceId, companyId: row.companyId, deletedAt: null,
+          status: row.status, objectKey: row.objectKey, processingStage: row.processingStage,
+          leaseToken: row.leaseToken, leaseUntil: row.leaseUntil, updatedAt: row.updatedAt,
+        },
         data: {
-          status: 'queued',
-          retryAt: null,
-          processingErrorCode: null,
-          processingStage: null,
-          leaseToken: null,
-          leaseUntil: null,
+          status: 'queued', retryAt: null, processingErrorCode: null, processingStage: INGEST_PENDING,
+          leaseToken: null, leaseUntil: null,
         },
       }),
     );
-    await this.launchIngest(ctx, row.companyId, documentId);
-    return updated;
+    if (changed.count !== 1) {
+      await this.get(ctx, documentId);
+      throw this.concurrentRetry();
+    }
+    return this.dispatchIngest(ctx, row);
+  }
+
+  private concurrentRetry() {
+    return new ConflictException({
+      error: { code: 'SELLER_DOCUMENT_ALREADY_PROCESSING', message: '资料状态已变化，请刷新后查看' },
+    });
   }
 
   async softDelete(ctx: RequestContext, documentId: string): Promise<SellerDocumentRow> {
@@ -1146,41 +1349,142 @@ export class SellerDocumentsService {
     );
   }
 
-  private async resetToPendingUpload(ctx: RequestContext, documentId: string, token: string): Promise<void> {
-    await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
+  private async ownsCommitLease(ctx: RequestContext, documentId: string, token: string): Promise<boolean> {
+    const row = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
+      tx.sellerDocument.findFirst({
+        where: { id: documentId, deletedAt: null, status: 'committing', leaseToken: token },
+        select: { id: true },
+      }),
+    );
+    return row !== null;
+  }
+
+  private async deleteObjectWithRetry(key: string): Promise<boolean> {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await this.storage.delete(key);
+        return true;
+      } catch (error) {
+        if (isS3NotFoundError(error)) return true;
+        if (attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+        }
+      }
+    }
+    return false;
+  }
+
+  private async finishUpload(
+    ctx: RequestContext,
+    row: SellerDocumentRow,
+    manualRetry: boolean,
+  ): Promise<SellerDocumentRow> {
+    const outcome = await finishDocumentStorage(this.prisma, this.storage, row, 3).catch(() => {
+      throw storageUnavailable();
+    });
+    if (outcome === 'superseded') {
+      const current = await this.prisma.withWorkspace(ctx.workspaceId, tx =>
+        tx.sellerDocument.findUnique({ where: { id: row.id } }),
+      );
+      if (current?.deletedAt && current.processingErrorCode === PENDING_UPLOAD_EXPIRED_CODE) {
+        throw new ConflictException({
+          error: { code: 'SELLER_DOCUMENT_RESERVATION_EXPIRED', message: '暂存资料已过期，请重新上传' },
+        });
+      }
+      if (!current || current.deletedAt) throw new NotFoundException('document not found');
+      if (manualRetry) throw this.concurrentRetry();
+      return current;
+    }
+    await this.storage.delete(sellerDocumentStagingKey(row.workspaceId, row.id)).catch(() => undefined);
+    if (outcome === 'expired') {
+      throw new ConflictException({
+        error: { code: 'SELLER_DOCUMENT_RESERVATION_EXPIRED', message: '暂存资料已过期，请重新上传' },
+      });
+    }
+    await this.cleanupSiblingCanonicalObjects(row.workspaceId, row.companyId, row.id, row.objectKey);
+    return this.dispatchIngest(ctx, row);
+  }
+
+  private async cleanupSiblingCanonicalObjects(
+    workspaceId: string,
+    companyId: string,
+    documentId: string,
+    keepKey: string | null,
+  ): Promise<void> {
+    if (typeof this.storage.deleteOtherObjectsUnderPrefix !== 'function') return;
+    const canonicalPrefix = sellerDocumentCanonicalPrefix(workspaceId, companyId, documentId);
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        await this.storage.deleteOtherObjectsUnderPrefix(canonicalPrefix, keepKey);
+        return;
+      } catch {
+        if (attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+        }
+      }
+    }
+  }
+
+  private async canCleanupUnreferencedCanonical(
+    ctx: RequestContext,
+    documentId: string,
+    canonicalKey: string,
+  ): Promise<boolean> {
+    const current = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
+      tx.sellerDocument.findUnique({
+        where: { id: documentId },
+        select: { objectKey: true, deletedAt: true },
+      }),
+    );
+    return current === null || current.deletedAt !== null || current.objectKey !== canonicalKey;
+  }
+
+  private async resetToPendingUpload(ctx: RequestContext, documentId: string, token: string): Promise<boolean> {
+    const result = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       tx.sellerDocument.updateMany({
         where: { id: documentId, status: 'committing', leaseToken: token, deletedAt: null },
         data: { status: 'pending_upload', leaseToken: null, leaseUntil: null },
       }),
     );
+    return result.count === 1;
   }
 
-  private async markTerminal(ctx: RequestContext, documentId: string, token: string, code: string): Promise<void> {
-    await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+  private async markTerminal(ctx: RequestContext, documentId: string, token: string, code: string): Promise<boolean> {
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await lockDocumentQuota(tx, ctx.workspaceId);
-      await tx.sellerDocument.updateMany({
+      const result = await tx.sellerDocument.updateMany({
         where: { id: documentId, status: 'committing', leaseToken: token, deletedAt: null },
         data: { status: 'rejected', processingErrorCode: code, leaseToken: null, leaseUntil: null },
       });
+      return result.count === 1;
     });
   }
 
-  private async launchIngest(ctx: RequestContext, companyId: string, documentId: string): Promise<void> {
+  private async dispatchIngest(ctx: RequestContext, row: SellerDocumentRow): Promise<SellerDocumentRow> {
+    const token = await claimDocumentDispatch(this.prisma, row);
+    if (!token) return this.get(ctx, row.id);
+    let started = false;
     try {
       await this.launcher.launchIngest({
-        workspaceId: ctx.workspaceId,
-        companyId,
-        documentId,
+        workspaceId: ctx.workspaceId, companyId: row.companyId, documentId: row.id,
       });
-    } catch (error) {
-      // 启动失败不回滚提交：文档停在 queued，2b 的对账/扫描会捡起；此处只记日志与错误码。
-      this.log.warn(`seller document ingest launch failed (${documentId}): ${String(error)}`);
-      await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-        tx.sellerDocument.update({
-          where: { id: documentId },
-          data: { processingErrorCode: 'INGEST_LAUNCH_UNAVAILABLE' },
-        }),
-      );
+      started = true;
+    } catch {
+      this.log.warn(`seller document ingest launch deferred (${row.id})`);
     }
+    // The worker may already have acquired a processing lease, or the owner may have deleted
+    // the document. An acknowledgement (including a late error) only affects this dispatch.
+    await this.prisma.withWorkspace(ctx.workspaceId, tx => tx.sellerDocument.updateMany({
+      where: {
+        id: row.id, workspaceId: ctx.workspaceId, deletedAt: null, status: 'queued',
+        objectKey: row.objectKey, processingStage: INGEST_PENDING, leaseToken: token,
+      },
+      data: {
+        processingStage: started ? null : INGEST_PENDING,
+        processingErrorCode: started ? null : 'INGEST_LAUNCH_UNAVAILABLE',
+        leaseToken: null, leaseUntil: null,
+      },
+    }));
+    return this.get(ctx, row.id);
   }
 }

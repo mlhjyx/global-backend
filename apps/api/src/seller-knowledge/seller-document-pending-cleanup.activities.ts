@@ -2,9 +2,14 @@ import { Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { lockDocumentQuota } from './document-limits.service';
 import { PENDING_UPLOAD_EXPIRED_CODE, resolveSellerDocumentPendingUploadTtlHours } from './seller-document-reservation';
-import { Prisma } from '@prisma/client';
+import { Prisma, type SellerDocument } from '@prisma/client';
+import { resolveCustomerTaskQueue } from '../temporal/tenant-task-queues';
+import { claimDocumentDispatch, finishDocumentStorage, INGEST_PENDING, PROMOTING_STORAGE } from './seller-document-finalization';
 import type { PrismaService } from '../prisma/prisma.service';
-import { sellerDocumentStagingKey } from './seller-documents.service';
+import {
+  sellerDocumentCanonicalPrefix,
+  sellerDocumentStagingKey,
+} from './seller-documents.service';
 import {
   isS3NotFoundError,
   type SellerDocumentsStorage,
@@ -26,7 +31,8 @@ function clampInt(value: number, min: number, max: number): number {
 
 export interface SellerDocumentPendingCleanupActivityDeps {
   readonly prisma: PrismaService;
-  readonly storage: Pick<SellerDocumentsStorage, 'delete' | 'head' | 'abortMultipartUpload'>;
+  readonly storage: Pick<SellerDocumentsStorage, 'delete' | 'head' | 'abortMultipartUpload' | 'clearStagingTag' | 'confirmMissing'> &
+    Partial<Pick<SellerDocumentsStorage, 'deletePrefix' | 'deleteOtherObjectsUnderPrefix'>>;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -41,6 +47,7 @@ export interface CleanupStalePendingDocumentsInput {
   readonly olderThanHours?: number;
   readonly batchLimit?: number;
   readonly maxBatches?: number;
+  readonly afterDocumentId?: string;
 }
 
 export interface CleanupStalePendingDocumentsResult {
@@ -48,6 +55,10 @@ export interface CleanupStalePendingDocumentsResult {
   readonly s3NotFoundCount: number;
   readonly skippedMismatchCount: number;
   readonly hasMore: boolean;
+  readonly nextDocumentId?: string;
+  readonly failedCount?: number;
+  readonly ingests?: Array<{ companyId: string; documentId: string }>;
+  readonly ingestTaskQueue?: string;
 }
 
 export interface SellerDocumentPendingCleanupActivities {
@@ -116,30 +127,70 @@ export function createSellerDocumentPendingCleanupActivities(
       let hasMore = false;
 
       const workspaceId = input.workspaceId.toLowerCase();
+
+      if (input.afterDocumentId !== undefined && !UUID_PATTERN.test(input.afterDocumentId)) {
+        throw new Error('SELLER_DOCUMENT_PENDING_CLEANUP_INVALID_CURSOR');
+      }
+      let cursor: string | null = input.afterDocumentId ?? null;
+      const ingests: Array<{ companyId: string; documentId: string }> = [];
+      type Candidate = Pick<SellerDocument, 'id' | 'workspaceId' | 'companyId' | 'objectKey' | 'sizeBytes' | 'status' | 'processingStage'>;
       const stale = Prisma.sql`
         "workspace_id" = ${workspaceId}::uuid
         AND "status" IN ('pending_upload', 'committing')
+        AND "processing_stage" IS DISTINCT FROM 'promoting_storage'
         AND "deleted_at" IS NULL
         AND ("lease_until" IS NULL OR "lease_until" <= statement_timestamp())
         AND COALESCE("upload_activity_at", "created_at" AT TIME ZONE 'UTC')
           <= statement_timestamp() - make_interval(hours => ${olderThanHours}::integer)
       `;
+      // One keyset covers abandoned uploads, storage finalization and undelivered starts.
+      // Advance past every attempted row, even when the object store fails for an entire page.
       for (let batch = 0; batch < maxBatches; batch += 1) {
-        const candidates = await deps.prisma.withWorkspace(workspaceId, (tx) =>
-          tx.$queryRaw<Array<{ id: string; companyId: string }>>(Prisma.sql`
-            SELECT "id", "company_id" AS "companyId"
-            FROM "seller_document" WHERE ${stale}
-            ORDER BY "created_at" ASC, "id" ASC
-            LIMIT ${batchLimit}::integer
+        const after: string | null = cursor;
+        const candidates: Candidate[] = await deps.prisma.withWorkspace(workspaceId, (tx) =>
+          tx.$queryRaw<Candidate[]>(Prisma.sql`
+            SELECT "id", "workspace_id" AS "workspaceId", "company_id" AS "companyId",
+                   "object_key" AS "objectKey", "status", "size_bytes" AS "sizeBytes",
+                   "processing_stage" AS "processingStage"
+            FROM "seller_document"
+            WHERE "workspace_id" = ${workspaceId}::uuid AND "deleted_at" IS NULL
+              AND (${after}::uuid IS NULL OR "id" > ${after}::uuid)
+              AND ((${stale}) OR
+                ("status" IN ('committing', 'queued') AND "processing_stage" = ${PROMOTING_STORAGE}) OR
+                ("status" = 'queued' AND "processing_stage" = ${INGEST_PENDING}
+                  AND ("lease_until" IS NULL OR "lease_until" <= statement_timestamp())))
+            ORDER BY "id" ASC
+            LIMIT ${batchLimit + 1}::integer
           `),
         );
-        if (candidates.length === 0) {
-          hasMore = false;
-          break;
-        }
-
-        let progressedInBatch = false;
-        for (const candidate of candidates) {
+        hasMore = candidates.length > batchLimit;
+        for (const candidate of candidates.slice(0, batchLimit)) {
+          cursor = candidate.id;
+          if (candidate.processingStage === PROMOTING_STORAGE || candidate.processingStage === INGEST_PENDING) {
+            try {
+              if (candidate.processingStage === PROMOTING_STORAGE) {
+                const outcome = await finishDocumentStorage(deps.prisma, deps.storage, candidate, 1);
+                if (outcome === 'superseded') continue;
+                await deps.storage.delete(sellerDocumentStagingKey(workspaceId, candidate.id)).catch(() => undefined);
+                if (outcome === 'expired') {
+                  deletedCount++;
+                  s3NotFoundCount++;
+                  continue;
+                }
+                await deps.storage.deleteOtherObjectsUnderPrefix?.(
+                  sellerDocumentCanonicalPrefix(workspaceId, candidate.companyId, candidate.id),
+                  candidate.objectKey,
+                ).catch(() => undefined);
+              }
+              if (await claimDocumentDispatch(deps.prisma, candidate)) {
+                ingests.push({ companyId: candidate.companyId, documentId: candidate.id });
+              }
+            } catch {
+              failedRows++;
+              logger.warn(`deferred storage or ingest recovery failed for ${candidate.id}`);
+            }
+            continue;
+          }
           const token = randomUUID();
           try {
             const row = await deps.prisma.withWorkspace(workspaceId, async (tx) => {
@@ -187,6 +238,12 @@ export function createSellerDocumentPendingCleanupActivities(
             } else {
               s3NotFoundCount += 1;
             }
+            // Also sweep any orphaned canonical copy left by an abandoned commit attempt before releasing quota.
+            if (typeof deps.storage.deletePrefix === 'function') {
+              await deps.storage.deletePrefix(
+                sellerDocumentCanonicalPrefix(workspaceId, candidate.companyId, row.id),
+              );
+            }
             const released = await deps.prisma.withWorkspace(workspaceId, async (tx) => {
               await lockDocumentQuota(tx, workspaceId, candidate.companyId);
               return tx.sellerDocument.updateMany({
@@ -199,7 +256,6 @@ export function createSellerDocumentPendingCleanupActivities(
             });
             if (released.count === 1) {
               deletedCount += 1;
-              progressedInBatch = true;
             }
           } catch {
             failedRows += 1;
@@ -213,25 +269,15 @@ export function createSellerDocumentPendingCleanupActivities(
           }
         }
 
-        if (candidates.length < batchLimit) {
-          hasMore = failedRows > 0;
-          break;
-        }
-        hasMore = true;
-        if (!progressedInBatch) break;
+        if (!hasMore || ingests.length >= 100) break;
       }
 
-      if (failedRows > 0) {
-        throw new Error(
-          `SELLER_DOCUMENT_PENDING_CLEANUP_STORAGE_FAILED:${failedRows}`,
-        );
-      }
-
+      // A failed row must never discard successful handoffs or prevent cursor progress.
       return {
-        deletedCount,
-        s3NotFoundCount,
-        skippedMismatchCount,
-        hasMore,
+        deletedCount, s3NotFoundCount, skippedMismatchCount, hasMore,
+        ...(hasMore && cursor ? { nextDocumentId: cursor } : {}),
+        ...(failedRows ? { failedCount: failedRows } : {}),
+        ...(ingests.length ? { ingests, ingestTaskQueue: resolveCustomerTaskQueue('interactive', deps.env) } : {}),
       };
     },
   };
