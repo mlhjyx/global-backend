@@ -921,6 +921,8 @@ test('website observation through encrypted avatar approval, scoped read, expiry
         SELECT gen_random_uuid(),host,'social','crawl','ALLOWS','REVIEWED_OK',
           true,'["enrichment"]'::jsonb,0,7,'APPROVED',now()
         FROM unnest(ARRAY['linkedin.com','media.licdn.com','example.org']) AS host;
+        UPDATE source_policy SET robots_status='RESTRICTS', terms_status='REVIEWED_RESTRICTED'
+          WHERE domain='linkedin.com';
       `);
       const live = await new SocialPresenceContactAdapter({ broker }).discoverContacts(employer, { workspaceId });
       assert.equal(searches, 1);
@@ -966,8 +968,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
           const avatar = await local(tx => tx.contactAvatar.findFirstOrThrow({
             where: { ...where, contactId: owner.id },
           }));
-          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
-          await controller.approve(reviewer, owner.id, avatar.id, { confirmed: true });
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'APPROVED');
           await controller.get(admin, owner.id, avatar.id);
           const other = await local(tx => tx.canonicalContact.create({
             data: { ...where, fullName: 'Alex Morgan', title: 'Engineer', dedupeKey: 'fixture-conflicting-profile' },
@@ -997,6 +998,47 @@ test('website observation through encrypted avatar approval, scoped read, expiry
           await persist([repeat]);
           assert.equal(await local(tx => tx.contactAvatar.count({ where })), 0);
         } finally {
+          await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
+        }
+      });
+
+      await exaTest.test('a copied image locator cannot claim an automatic decision', async () => {
+        const owner = await seedReturning();
+        try {
+          const copied = { ...repeat.avatarCandidate!, imageUrl: returningPhoto };
+          await persist([{ ...repeat, avatarCandidate: copied }]);
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
+          assert.equal((await local(tx => avatarLinks(tx, admin, [owner.id]))).size, 0);
+        } finally {
+          await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
+        }
+      });
+
+      await exaTest.test('duplicate bytes on different profiles withdraw the prior automatic decision', async () => {
+        try {
+          await persist(live.contacts);
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'APPROVED');
+          const first = await local(tx => tx.contactAvatar.findFirstOrThrow({ where: { ...where, status: 'APPROVED' } }));
+          await controller.get(admin, first.contactId, first.id);
+          assert.equal(await processNext(prisma, workspaceId, async () => bytes), 'REVIEW');
+          await assert.rejects(controller.get(admin, first.contactId, first.id), missing);
+          assert.equal(await local(tx => tx.contactAvatar.count({ where: { ...where, status: 'REVIEW' } })), 2);
+        } finally {
+          await local(tx => tx.canonicalContact.deleteMany({ where }));
+        }
+      });
+
+      await exaTest.test('revocation during download prevents publication', async () => {
+        const owner = await seedReturning();
+        try {
+          await persist([repeat]);
+          assert.equal(await processNext(prisma, workspaceId, async () => {
+            await fixture.sql("UPDATE source_policy SET review_status='SUSPENDED' WHERE domain='media.licdn.com'");
+            return bytes;
+          }), 'SKIPPED');
+          assert.equal(await local(tx => tx.contactAvatar.count({ where })), 0);
+        } finally {
+          await fixture.sql("UPDATE source_policy SET review_status='APPROVED' WHERE domain='media.licdn.com'");
           await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
         }
       });
@@ -1037,23 +1079,29 @@ test('website observation through encrypted avatar approval, scoped read, expiry
         downloads.push(url);
         return url === returningPhoto ? oldBytes : bytes;
       };
-      assert.equal(await processNext(prisma, workspaceId, fetchImage), 'REVIEW');
-      assert.equal(await processNext(prisma, workspaceId, fetchImage), 'REVIEW');
+      assert.equal(await processNext(prisma, workspaceId, fetchImage), 'APPROVED');
+      assert.equal(await processNext(prisma, workspaceId, fetchImage), 'APPROVED');
       assert.deepEqual(downloads.sort(), [photo, returningPhoto].sort());
-      await assert.rejects(controller.get(admin, original.id, renewed.id), missing);
-      await controller.approve(reviewer, original.id, renewed.id, { confirmed: true });
+      await assert.rejects(controller.preview(reviewer, original.id, renewed.id), missing);
       const { makeThumbnail } = await import('../src/contact-avatar/worker');
       const oldImage = await controller.get(admin, original.id, renewed.id);
       assert.equal(oldImage.data.contentBase64, (await makeThumbnail(oldBytes)).toString('base64'));
       await assert.rejects(controller.get(admin, id, renewed.id), missing);
       assert.equal(await processNext(prisma, workspaceId, async () => assert.fail('unnecessary second download')), 'IDLE');
+      const checked = await getPhoto();
+      await assert.rejects(controller.preview(reviewer, id, candidate.id), missing);
+      const rights = process.env.CONTACT_AVATAR_GRANTS;
+      process.env.CONTACT_AVATAR_GRANTS = '[]';
+      await assert.rejects(getPhoto(), missing);
+      process.env.CONTACT_AVATAR_GRANTS = rights;
+      await fixture.sql("UPDATE source_policy SET review_status='SUSPENDED' WHERE domain='media.licdn.com'");
       assert.equal((await getLinks()).size, 0);
       await assert.rejects(getPhoto(), missing);
-      const checked = await controller.preview(reviewer, id, candidate.id);
-      await controller.approve(reviewer, id, candidate.id, { confirmed: true });
+      await fixture.sql("UPDATE source_policy SET review_status='APPROVED' WHERE domain='media.licdn.com'");
       assert.equal((await getLinks()).get(id), '/api/contact-avatars/' + id + '/' + candidate.id);
       assert.deepEqual(await getPhoto(), checked);
       const stored = await local((tx) => tx.contactAvatar.findFirstOrThrow({ where: { ...where, id: candidate.id } }));
+      assert.equal(stored.reviewedBy, 'system:exa-profile');
       assert.match(stored.thumbnail!, /^enc:v2:/u);
       if (http) {
         assert.deepEqual(await http(200, workspaceId, 'saas-admin', '', undefined, route), checked);

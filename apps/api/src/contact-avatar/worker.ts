@@ -3,7 +3,7 @@ import { readPublic, type AvatarFetchContext } from './fetch';
 import { loadSharp } from '../discovery/contact-image-ocr/sharp-loader';
 import type { PrismaService } from '../prisma/prisma.service';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
-import { audit, checkRow, checkedRows } from './store';
+import { audit, checkRow, checkedRows, holdSharedPhoto, publishPhoto } from './store';
 import { avatarEnabled, avatarKeys, seal, unseal } from './policy';
 
 const imageLimit = 2_500_000;
@@ -117,7 +117,8 @@ export async function processNext(
   return prisma.withWorkspace(workspaceId, async (tx) => {
     await lockWorkspaceSuppressionPolicy(tx, workspaceId);
     const fresh = await tx.contactAvatar.findFirst({ where });
-    if (!fresh || !(await checkRow(tx, fresh))) {
+    const current = fresh && await checkRow(tx, fresh);
+    if (!fresh || !current) {
       await tx.contactAvatar.deleteMany({ where });
       return 'SKIPPED';
     }
@@ -139,7 +140,12 @@ export async function processNext(
         ? { status: 'REJECTED', imageKey, sourceCipher: null, retryAt: null }
         : { status: 'REVIEW', imageKey, thumbnail: seal(workspaceId, row.id, b64, true), retryAt: null },
     });
-    if (result.count && !blocked) await audit(tx, row, 'store');
+    if (result.count && !blocked) {
+      await audit(tx, fresh, 'store');
+      await holdSharedPhoto(tx, fresh, keys);
+      if (current.candidate.source === 'exa' && current.candidate.exaEmployer &&
+          await publishPhoto(tx, fresh, keys)) return 'APPROVED';
+    }
     return result.count && !blocked ? 'REVIEW' : 'SKIPPED';
   });
 }

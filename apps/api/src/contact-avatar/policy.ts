@@ -11,6 +11,7 @@ export type Candidate = ContactAvatarCandidate & {
   fullName: string;
   title?: string;
   pageGrantRef?: string;
+  exaEmployer?: { name: string; domain?: string };
 };
 export type Grant = { ref: string; until: Date; pageRef?: string };
 export const hashKey = (...values: string[]) =>
@@ -183,6 +184,13 @@ export function unseal(row: Pick<ContactAvatar, 'workspaceId' | 'id'>, cipher: s
 }
 
 type Policy = import('@prisma/client').SourcePolicy;
+// A People result references a profile for matching only. The worker fetches
+// the photo itself, never that profile. Website discovery uses both resources.
+export function candidatePaths(tx: Tx, c: ContactAvatarCandidate, cache?: Map<string, Promise<Policy[]>>) {
+  const image = new URL(c.imageUrl);
+  return permittedPaths(tx, c.source === 'exa' ? [image] : [new URL(c.pageUrl), image], cache);
+}
+
 export async function permittedPaths(tx: Tx, urls: URL[], cache?: Map<string, Promise<Policy[]>>) {
   const domains = [...new Set(urls.flatMap((u) => sourcePolicyDomainSuffixes(u.hostname)))];
   const key = JSON.stringify(domains);

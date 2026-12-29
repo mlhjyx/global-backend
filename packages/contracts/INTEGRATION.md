@@ -149,9 +149,13 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 企业联系人、线索详情与手动发现联系人共用可空的 `avatarUrl`。它是 SaaS 同源相对路径 `/api/contact-avatars/{contactId}/{version}`。浏览器带同源会话读取 WebP，不能拼接引擎域名、缓存图片或展示供应商链接。无图、权限不足、身份不明、读取失败时显示姓名缩写。图片仅用于识别，不影响外联权限。此路径只开放给具备联系人读取权限的工作空间管理员。销售人员使用上文单独的员工头像入口。
 
-引擎内部 `GET /api/v1/contact-avatars/{contactId}/{version}` 返回 `data.contentBase64`。管理员需要 `acquisition:read` 和 `contact-discovery:read`。同一前缀下，`GET company/{companyId}/candidates` 与版本的 `GET preview` 还要求 `compliance:manage`。核对姓名、任职公司、来源使用权和图片确为本人后，调用版本的 `POST approve` 并传 `{"confirmed":true}`。未确认的一律不发布。写操作另需 `acquisition:write`。管理员在页面标错后，版本的 `POST reject` 删除对应图片和来源密文，原链接失效，保留期内按联系人阻止同图重新出现。
+引擎内部 `GET /api/v1/contact-avatars/{contactId}/{version}` 返回 `data.contentBase64`。管理员需要 `acquisition:read` 和 `contact-discovery:read`。同一前缀下，`GET company/{companyId}/candidates` 与版本的 `GET preview` 还要求 `compliance:manage`。对于待人工审核的图片，核对姓名、任职公司、来源使用权和图片确为本人后，调用版本的 `POST approve` 并传 `{"confirmed":true}`。待审核的图片在确认前不展示。写操作另需 `acquisition:write`。管理员在页面标错后，版本的 `POST reject` 删除对应图片和来源密文，原链接失效，保留期内按联系人阻止同图重新出现。
 
-在独立环境先完成数据库迁移和合同配对。API 与客户侧 Worker 的 `CONTACT_AVATAR_WORKSPACES` 为逗号分隔的工作空间 UUID，只登记需要处理与清理的空间。`CONTACT_AVATAR_GRANTS` 为 JSON 数组，每条按 `workspaceId`、`source`（website 或 exa）、`origin`（精确 HTTPS 图片来源）唯一匹配，含授权依据 `ref`、`store=true`、`display=true` 与截止时间 `until`。运营人员还须事先在来源策略表 `source_policy` 为相应域名登记并通过条款、个人数据用途和抓取审查（`APPROVED`、`REVIEWED_OK`、`ALLOWS` 与 `enrichment`），通用官网种子不授予此权利。实时挖掘直接复用当次页面。历史补全仅在有有效人员证据且缺图时重新读取授权页面，现存 Markdown 缓存缺少图片与人员的位置关系。API、Worker 与 SaaS 需同时打开 `CONTACT_AVATAR_ENABLED`。自动官网补全另需 `CONTACT_AVATAR_REFRESH_ENABLED`。外部图片严格遵守来源政策与 robots 明确许可。Exa 的 `CONTACT_AVATAR_EXA_ENABLED` 只允许复用现有调用的候选，当前受限的 LinkedIn 图片仍不可用。
+在独立环境先完成数据库迁移和合同配对。API 与客户侧 Worker 的 `CONTACT_AVATAR_WORKSPACES` 为逗号分隔的工作空间 UUID，只登记需要处理与清理的空间。`CONTACT_AVATAR_GRANTS` 为 JSON 数组，每条按 `workspaceId`、`source`（website 或 exa）、`origin`（精确 HTTPS 图片来源）唯一匹配，含授权依据 `ref`、`store=true`、`display=true` 与截止时间 `until`。运营人员还须事先在来源策略表 `source_policy` 为相应域名登记并通过条款、个人数据用途和抓取审查（`APPROVED`、`REVIEWED_OK`、`ALLOWS` 与 `enrichment`），通用官网种子不授予此权利。实时挖掘直接复用当次页面。历史补全仅在有有效人员证据且缺图时重新读取授权页面，现存 Markdown 缓存缺少图片与人员的位置关系。API、Worker 与 SaaS 需同时打开 `CONTACT_AVATAR_ENABLED`。自动官网补全另需 `CONTACT_AVATAR_REFRESH_ENABLED`。外部图片严格遵守来源政策与 robots 明确许可。Exa 的 `CONTACT_AVATAR_EXA_ENABLED` 只复用正常找客当次返回的候选，不单独请求搜索。
+
+Exa 返回的 LinkedIn 个人主页只作身份比对，头像流程不请求该主页。主页的抓取规则不授予或否决图片下载权。个人联系方式自身的限制、证据来源和用途仍须逐项核对。实际请求的图片域 `https://media.licdn.com` 必须有该企业的有效 Exa 存储和展示授权，还须通过域名、路径、期限和实际访问规则检查。企业官网来源仍同时检查页面和图片。没有对应依据时保持关闭。
+
+只有本次 Exa 人物记录提供的照片能自动发布。姓名、雇主、个人主页和联系人必须匹配。入库时加密保留本次归属证据，下载后再核验，记录 `system:exa-profile` 与 `auto-approve` 审计。已有人工确认的有效照片不自动替换。不同人出现相同图片时，撤回已有的自动发布并转为待核。普通官网候选、复制的链接和旧版待审核记录不自动发布。授权或身份条件失效时，列表和旧图片链接均停止展示。
 
 靠邮箱或 LinkedIn 个人主页确认归属时，同站和外部图片均需保留本次匹配的加密证据。入队、获取图片和显示时核对该联系人当前的联系方式和对应值最新的来源许可。不能用猜测、无效、风险、复验超期、条款禁止、被其他联系人共用的相同地址。邮箱还需来自同一获准官网页面，个人主页地址不写入明文来源字段。联系方式被删除或撤权后，不再展示依赖该证据的旧照片。具名照片可依靠独立的官网归属证据。头像核对不授予发信权限，也不触发邮箱验证服务。
 

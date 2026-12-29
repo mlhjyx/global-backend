@@ -74,18 +74,30 @@ export function transferExaAvatar(hit: object, result: { url: string }, workspac
   if (workspaceId && linkedInProfile(result.url) === hint.profile) liveHints.set(result, { ...hint, workspaceId });
 }
 
+// Only the original, immutable candidate from an attributed live result can
+// establish an automatic match. Plain copies and replayed JSON cannot.
+const employers = new WeakMap<object, { workspaceId: string; person: string; name: string; domain?: string }>();
+export function matchedExaEmployer(candidate: object, workspaceId: string, fullName: string) {
+  const match = employers.get(candidate);
+  return match?.workspaceId === workspaceId && match.person === normalizePersonName(fullName)
+    ? { name: match.name, domain: match.domain }
+    : undefined;
+}
+
 /** Called only after social attribution accepts the employer and the person.
  * The contact can be shallow-copied. Its private URL requires explicit access
  * by encrypted persistence and never appears in JSON or ordinary inspection. */
 export function liveExaAvatar(
-  result: object, workspaceId: string, pageUrl: string, fullName: string,
+  result: object, workspaceId: string, pageUrl: string, fullName: string, company: { name: string; domain?: string },
 ): ProviderContactRecord['avatarCandidate'] {
   const hint = liveHints.get(result);
   if (!hint || process.env.CONTACT_AVATAR_EXA_ENABLED !== 'true' ||
       hint.workspaceId !== workspaceId || linkedInProfile(pageUrl) !== hint.profile) return undefined;
   const name = normalizePersonName(hint.name);
   if (!name || normalizePersonName(fullName) !== name) return undefined;
-  return Object.freeze(Object.defineProperty({
+  const candidate = Object.freeze(Object.defineProperty({
     source: 'exa' as const, pageUrl, evidence: 'profile_image' as const, imageUrl: hint.imageUrl,
   }, 'imageUrl', { enumerable: false }));
+  employers.set(candidate, { workspaceId, person: name, name: company.name, domain: company.domain });
+  return candidate;
 }
