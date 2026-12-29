@@ -1,21 +1,30 @@
 import type { ProviderContactRecord } from '../discovery/provider-contract';
+import { ROLE_WORDS, SHORT_ROLE_WORDS } from '../discovery/providers/social-role-lexicon';
 import { normalizePersonName } from '../discovery/person-name';
 
 type Hint = { profile: string; name: string; imageUrl: string; path: string; employer?: string };
 
-const employerName = (value: string) => value.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ');
+const exactText = (value: string) => value.normalize('NFC').trim().toLowerCase().replace(/\s+/gu, ' ');
+const roleWords = new Set([...ROLE_WORDS, ...SHORT_ROLE_WORDS].map(exactText));
 
-// A company in search highlights may be a previous employer. Use only the
-// person entity and the original, uncomposed headline, never the search term.
-function observedEmployer(props: Record<string, unknown>, headline: readonly string[]) {
-  const values = [props.company, props.organization, props.companyName, props.company_name, props.employer];
-  if (headline.length === 3) values.push(headline[2]);
-  else if (headline.length > 1) return undefined; // ambiguous or multiple positions
+// Inspect ALL original fields, before the search adapter selects one value or
+// composes a display title. Only accept a name, a plain role and one employer.
+// Free text that might contain another name or affiliation is not proof.
+function observedEmployer(props: Record<string, unknown>, headline: readonly string[], name: string) {
+  if (headline.length > 3) return undefined;
+  for (const value of [headline[0], props.fullName, props.full_name]) {
+    if (value != null && (typeof value !== 'string' || exactText(value) !== exactText(name))) return undefined;
+  }
+  for (const value of [headline[1], props.role, props.title, props.jobTitle, props.job_title, props.position, props.headline]) {
+    if (value == null) continue;
+    if (typeof value !== 'string' || value.length > 256 ||
+        !exactText(value).split(' ').every(word => roleWords.has(word))) return undefined;
+  }
   const names = new Set<string>();
-  for (const value of values) {
+  for (const value of [headline[2], props.company, props.organization, props.companyName, props.company_name, props.employer]) {
     if (value == null) continue;
     if (typeof value !== 'string' || !value.trim() || value.length > 256) return undefined;
-    names.add(employerName(value));
+    names.add(exactText(value));
   }
   return names.size === 1 ? [...names][0] : undefined;
 }
@@ -61,7 +70,7 @@ export function rememberExaAvatar(
   }
   const path = profilePhotoPath(row.image);
   if (!path) return;
-  rawHints.set(hit, { profile, name: props.name, imageUrl: row.image, path, employer: observedEmployer(props, headline) });
+  rawHints.set(hit, { profile, name: props.name, imageUrl: row.image, path, employer: observedEmployer(props, headline, props.name) });
 }
 
 /** Detect shared pictures even when two URLs have different signing parameters.
@@ -113,7 +122,7 @@ export function liveExaAvatar(
       hint.workspaceId !== workspaceId || linkedInProfile(pageUrl) !== hint.profile) return undefined;
   const name = normalizePersonName(hint.name);
   if (!name || normalizePersonName(fullName) !== name || !hint.employer ||
-      hint.employer !== employerName(company.name)) return undefined;
+      hint.employer !== exactText(company.name)) return undefined;
   const candidate = Object.freeze(Object.defineProperty({
     source: 'exa' as const, pageUrl, evidence: 'profile_image' as const, imageUrl: hint.imageUrl,
   }, 'imageUrl', { enumerable: false }));

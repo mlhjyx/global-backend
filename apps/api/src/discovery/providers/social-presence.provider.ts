@@ -36,7 +36,7 @@ import { ExtractedPerson, extractPeopleFromPage } from './contact-extraction';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { companyEmailDomain } from './website-mailbox';
 import { extractSocialSnippetContacts } from './website-personal-email';
-import { headlineMentionsDifferentEmployer, scoreSocialAttribution } from './social-attribution';
+import { scoreSocialAttribution } from './social-attribution';
 import { matchesCompany } from './social-role-lexicon';
 import { normalizeSocialProfileUrl, redactSocialSearchHighlights, redactSocialSearchText } from '../../tools/social-search-retention';
 
@@ -323,7 +323,7 @@ export function parseSocialResults(
       cleanedSnippet,
       ...(cleanedHighlights ?? []),
     ]);
-    const avatarCandidate = options?.exaWorkspaceId && cleanedTitle && !headlineMentionsDifferentEmployer(cleanedTitle, company)
+    const avatarCandidate = options?.exaWorkspaceId
       ? liveExaAvatar(result, options.exaWorkspaceId, profileUrl, attribution.fullName, company)
       : undefined;
     found.set(key, {

@@ -51,7 +51,7 @@ const EXPLICIT_EMPLOYER_MARKER_RE = /(?:@|\b(?:at|bei|chez|presso|en)\b)\s+([A-Z
 const ACCEPT_THRESHOLD = 0.75;
 const REVIEW_THRESHOLD = 0.45;
 
-export function headlineMentionsDifferentEmployer(
+function headlineMentionsDifferentEmployer(
   headlineRemainder: string,
   company: SocialAttributionCompany,
 ): boolean {
