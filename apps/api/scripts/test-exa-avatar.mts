@@ -100,6 +100,58 @@ test('fresh, scoped Exa photo is optional and never changes the existing receipt
   assert.equal(contact.avatarCandidate?.pageUrl, contact.linkedin);
   assert.equal(contact.avatarCandidate?.source, 'exa');
   assert.equal(contact.avatarCandidate?.evidence, 'profile_image');
+  // An employer mentioned only in past experience is not a current employer.
+  const entities = (fields: Record<string, unknown>) => [
+    { type: 'person', properties: { name: 'Avery Test', ...fields } },
+  ];
+  const elsewhere = 'Contoso Manufacturing';
+  const switched = {
+    ...row, title: 'Avery Test - VP Procurement - Contoso Manufacturing | LinkedIn',
+    highlights: ['2018 - 2021: Procurement Manager, Example Robotics (example.invalid)'],
+  };
+  for (const result of [
+    { ...switched, entities: entities({ company: elsewhere, employer: elsewhere }) },
+    switched,
+    { ...switched, entities: entities({ company: company.name }) },
+    { ...row, entities: entities({ company: company.name, employer: elsewhere }) },
+    { ...row, entities: entities({ organization: elsewhere }) },
+    { ...row, entities: entities({ companyName: elsewhere }) },
+    { ...row, entities: entities({ company_name: elsewhere }) },
+    { ...row, title: 'Avery Test - Procurement Director' },
+    { ...row, title: 'Avery Test - VP Procurement at Contoso Manufacturing - Example Robotics' },
+    { ...row, title: 'Avery Test - Procurement Director at Contoso Manufacturing', entities: entities({ company: company.name }) },
+  ]) {
+    const rejected = await run([result]);
+    assert.ok(rejected.live.contacts.every(c => !c.avatarCandidate), result.title);
+  }
+  const confirmed = await run([{ ...row, title: 'Avery Test',
+    entities: entities({ company: 'EXAMPLE ROBOTICS', role: 'Procurement Director' }) }]);
+  assert.equal(confirmed.live.contacts[0]?.avatarCandidate?.imageUrl, image);
+
+  // Attribution can use a recomposed title, photos must agree with the untouched
+  // person record. In particular no first-nonempty selection may hide a conflict.
+  const identity = { company: company.name, role: 'VP Procurement' };
+  const rawConflicts = [
+    ...['Jordan WrongPerson', 'Avery Test @ Contoso Manufacturing',
+      'Avery Test, VP Procurement at Contoso Manufacturing'].map(title => ({
+        ...row, title: title + ' | LinkedIn', entities: entities(identity),
+      })),
+    ...['role', 'title', 'jobTitle', 'job_title', 'position', 'headline'].map(field => ({
+      ...row, title: 'Avery Test | LinkedIn',
+      entities: entities({ ...identity, [field]: 'VP Procurement at Contoso Robotics' }),
+    })),
+    { ...row, title: 'Avery Test - VP Procurement at Contoso Robotics - Example Robotics' },
+    { ...row, entities: entities({ ...identity, fullName: 'Jordan WrongPerson' }) },
+  ];
+  const leaked = [];
+  for (const [i, data] of rawConflicts.entries()) {
+    const result = await run([data]);
+    if (result.live.contacts.some(c => c.avatarCandidate)) leaked.push(i);
+  }
+  assert.deepEqual(leaked, [], 'unresolved raw identity or role fields must never produce photos');
+  const simple = await run([{ ...row, title: 'Avery Test | LinkedIn', entities: entities(identity) }]);
+  assert.equal(simple.live.contacts[0]?.avatarCandidate?.imageUrl, image);
+
   const scaled = image.replace('shrink', 'scale');
   const parallel = await Promise.all([run([row]), run([{ ...row, image: scaled }])]);
   assert.deepEqual(parallel.map(x => x.live.contacts[0].avatarCandidate?.imageUrl), [image, scaled]);

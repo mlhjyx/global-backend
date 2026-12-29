@@ -596,7 +596,7 @@ export function parseExaPeopleHit(item: unknown): SearchProviderHit | null {
     ...(title ? { title } : {}),
     ...(highlights.length > 0 ? { highlights } : {}),
   };
-  rememberExaAvatar(hit, record, firstEntity, props);
+  rememberExaAvatar(hit, record, firstEntity, props, segments);
   return hit;
 }
 

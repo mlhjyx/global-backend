@@ -1,3 +1,4 @@
+import { matchedExaEmployer } from '../adapters/exa-people-avatar';
 import { computeValidUntil } from '../lead/lead-qualified-snapshot';
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
 import { randomUUID } from 'node:crypto';
@@ -17,7 +18,7 @@ import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-
 import {
   candidateGrant,
   avatarEnabled,
-  permittedPaths,
+  candidatePaths,
   avatarKeys,
   seal,
   unseal,
@@ -173,7 +174,7 @@ export async function rememberCandidate(
   if (!grant) return false;
   if ((a.evidence === 'personal_channel' || a.source === 'exa') &&
       !(await channelAllowed(tx, workspaceId, contactId, a, observedAt, () => profileOwners(tx, workspaceId, companyId)))) return false;
-  const paths = await permittedPaths(tx, [new URL(a.pageUrl), img]);
+  const paths = await candidatePaths(tx, a);
   if (!paths) return false;
   const expiresAt = new Date(Math.min(grant.until.getTime(), observedAt.getTime() + 86400000 * paths.days));
   if (!(expiresAt.getTime() > Date.now()) || observedAt.getTime() > Date.now() + 60000) return false;
@@ -184,6 +185,7 @@ export async function rememberCandidate(
     evidence: a.evidence,
     fullName: person.fullName,
     title: person.title,
+    exaEmployer: a.source === 'exa' ? matchedExaEmployer(a, workspaceId, person.fullName) : undefined,
     ...(grant.pageRef === undefined ? {} : { pageGrantRef: grant.pageRef }),
     ...(a.evidence === 'personal_channel' ? { matchedChannel: a.matchedChannel } : {}),
   };
@@ -434,7 +436,11 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
   }
   if ((c.evidence === 'personal_channel' || c.source === 'exa') &&
       !(await channelAllowed(tx, workspaceId, contactId, c, row.observedAt, batch.owners, person.contactPoints))) return null;
-  const paths = await permittedPaths(tx, [new URL(c.pageUrl), new URL(c.imageUrl)], batch.policies);
+  if (c.exaEmployer && (c.source !== 'exa' || !c.exaEmployer.name.trim() ||
+      normalized(c.exaEmployer.name) !== normalized(person.company.name) ||
+      (c.exaEmployer.domain && normalized(c.exaEmployer.domain) !== normalized(person.company.domain ?? ''))))
+    return null;
+  const paths = await candidatePaths(tx, c, batch.policies);
   if (!paths || row.observedAt.getTime() + paths.days * 86400000 <= Date.now()) return null;
   return { candidate: c, person, paths };
 }
@@ -511,26 +517,58 @@ export async function reviewImage(
   }
   if (row.status !== 'REVIEW' || !row.thumbnail || !row.imageKey || !(await checkRow(tx, row)))
     throw hidden();
-  const keys = avatarKeys(workspaceId, 'image', unseal(row, row.thumbnail, true));
+  if (!(await publishPhoto(tx, row, avatarKeys(workspaceId, 'image', unseal(row, row.thumbnail, true)), userId)))
+    throw hidden();
+  return { changed: true };
+}
+
+const automaticReviewer = 'system:exa-profile';
+
+// Called only under the workspace lock after the final identity and grant
+// checks. Manual and automatic publication share the same conflict rules.
+export async function publishPhoto(tx: Tx, row: Row, keys: string[], userId?: string) {
+  const { workspaceId, contactId, id } = row;
   const conflict = await tx.contactAvatar.findFirst({
     where: {
       workspaceId,
       imageKey: { in: keys },
       expiresAt: { gt: new Date() },
       OR: [
-        { contactId, status: 'REJECTED' },
+        // Only a human may correct a previous rejection by assigning the
+        // same photo to a different contact. A rejection always binds its owner.
+        { ...(userId ? { contactId } : {}), status: 'REJECTED' },
         { contactId: { not: contactId }, status: { in: ['APPROVED', 'REVIEW'] } },
       ],
     },
     select: { id: true },
   });
-  if (conflict) throw hidden();
+  if (conflict) return false;
+  if (!userId) {
+    const existing = await tx.contactAvatar.findFirst({
+      where: { workspaceId, contactId, status: 'APPROVED', expiresAt: { gt: new Date() } },
+      select: { reviewedBy: true, observedAt: true },
+    });
+    if (existing && (existing.reviewedBy !== automaticReviewer || existing.observedAt >= row.observedAt))
+      return false;
+  }
   await tx.contactAvatar.deleteMany({ where: { workspaceId, contactId, status: 'APPROVED' } });
   const changed = await tx.contactAvatar.updateMany({
     where: { workspaceId, contactId, id, status: 'REVIEW', expiresAt: { gt: new Date() } },
-    data: { status: 'APPROVED', reviewedBy: userId },
+    data: { status: 'APPROVED', reviewedBy: userId ?? automaticReviewer },
   });
   if (!changed.count) throw hidden();
-  await audit(tx, row, 'approve', userId);
-  return { changed: true };
+  await audit(tx, row, userId ? 'approve' : 'auto-approve', userId);
+  return true;
+}
+
+// If a second person later receives the same image, neither automatic
+// attribution is trustworthy. Never invalidate a human decision here.
+export async function holdSharedPhoto(tx: Tx, row: Row, keys: string[]) {
+  const held = await tx.contactAvatar.updateManyAndReturn({
+    where: { workspaceId: row.workspaceId, contactId: { not: row.contactId },
+      imageKey: { in: keys }, expiresAt: { gt: new Date() }, status: 'APPROVED', reviewedBy: automaticReviewer },
+    data: { status: 'REVIEW', reviewedBy: null },
+    select: { workspaceId: true, id: true, grantRef: true, companyId: true },
+  });
+  for (const previous of held) await audit(tx, previous, 'shared-image-hold');
 }

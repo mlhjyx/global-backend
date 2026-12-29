@@ -324,7 +324,7 @@ export function parseSocialResults(
       ...(cleanedHighlights ?? []),
     ]);
     const avatarCandidate = options?.exaWorkspaceId
-      ? liveExaAvatar(result, options.exaWorkspaceId, profileUrl, attribution.fullName)
+      ? liveExaAvatar(result, options.exaWorkspaceId, profileUrl, attribution.fullName, company)
       : undefined;
     found.set(key, {
       ...(avatarCandidate ? { avatarCandidate } : {}),
