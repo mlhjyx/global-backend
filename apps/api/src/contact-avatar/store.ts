@@ -16,9 +16,8 @@ import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages
 import { collectVerifiedWebOrigins, readCompanyWebOrigins } from '../discovery/web-origin';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import {
-  candidateGrant,
+  candidatePermission,
   avatarEnabled,
-  candidatePaths,
   avatarKeys,
   seal,
   unseal,
@@ -170,12 +169,11 @@ export async function rememberCandidate(
     return false;
   const img = new URL(a.imageUrl),
     origin = img.origin;
-  const grant = candidateGrant(workspaceId, a);
-  if (!grant) return false;
+  const permission = await candidatePermission(tx, workspaceId, a);
+  if (!permission) return false;
+  const { grant, paths } = permission;
   if ((a.evidence === 'personal_channel' || a.source === 'exa') &&
       !(await channelAllowed(tx, workspaceId, contactId, a, observedAt, () => profileOwners(tx, workspaceId, companyId)))) return false;
-  const paths = await candidatePaths(tx, a);
-  if (!paths) return false;
   const expiresAt = new Date(Math.min(grant.until.getTime(), observedAt.getTime() + 86400000 * paths.days));
   if (!(expiresAt.getTime() > Date.now()) || observedAt.getTime() > Date.now() + 60000) return false;
   const data: Candidate = {
@@ -412,8 +410,10 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
     return null;
   }
   if (!validCandidate(c) || c.source !== row.source || new URL(c.imageUrl).origin !== row.origin) return null;
-  const grant = candidateGrant(workspaceId, c);
-  if (!grant || grant.ref !== row.grantRef || grant.pageRef !== c.pageGrantRef) return null;
+  const permission = await candidatePermission(tx, workspaceId, c, prepared?.policies);
+  if (!permission) return null;
+  const { grant, paths } = permission;
+  if (grant.ref !== row.grantRef || grant.pageRef !== c.pageGrantRef) return null;
   const batch = prepared ?? (await prepareChecks(tx, workspaceId, row.companyId, [contactId]));
   const person = batch.contacts.get(contactId);
   if (!person || person.companyId !== row.companyId || normalized(c.fullName) !== normalized(person.fullName))
@@ -440,8 +440,7 @@ export async function checkRow(tx: Tx, row: Row, prepared?: Awaited<ReturnType<t
       normalized(c.exaEmployer.name) !== normalized(person.company.name) ||
       (c.exaEmployer.domain && normalized(c.exaEmployer.domain) !== normalized(person.company.domain ?? ''))))
     return null;
-  const paths = await candidatePaths(tx, c, batch.policies);
-  if (!paths || row.observedAt.getTime() + paths.days * 86400000 <= Date.now()) return null;
+  if (row.observedAt.getTime() + paths.days * 86400000 <= Date.now()) return null;
   return { candidate: c, person, paths };
 }
 export async function avatarLinks(tx: Tx, ctx: RequestContext, ids: string[]) {

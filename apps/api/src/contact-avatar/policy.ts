@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { ContactAvatar, Prisma } from '@prisma/client';
 import { blindContactKeyCandidates, decryptPii, encryptPii, PII_PURPOSE } from '../compliance/pii-crypto';
-import { sourcePolicyDomainSuffixes } from '../discovery/source-policy-domain';
+import { exaProfilePhotoPath } from '../adapters/exa-people-avatar';
+import { matchSourcePolicyDomains, sourcePolicyDomainSuffixes } from '../discovery/source-policy-domain';
 import type { ContactAvatarCandidate } from '../discovery/provider-contract';
 import { normalizedLinkedinForIdentity } from '../discovery/person-binding';
 import { isValidCanonicalOrigin } from '../discovery/web-origin/web-origin-contract';
@@ -139,7 +140,7 @@ export function websiteImageGrant(workspaceId: string, page: URL, image: URL): G
   );
 }
 
-export function candidateGrant(workspaceId: string, candidate: ContactAvatarCandidate): Grant | null {
+function candidateGrant(workspaceId: string, candidate: ContactAvatarCandidate): Grant | null {
   if (!validCandidate(candidate)) return null;
   const page = new URL(candidate.pageUrl);
   const image = new URL(candidate.imageUrl);
@@ -184,29 +185,51 @@ export function unseal(row: Pick<ContactAvatar, 'workspaceId' | 'id'>, cipher: s
 }
 
 type Policy = import('@prisma/client').SourcePolicy;
-// A People result references a profile for matching only. The worker fetches
-// the photo itself, never that profile. Website discovery uses both resources.
-export function candidatePaths(tx: Tx, c: ContactAvatarCandidate, cache?: Map<string, Promise<Policy[]>>) {
+// One photo-use grant, scoped to this tenant and the exact media origin.
+// The profile is evidence, never a fetch target. An explicit site restriction
+// still overrides the grant, including when reading an existing thumbnail.
+export async function candidatePermission(
+  tx: Tx, workspaceId: string, c: ContactAvatarCandidate, cache?: Map<string, Promise<Policy[]>>,
+) {
+  const grant = candidateGrant(workspaceId, c);
+  if (!grant) return null;
   const image = new URL(c.imageUrl);
-  return permittedPaths(tx, c.source === 'exa' ? [image] : [new URL(c.pageUrl), image], cache);
+  const paths = c.source === 'exa'
+    ? await checkPaths(tx, [image], cache, Boolean(exaProfilePhotoPath(c.imageUrl)))
+    : await permittedPaths(tx, [new URL(c.pageUrl), image], cache);
+  return paths && { grant, paths };
 }
 
-export async function permittedPaths(tx: Tx, urls: URL[], cache?: Map<string, Promise<Policy[]>>) {
+export function permittedPaths(tx: Tx, urls: URL[], cache?: Map<string, Promise<Policy[]>>) {
+  return checkPaths(tx, urls, cache, false);
+}
+
+async function checkPaths(
+  tx: Tx, urls: URL[], cache: Map<string, Promise<Policy[]>> | undefined, grantedExaImage: boolean,
+) {
   const domains = [...new Set(urls.flatMap((u) => sourcePolicyDomainSuffixes(u.hostname)))];
-  const key = JSON.stringify(domains);
+  const key = JSON.stringify([grantedExaImage, domains]);
   const query =
     cache?.get(key) ??
     tx.sourcePolicy.findMany({
-      where: { domain: { in: domains } },
+      where: { domain: grantedExaImage ? {
+        in: domains.flatMap(d => [d, 'www.' + d, d + '.', 'www.' + d + '.']),
+        mode: 'insensitive',
+      } : { in: domains } },
     });
   cache?.set(key, query);
   const policies = await query;
   let days = 30;
   let delay = 0;
   for (const u of urls) {
-    const applicable = policies.filter((p) => sourcePolicyDomainSuffixes(u.hostname).includes(p.domain));
-    if (!applicable.length) return null;
-    for (const p of applicable) {
+    const applicable = matchSourcePolicyDomains(policies, sourcePolicyDomainSuffixes(u.hostname));
+    if (!applicable.length) {
+      // The standard http.get path still checks live robots and host limits.
+      if (!grantedExaImage) return null;
+      delay = Math.max(delay, 2000);
+      continue;
+    }
+    for (const { policy: p } of applicable) {
       if (
         p.reviewStatus !== 'APPROVED' ||
         p.accessMode !== 'crawl' ||

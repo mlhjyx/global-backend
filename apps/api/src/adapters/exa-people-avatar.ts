@@ -40,7 +40,7 @@ function linkedInProfile(value: unknown): string | null {
   return match?.[1]?.toLowerCase() ?? null;
 }
 
-function profilePhotoPath(value: string): string | null {
+export function exaProfilePhotoPath(value: string): string | null {
   if (value.length > 2048 || !value.startsWith('https://media.licdn.com/dms/image/') ||
       /[\s\\#]/u.test(value)) return null;
   const url = URL.parse(value);
@@ -68,7 +68,7 @@ export function rememberExaAvatar(
   for (const other of [props.linkedinUrl, props.linkedin_url, props.profileUrl, props.profile_url, props.url]) {
     if (other != null && linkedInProfile(other) !== profile) return;
   }
-  const path = profilePhotoPath(row.image);
+  const path = exaProfilePhotoPath(row.image);
   if (!path) return;
   rawHints.set(hit, { profile, name: props.name, imageUrl: row.image, path, employer: observedEmployer(props, headline, props.name) });
 }

@@ -948,6 +948,37 @@ test('website observation through encrypted avatar approval, scoped read, expiry
         data: { workspaceId, contactId: ownerId, type: 'linkedin', value: variant, sourceType: 'provider' },
       }));
 
+      await exaTest.test('a scoped Exa grant covers the image without a second CDN registration', async () => {
+        const owner = await seedReturning();
+        const originalRights = process.env.CONTACT_AVATAR_GRANTS!;
+        await fixture.sql("UPDATE source_policy SET domain='fixture-stored.invalid' WHERE domain='media.licdn.com'");
+        try {
+          process.env.CONTACT_AVATAR_GRANTS = '[]';
+          await persist([repeat]);
+          assert.equal(await local(tx => tx.contactAvatar.count({ where })), 0);
+          process.env.CONTACT_AVATAR_GRANTS = originalRights;
+          await persist([repeat]);
+          const entry = await local(tx => tx.contactAvatar.findFirstOrThrow({ where }));
+          assert.ok(entry.expiresAt <= new Date(JSON.parse(grants)[0].until));
+          assert.equal(await processNext(prisma, workspaceId, async url => {
+            assert.equal(url, returningPhoto);
+            return bytes;
+          }), 'APPROVED');
+          await controller.get(admin, owner.id, entry.id);
+          process.env.CONTACT_AVATAR_GRANTS = '[]';
+          await assert.rejects(controller.get(admin, owner.id, entry.id), missing);
+          process.env.CONTACT_AVATAR_GRANTS = originalRights;
+          // An explicit restriction, including one on a legacy parent spelling,
+          // still wins over the image grant.
+          await fixture.sql("UPDATE source_policy SET domain='WWW.LICDN.COM', terms_status='REVIEWED_RESTRICTED' WHERE domain='fixture-stored.invalid'");
+          await assert.rejects(controller.get(admin, owner.id, entry.id), missing);
+        } finally {
+          process.env.CONTACT_AVATAR_GRANTS = originalRights;
+          await fixture.sql("UPDATE source_policy SET domain='media.licdn.com', terms_status='REVIEWED_OK' WHERE domain IN ('fixture-stored.invalid', 'WWW.LICDN.COM')");
+          await local(tx => tx.canonicalContact.delete({ where: { id: owner.id } }));
+        }
+      });
+
       await exaTest.test('equivalent profile URLs on the same contact retain the photo', async () => {
         const owner = await seedReturning();
         try {
