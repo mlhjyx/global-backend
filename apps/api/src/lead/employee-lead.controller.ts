@@ -154,17 +154,27 @@ export class EmployeeLeadController {
 
   @Get(':leadId/contacts')
   @EmployeeLeadRoute('contacts')
-  @ApiOperation({ operationId: 'EmployeeLeadController_contacts_v1', summary: '按员工签名范围读取候选、复核邮箱点或读取已审核头像' })
+  @ApiOperation({ operationId: 'EmployeeLeadController_contacts_v1', summary: '读取已交付候选或复核本人选定的单一邮箱点' })
   @ApiParam({ name: 'leadId', schema: uuid })
   @readResponses(
     response('candidates', contacts, closed(deliveryTarget)),
     response('verify', contacts, closed({ ...deliveryTarget, contactId: uuid, contactPointId: uuid })),
+  )
+  contacts(@Ctx() ctx: RequestContext) {
+    return this.read(ctx);
+  }
+
+  @Get(':leadId/avatars')
+  @EmployeeLeadRoute('avatars')
+  @ApiOperation({ operationId: 'EmployeeLeadController_avatars_v1', summary: '按员工签名范围读取已审核的联系人头像' })
+  @ApiParam({ name: 'leadId', schema: uuid })
+  @readResponses(
     response('avatars', closed({ contacts: listOf(closed(avatarPoint)) }), closed(deliveryTarget)),
     response('avatar', closed({ contacts: { ...listOf(closed({
       ...avatarPoint, contentBase64: { type: 'string', maxLength: 86000 },
     })), minItems: 1, maxItems: 1 } }), closed({ ...deliveryTarget, contactId: uuid, contactPointId: uuid, avatarVersion: uuid })),
   )
-  contacts(@Ctx() ctx: RequestContext) {
+  avatars(@Ctx() ctx: RequestContext) {
     return this.read(ctx);
   }
 }

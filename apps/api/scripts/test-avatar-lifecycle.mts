@@ -545,9 +545,9 @@ test('website observation through encrypted avatar approval, scoped read, expiry
       },
     );
     assert.equal(result.queued, 1);
-    assert.ok(visited.includes(pageUrl));
+    assert.ok(visited.some((url) => url === pageUrl));
     assert.equal(new Set(visited).size, visited.length);
-    assert.ok(!visited.includes('https://example.com/impressum'));
+    assert.ok(visited.every((url) => url !== 'https://example.com/impressum'));
     assert.equal(fetched, 1);
     assert.equal(await enqueue(imageUrl), false);
     assert.equal(await worker(), 'REVIEW');
@@ -600,7 +600,7 @@ test('website observation through encrypted avatar approval, scoped read, expiry
     attachWebsiteAvatarCandidates(mediaHtml, pageUrl, [remotePerson]);
     assert.equal(remotePerson.avatarCandidate?.imageUrl, portrait);
     assert.equal(remotePerson.avatarCandidate?.evidence, 'personal_channel');
-    assert.ok(!JSON.stringify(remotePerson.avatarCandidate).includes(linkedin));
+    assert.doesNotMatch(JSON.stringify(remotePerson.avatarCandidate), /linkedin[.]com/iu);
     const saveMedia = (evidence: 'personal_channel' | 'named_image' = 'personal_channel') =>
       local((tx) =>
         rememberCandidate(

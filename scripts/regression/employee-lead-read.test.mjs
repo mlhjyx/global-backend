@@ -62,7 +62,8 @@ after(() => mock.restoreAll());
 function vector(action, { contactRevision = null, q = '杭州' } = {}) {
   const iat = Math.floor(Date.now() / 1000);
   const method = ['query', 'detail', 'legacy-handoff'].includes(action) ? 'list' :
-    ['delivery', 'company-check'].includes(action) ? 'delivery' : 'contacts';
+    ['delivery', 'company-check'].includes(action) ? 'delivery' :
+    ['avatars', 'avatar'].includes(action) ? 'avatars' : 'contacts';
   const path = '/api/v1/employee-leads' + (method === 'list' ? '' : '/' + relation.leadId + '/' + method);
   const list = action === 'query', single = action === 'verify' || action === 'avatar';
   const lead = { ...relation, engagementId: id(11), engagementVersion: 2 };
@@ -70,7 +71,7 @@ function vector(action, { contactRevision = null, q = '杭州' } = {}) {
   const delivery = { ...ref, snapshotVersion: 2, icpVersion: 3, evidenceDigest: hash('event'),
     validUntil: iso(iat + 60), deliveredAt: iso(iat - 60) };
   const target = method === 'list' ? lead : { ...lead, ...ref,
-    contactSetDigest: hash(method === 'contacts' ? [contactId] : []), ...(single && { contactId, contactPointId }),
+    contactSetDigest: hash(['contacts', 'avatars'].includes(method) ? [contactId] : []), ...(single && { contactId, contactPointId }),
     ...(action === 'avatar' && { avatarVersion: id(88) }) };
   const legacy = ['legacy-handoff', 'company-check', 'verify'].includes(action);
   const claim = { v: 1, actorKind: 'employee', enterpriseId: legacy ? null : id(15),
@@ -108,14 +109,23 @@ async function authenticate({ jwt, request, method }, protectedHeader = header, 
   }
 }
 
-test('all three GET handlers actually install authentication, scope and no-store metadata', () => {
+test('all employee GET handlers actually install authentication, scope and no-store metadata', () => {
   assert.deepEqual(Reflect.getMetadata(GUARDS_METADATA, EmployeeLeadController), [AuthGuard, ScopesGuard]);
   assert.equal(Reflect.getMetadata(PATH_METADATA, EmployeeLeadController), 'employee-leads');
-  for (const [name, path] of Object.entries({ list: '/', delivery: ':leadId/delivery', contacts: ':leadId/contacts' })) {
+  for (const [name, path] of Object.entries({ list: '/', delivery: ':leadId/delivery', contacts: ':leadId/contacts', avatars: ':leadId/avatars' })) {
     const fn = EmployeeLeadController.prototype[name];
     assert.equal(Reflect.getMetadata(METHOD_METADATA, fn), RequestMethod.GET);
     assert.equal(Reflect.getMetadata(PATH_METADATA, fn), path);
     assert.deepEqual(Reflect.getMetadata(HEADERS_METADATA, fn), [{ name: 'Cache-Control', value: 'private, no-store' }]);
+  }
+});
+
+test('avatar and contact credentials are restricted to their own route', () => {
+  for (const action of ['candidates', 'verify', 'avatars', 'avatar']) {
+    const v = vector(action);
+    const other = ['avatars', 'avatar'].includes(action) ? 'contacts' : 'avatars';
+    const originalUrl = '/api/v1/employee-leads/' + relation.leadId + '/' + other;
+    assert.throws(() => bindEmployeeLeadRequest(v.read, other, { ...v.request, originalUrl }), denied('TOKEN_SCOPE_INVALID'));
   }
 });
 

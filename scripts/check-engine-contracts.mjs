@@ -70,7 +70,8 @@ const employeeScope = 'customer:scoped:read';
 const employeePaths = {
   [employeeRoot]: ['list', 'query', 'detail', 'legacy-handoff'],
   [employeeRoot + '/{leadId}/delivery']: ['delivery', 'delivery', 'company-check'],
-  [employeeRoot + '/{leadId}/contacts']: ['contacts', 'candidates', 'verify', 'avatars', 'avatar'],
+  [employeeRoot + '/{leadId}/contacts']: ['contacts', 'candidates', 'verify'],
+  [employeeRoot + '/{leadId}/avatars']: ['avatars', 'avatars', 'avatar'],
 };
 function checkEmployeeLeadContract(selected) {
   const guard = (ok, label) => check(ok, 'employee lead contract: ' + label);

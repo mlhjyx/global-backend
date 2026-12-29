@@ -12,7 +12,8 @@ export const EMPLOYEE_LEAD_QUEUES = ['recommended', 'needs_review', 'rejected', 
 const operations = {
   list: ['query', 'detail', 'legacy-handoff'],
   delivery: ['delivery', 'company-check'],
-  contacts: ['candidates', 'verify', 'avatars', 'avatar'],
+  contacts: ['candidates', 'verify'],
+  avatars: ['avatars', 'avatar'],
 } as const;
 type Route = keyof typeof operations;
 export type EmployeeLeadAction = (typeof operations)[Route][number];

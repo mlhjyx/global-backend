@@ -45,15 +45,16 @@ SaaS 在返回前再次核实原审批。下载的二进制响应头仅供服务
 
 ## 员工客户与联系人读取
 
-这三条 GET 只供 SaaS 服务端代当前员工读取。没有请求体。每次由 SaaS 重新检查原会话、企业、任职、责任和动作权限，签发单次调用使用的短票。引擎按本次授权核对工作空间内的线索、买方、画像、卖方和指定交付。SaaS 返回前再次核对当前权限和版本。
+以下 GET 只供 SaaS 服务端代当前员工读取。没有请求体。每次由 SaaS 重新检查原会话、企业、任职、责任和动作权限，签发单次调用使用的短票。引擎按本次授权核对工作空间内的线索、买方、画像、卖方和指定交付。SaaS 返回前再次核对当前权限和版本。
 
 | 引擎接口 | 受限动作与返回范围 |
 | --- | --- |
 | `GET /employee-leads` | `query` 先过滤可见资源，再检索、统计线索和去重买方、按队列计数和分页。`detail` 只给单条摘要，有资料权才附可见交付引用。`legacy-handoff` 只给原跟进摘要和公司渠道、抑制及制裁判断。 |
 | `GET /employee-leads/{leadId}/delivery` | `delivery` 限本人获准的单份交付，给公司信息、合规的公司邮箱或联系表单及去重后的公开职务。`company-check` 只复核公司渠道，不取个人候选。 |
-| `GET /employee-leads/{leadId}/contacts` | `candidates` 限同一交付逐人获准的候选。`verify` 只复核原跟进绑定的一人和一个邮箱点。待核姓名为 null。SaaS 保留内部待核判断，对员工只返回人员编号、点编号、姓名和邮箱。另有独立的头像动作，见下文。 |
+| `GET /employee-leads/{leadId}/contacts` | `candidates` 限同一交付逐人获准的候选。`verify` 只复核原跟进绑定的一人和一个邮箱点。待核姓名为 null。SaaS 保留内部待核判断，对员工只返回人员编号、点编号、姓名和邮箱。 |
+| `GET /employee-leads/{leadId}/avatars` | `avatars` 列出可见头像版本，`avatar` 读取本次签名指定的照片。 |
 
-员工头像使用同一联系人路由上的独立签名动作。仅在 API 和 SaaS 都开启 `CONTACT_AVATAR_ENABLED` 且 `CONTACT_AVATAR_EMPLOYEE_WORKSPACES` 明确列出该工作空间时启用。企业员工沿用 `employee.customer` 及本人客户、交付、个人联系人读取授权。旧工作台获分配成员使用专用 `legacy.assigned-avatar`。两种场景都要求本人当前负责、会话在职、联系人在有效交付中，客户共享与草稿权限均不能代替。空白或未审核姓名、无个人有效邮箱点、无合规授权或已禁联时不显示。
+员工头像使用独立路由与签名动作。原联系人读取授权不能用于读取照片。仅在 API 和 SaaS 都开启 `CONTACT_AVATAR_ENABLED` 且 `CONTACT_AVATAR_EMPLOYEE_WORKSPACES` 明确列出该工作空间时启用。企业员工沿用 `employee.customer` 及本人客户、交付、个人联系人读取授权。旧工作台获分配成员使用专用 `legacy.assigned-avatar`。两种场景都要求本人当前负责、会话在职、联系人在有效交付中，客户共享与草稿权限均不能代替。空白或未审核姓名、无个人有效邮箱点、无合规授权或已禁联时不显示。
 
 `avatars` 绑定同次交付的联系人集合，只投影已审核且仍有效的照片版本。`avatar` 只读签名中的 `contactId`、`contactPointId` 和 `avatarVersion`，每次读取均重新确认归属与本地限制。引擎向 SaaS 返回的邮箱仅供检查同意与禁联，不透传到浏览器。员工页面使用 `/api/employees/customers/{leadId}/contact-avatars` 返回的同源私有图片地址，图片请求不携带令牌参数。转交、停权、授权或版本失效后，旧地址不再提供图片。已显示内容在页面下次重新核权时清除。停用时先关闭 SaaS 员工入口，再关闭引擎授权，不改变管理员标错权限。
 
