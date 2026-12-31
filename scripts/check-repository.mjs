@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import { avatarLifecycle, avatarOffline } from './regression/contact-avatar.mjs';
-import { scanPnpmLicenses } from './spdx-license-check.mjs';
+import { hasPackageImport, scanPnpmLicenses } from './spdx-license-check.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -112,7 +112,7 @@ for (const path of paths) {
     ]);
     if (!LEGACY_WORLD_COUNTRIES_IMPORTERS.has(path)) {
       const src = readFileSync(resolve(root, path), 'utf8');
-      if (/(?:from\s+['"]world-countries(?:\/[^'"]*)?['"]|require\(\s*['"]world-countries(?:\/[^'"]*)?['"]\s*\)|import\(\s*['"]world-countries(?:\/[^'"]*)?['"]\s*\))/.test(src)) {
+      if (hasPackageImport(ts, src, path, 'world-countries')) {
         fail(path, 'new import of world-countries (or subpath, ODbL-1.0) is forbidden; only 6 grandfathered apps/api files are waived until Step-1 replacement');
       }
     }

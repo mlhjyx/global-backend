@@ -19,7 +19,8 @@ export function extractLicenseExpr(pkg) {
     const arr = pkg.licenses
       .map(item => (typeof item === 'string' ? item.trim() : (item?.type || '').trim()))
       .filter(Boolean);
-    if (arr.length > 0) parts.push(arr.join(' AND '));
+    if (arr.length === 1) parts.push(arr[0]);
+    else if (arr.length > 1) parts.push(arr.map(item => `(${item})`).join(' AND '));
   }
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
@@ -148,4 +149,37 @@ export function scanPnpmLicenses(root, waivers = {}, workspacePackageJsons = [])
     }
   }
   return violations;
+}
+
+export function hasPackageImport(ts, src, filePath, pkgName) {
+  if (!src || !src.includes(pkgName)) return false;
+  const matches = s => typeof s === 'string' && (s === pkgName || s.startsWith(pkgName + '/'));
+  const ast = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true);
+  let found = false;
+  const visit = node => {
+    if (found) return;
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+        node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier) &&
+        matches(node.moduleSpecifier.text)) {
+      found = true;
+      return;
+    }
+    if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) &&
+        node.moduleReference.expression && ts.isStringLiteralLike(node.moduleReference.expression) &&
+        matches(node.moduleReference.expression.text)) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteralLike(node.arguments[0]) &&
+        matches(node.arguments[0].text)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(node.expression) && node.expression.text === 'require')) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return found;
 }

@@ -157,6 +157,8 @@ test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR 
   assert.equal(extractLicenseExpr({ licenses: [{ type: 'ODbL-1.0' }] }), 'ODbL-1.0');
   assert.equal(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] }), '(MIT) AND (ODbL-1.0)');
   assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: [{ type: 'ODbL-1.0' }] })), true);
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ license: 'MIT', licenses: ['MIT OR Apache-2.0', 'GPL-3.0-only'] })), true);
+  assert.equal(isDisallowedSpdx(extractLicenseExpr({ licenses: [{ type: 'MIT OR Apache-2.0' }, { type: 'GPL-3.0-only' }] })), true);
   assert.equal(isDisallowedSpdx('ODbL-1.0'), true);
   assert.equal(isDisallowedSpdx('AGPL-3.0-only'), true);
   assert.equal(isDisallowedSpdx('BUSL-1.1'), true);
@@ -188,4 +190,19 @@ test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR 
     ['apps/api/package.json'],
   );
   assert.equal(devOnlyViol.some(v => v.reason?.includes('forbidden in apps/api/package.json')), true);
+
+  // AST import detection must catch all valid JS/TS import/export/require/dynamic-import forms & subpaths
+  const ts = (await import('typescript')).default;
+  const { hasPackageImport } = await import('../spdx-license-check.mjs');
+  for (const snippet of [
+    "import countries from 'world-countries';",
+    "import 'world-countries/index.mjs';",
+    "import countries from'world-countries/index.mjs';",
+    "const f = () => import ('world-countries/index.mjs');",
+    "export * from 'world-countries/countries.json';",
+    "const c = require('world-countries/index.cjs');",
+  ]) {
+    assert.equal(hasPackageImport(ts, snippet, 'sample.ts', 'world-countries'), true, `must catch: ${snippet}`);
+  }
+  assert.equal(hasPackageImport(ts, "// comment mentioning world-countries/index.mjs\nconst s = 'world-countries';", 'sample.ts', 'world-countries'), false);
 });
