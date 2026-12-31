@@ -135,6 +135,7 @@ export interface LeadQualifiedSnapshotV1 {
    * 建议联系路径、最近信号、证据 URL、Fit 原因码。**可选字段**，v1 加字段，snapshot_version 仍 1；
    * 旧载荷（缺这些键）仍通过新 schema。开发信草稿是销售底稿，不进事件。
    */
+  // C1 supplier portals are company endpoints only. They never produce a personal contact ref.
   company_channels?: ReturnType<typeof companyChannelDelivery>['company_channels'];
   social_profiles?: ReturnType<typeof companyChannelDelivery>['social_profiles'];
   company_overview?: LeadPackage['company_overview'];

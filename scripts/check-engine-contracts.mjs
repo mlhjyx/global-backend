@@ -54,6 +54,12 @@ if (historical.size) {
 for (const key of Object.keys(classes)) check(seen.has(key), 'unregistered provider ' + key);
 
 const { paths, components } = json('packages/contracts/openapi/openapi.json');
+const deliveryChannels = json('packages/contracts/events/payloads/lead-qualified.v2.schema.json').properties.company_channels;
+const refreshChannels = json('packages/contracts/events/payloads/lead-qualified-contacts-refreshed.v1.schema.json').properties.company_channels;
+check(refreshChannels.$ref === 'lead-qualified.v2.schema.json#/properties/company_channels',
+  'contact refresh must share the qualified company-channel schema');
+check(isDeepStrictEqual(deliveryChannels.items.properties.channel.enum,
+  ['email', 'phone', 'form', 'supplier_portal', 'whatsapp']), 'unexpected delivery channel contract');
 const typeDescription = AI_TASKS['company_understanding.extract_claims'].outputSchema.properties.claims.items.properties.type.description;
 check(isDeepStrictEqual(typeDescription.split('|').map(t => t.trim()), WEBSITE_CLAIM_TYPES),
   'website claim review types disagree with the extraction registry');
@@ -93,7 +99,7 @@ function checkEmployeeLeadContract(selected) {
   const company = { companyName: text, domain: nullable, country: nullable };
   const summary = { leadId: id, buyerCompanyId: id, icpId: id, ...company, status, queue };
   const byQueue = closed(Object.fromEntries(queue.enum.map(key => [key, count])));
-  const companyChannels = array(closed({ kind: choices('email', 'contact_form'), value: text }));
+  const companyChannels = array(closed({ kind: choices('email', 'contact_form', 'supplier_portal'), value: text }));
   const people = closed({ contacts: array(closed({ contactId: id, contactPointId: id, name: nullable,
     nameDerivedPendingReview: flag, email: { ...text, format: 'email' } })) });
   const avatarPoint = { contactId: id, contactPointId: id, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },

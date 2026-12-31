@@ -171,6 +171,10 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/discovery-stop.test.mjs' || path === 'scripts/regression/document-signing.test.mjs' ||
       path === 'scripts/regression/document-limits-bytes.test.mjs' ||
       path === 'scripts/regression/employee-lead-read.test.mjs' ||
+      path === 'scripts/regression/supplier-portal-delivery.test.mjs' ||
+      path === 'scripts/regression/patent-backup-contract.test.mjs' ||
+      path === 'scripts/regression/strong-judge-budget.test.mjs' ||
+      path === 'scripts/regression/outreach-jurisdiction-gate.test.mjs' ||
       path === 'scripts/regression/outreach-lead-package.test.mjs' ||
       path === 'scripts/regression/employee-resource-read.test.mjs' ||
       path === 'scripts/regression/employee-run-results.test.mjs' ||

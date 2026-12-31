@@ -1,3 +1,4 @@
+import { loadProcurementEvidence } from './lead-channel-views';
 import { avatarEnabled, unseal } from '../contact-avatar/policy';
 import { checkedRows } from '../contact-avatar/store';
 import { HttpException, Injectable } from '@nestjs/common';
@@ -40,7 +41,7 @@ import { RuntimeAdmissionService } from '../runtime/runtime-admission';
 import { loadSanctionsWatermarks, coversCurrentSanctionsLists } from '../sanctions/sanctions-evidence';
 import { loadSanctionsReview, reviewStateForScreen } from '../sanctions/sanctions-review-store';
 import { matchesFromJson, sanctionsRuleVersion, storedScreeningBlocks } from '../sanctions/sanctions-screening.service';
-import { isCompanyMailbox, validCompanyChannelValue } from './company-channel-delivery';
+import { isCompanyMailbox, supplierPortalDeliveryEnabled, validCompanyChannelValue } from './company-channel-delivery';
 import {
   employeeEvidence, employeeLeadPage, employeeSourcePermissions, employeeSummary,
   visibleEmployeeLeads, currentEvidence, hasDisplayGrant, type EmployeeLeadResource,
@@ -140,6 +141,8 @@ export async function resolveDelivery(tx: Tx, workspaceId: string, lead: Lead, r
             AND CASE ch->>'channel'
               WHEN 'email' THEN ch->>'value' ~ '^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$'
               WHEN 'form' THEN ch->>'value' ~ '^https://[^/?#@[:space:]]+(/[^?#[:space:]]*)?$'
+              WHEN 'supplier_portal' THEN jsonb_typeof(ch->'source_url') = 'string'
+                AND ch->>'value' ~ '^https://[^/?#@[:space:]]+(/[^?#[:space:]]*)?$'
               WHEN 'phone' THEN ch->>'value' ~ '^[+][1-9][0-9]{6,14}$'
               WHEN 'whatsapp' THEN ch->>'value' ~ '^https://wa[.]me/[1-9][0-9]{6,14}$'
               ELSE false END) IS NOT TRUE
@@ -203,7 +206,7 @@ export async function sanctionsHold(tx: Tx, workspaceId: string, lead: Lead) {
     reviewStateForScreen(prior, { matches }) !== 'cleared_false_positive';
 }
 
-type Channel = { kind: 'email' | 'contact_form'; value: string };
+type Channel = { kind: 'email' | 'contact_form' | 'supplier_portal'; value: string };
 
 async function deliveryChannels(tx: Tx, workspaceId: string, lead: Lead, delivery: Delivery) {
   const [event] = await tx.$queryRaw<Array<{ channels: unknown; points: unknown }>>`
@@ -219,6 +222,7 @@ async function deliveryChannels(tx: Tx, workspaceId: string, lead: Lead, deliver
     if (!employeeLeadRecord(row) || !['VALID', 'UNVERIFIED'].includes(String(row.status)) ||
         !validCompanyChannelValue(row.channel, row.value, row.source_url)) continue;
     if (row.channel === 'email' || row.channel === 'form') delivered.add(`${row.channel}:${row.value}`);
+    if (row.channel === 'supplier_portal') delivered.add(JSON.stringify([row.channel, row.value, row.source_url]));
   }
   // Old snapshots predate company_channels. An explicit later replacement (including
   // []) must not be undone by data still present in the original contact_points.
@@ -267,7 +271,7 @@ async function currentChannels(tx: Tx, workspaceId: string, lead: Lead, delivere
   if (lead.suppressed || delivered?.size === 0) return [];
   const companyId = lead.buyerCompanyId;
   const rows = await tx.companyContactChannel.findMany({
-    where: { workspaceId, companyId, channel: { in: ['email', 'form_url'] } },
+    where: { workspaceId, companyId, channel: { in: ['email', 'form_url', 'supplier_portal'] } },
     select: {
       channel: true, value: true, status: true, subjectVerified: true, dataClass: true, emailType: true,
       sourceType: true, sourceUrl: true, lastSeenAt: true, robotsStatus: true, tosStatus: true,
@@ -293,9 +297,14 @@ async function currentChannels(tx: Tx, workspaceId: string, lead: Lead, delivere
   );
   const emails = rows.filter(r => r.channel === 'email' && companyMailbox(r)).map(r => r.value);
   const dnc = await restrictions(tx, workspaceId, emails);
+  const hasProcurementEvidence = supplierPortalDeliveryEnabled() &&
+    rows.some(row => row.channel === 'supplier_portal' && row.sourceType !== 'operator')
+    ? await loadProcurementEvidence(tx, workspaceId, [companyId]) : undefined;
+  const portals = new Set(rows.filter(row => row.channel === 'supplier_portal')
+    .map(row => row.value.replace(/\/$/u, '')));
   const chosen = new Map<string, Channel>();
   function addForm(value: string) {
-    if ((delivered && !delivered.has(`form:${value}`)) || invalid.has(value) ||
+    if (portals.has(value.replace(/\/$/u, '')) || (delivered && !delivered.has(`form:${value}`)) || invalid.has(value) ||
         !validCompanyChannelValue('form', value) || !companyWebsiteSource(value, lead.domain)) return;
     const url = new URL(value);
     if (url.search || url.hash || findSuppressedDomain(dnc.rows, url.hostname)) return;
@@ -306,6 +315,15 @@ async function currentChannels(tx: Tx, workspaceId: string, lead: Lead, delivere
         row.robotsStatus === 'disallowed' || row.tosStatus === 'restricted' ||
         ((row.acquisitionMethod === 'image_ocr_verified' || row.pageLocation === 'image_ocr') && row.status !== 'VALID') ||
         !allowed(facts[index]!, lead.domain, 'channel')) continue;
+    // The buyer's approved source page may delegate registration to a different HTTPS host.
+    if (row.channel === 'supplier_portal' && supplierPortalDeliveryEnabled() &&
+        row.dataClass === 'green' && !invalid.has(row.value) &&
+        (row.sourceType === 'operator' || hasProcurementEvidence?.(companyId, row.channel, row.value)) &&
+        (!delivered || delivered.has(JSON.stringify([row.channel, row.value, row.sourceUrl]))) &&
+        validCompanyChannelValue(row.channel, row.value, row.sourceUrl) &&
+        !findSuppressedDomain(dnc.rows, new URL(row.value).hostname)) {
+      chosen.set(row.value, { kind: 'supplier_portal', value: row.value });
+    }
     if (row.channel === 'form_url' && row.dataClass === 'green') addForm(row.value);
     if (row.channel !== 'email' || row.dataClass !== 'amber' || !row.emailType ||
         ['other', 'personal'].includes(row.emailType) || !companyMailbox(row) || invalid.has(row.value) ||

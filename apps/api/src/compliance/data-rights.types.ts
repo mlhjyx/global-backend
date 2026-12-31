@@ -44,6 +44,10 @@ export interface DataRightsContext {
   dataClass: DataClass;
   subjectJurisdiction: Jurisdiction;
   processorJurisdiction: Jurisdiction;
+  /** OUTREACH 必须保留精确收件市场，EU/OTHER 本身无法证明允许营销。 */
+  subjectCountry?: string | null;
+  /** 仅由已核对收件目标、当前草稿及同意记录的受信调用方提供。 */
+  verifiedMarketingConsent?: boolean;
   /** 现有 LIA/consent/contract（可选审计引用）。 */
   lawfulBasis?: LawfulBasis | null;
   /** 禁联命中（对外动作第一道检查，永远最先）。 */

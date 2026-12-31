@@ -207,6 +207,7 @@ export interface StructuredTaskRuntimeOptions {
   /** A bounded streaming judge can move a known-invalid first answer to its next approved model. */
   fallbackOnInvalidPrimary?: boolean;
   /** A caller-owned deadline may reject a fallback including any planned wait. Rechecked at dispatch. */
+  singleFallback?: { backoffMs: number; timeoutMs: number };
   beforeFallback?: (plannedDelayMs: number) => void;
 }
 
@@ -353,7 +354,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const nativeDiscovery = hasNativeDiscoveryModelScope(context);
   const vendorWebSearchActive = boundedInput.vendorWebSearch !== undefined;
   const primaryModel = boundedInput.model ?? registeredTask?.model;
-  const fallbackModels = allowsCrossChannelFallback(context, nativeDiscovery)
+  const candidates = allowsCrossChannelFallback(context, nativeDiscovery)
     ? resolveCrossChannelFallbackModels(
         primaryModel,
         boundedInput.task,
@@ -361,6 +362,8 @@ export async function executeStructuredTaskWithRuntime<Output>(
         vendorWebSearchActive ? { requireVendorWebSearch: true } : undefined,
       )
     : [];
+  const { singleFallback } = options;
+  const fallbackModels = singleFallback ? candidates.slice(0, 1) : candidates;
   const skipsPrimary =
     vendorWebSearchActive &&
     boundedInput.model === undefined &&
@@ -534,7 +537,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       input.validateOutput?.(output);
     },
   };
-  const primarySignal = fallbackModels.length ? withTaskTimeoutSignal(boundedInput.signal, primaryLimit) : boundedInput.signal;
+  const primarySignal = fallbackModels.length || singleFallback ? withTaskTimeoutSignal(boundedInput.signal, primaryLimit) : boundedInput.signal;
   // A provider may wrap a repair rejected at dispatch. Keep the caller's original timeout classification.
   let fallbackRefusal: { error: unknown } | undefined;
   const checkFallback = options.beforeFallback;
@@ -584,7 +587,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
             attemptInput,
             {
               ...attemptContext,
-              ...(ownsUnavailableRetry ? { skipGatewayRateLimitBackoff: true as const } : {}),
+              ...(ownsUnavailableRetry || singleFallback ? { skipGatewayRateLimitBackoff: true as const } : {}),
               promptTrace: {
                 promptHash: options.promptHash,
                 fallbackIndex: (options.initialFallbackIndex ?? 0) + idx + Number(skipsPrimary),
@@ -650,6 +653,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
 
   const retryReason = (idx: number, raw: unknown) => {
     const error = unwrapModelExecutionError(raw);
+    // A provider timeout is not evidence that our local primary permit expired.
+    // Its charge may be unresolved. Never start another wire on that signal.
+    if (singleFallback && isModelTimeoutError(error) &&
+        (!primarySignal?.aborted || primarySignal.reason !== error)) return undefined;
     const reason = crossChannelRetryReason(
       error,
       idx > 0,
@@ -694,7 +701,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
     const signal = idx === 0 ? primarySignal : fallbackSignal;
     const beforeRepair = idx === 0 && skipPrimaryRepair ? () => "use-fallback" as const : undefined;
     try {
-      chosen = idx === 0 && ownsUnavailableRetry
+      chosen = idx === 0 && ownsUnavailableRetry && !singleFallback
         ? await retryUnavailablePrimary(boundedInput.task, signal, (isRetry) => {
             primaryRetried = isRetry;
             return executeAttempt(idx, signal, beforeRepair, isRetry);
@@ -726,7 +733,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       if (!nextModel || !reasonCode) throw unwrapModelExecutionError(error);
       const shouldWait = (idx !== 0 || !primaryRetried) &&
         definiteModelFailureCode(unwrapModelExecutionError(error)) !== undefined;
-      const delayMs = shouldWait ? randomInt(2000, 4001) : 0;
+      const delayMs = shouldWait ? (singleFallback?.backoffMs ?? randomInt(2000, 4001)) : 0;
       checkFallbackWire?.(delayMs);
       logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel, delayMs });
       fallbackSignal = boundedInput.signal;
@@ -738,6 +745,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
         );
         await waitBeforeFallback(delayMs, fallbackSignal);
       }
+      if (singleFallback) fallbackSignal = withTaskTimeoutSignal(fallbackSignal, singleFallback.timeoutMs);
     }
   }
   // The hedge has discarded late losers. Only the caller's total deadline can discard the validated winner.

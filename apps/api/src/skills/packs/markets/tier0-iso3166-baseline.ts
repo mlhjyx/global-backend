@@ -1,3 +1,4 @@
+import { requiresVerifiedMarketingConsent } from "../../../compliance/outreach-jurisdiction-policy";
 import type {
   MarketBuyingCommitteeRoles,
   MarketD3OutreachPosture,
@@ -280,13 +281,23 @@ export function defaultD3OutreachPostureForCountry(countryCode: string): MarketD
       complianceTag: `${cc === "UK" ? "GB" : cc}:REVIEW_REQUIRED`,
     };
   }
-  if (EU_EEA_MARKET_CODES.has(cc) || cc === "CH") {
+  if (requiresVerifiedMarketingConsent(cc)) {
+    const needsNotice = EU_EEA_MARKET_CODES.has(cc) || cc === "CH";
+    return {
+      emailPolicy: "CONSENT_REQUIRED",
+      requiresArticle14Notice: needsNotice,
+      requiresLiaRecord: needsNotice,
+      manualOutboundWhatsappAllowed: false,
+      complianceTag: `${cc}:CONSENT_REQUIRED`,
+    };
+  }
+  if (EU_EEA_MARKET_CODES.has(cc)) {
     return {
       emailPolicy: "LEGITIMATE_INTEREST_STRICT",
       requiresArticle14Notice: true,
       requiresLiaRecord: true,
       manualOutboundWhatsappAllowed: false,
-      complianceTag: cc === "CH" ? "CH:B2B_LI+ART14" : `${cc}:GDPR_LI+ART14`,
+      complianceTag: `${cc}:GDPR_LI+ART14`,
     };
   }
   if (cc === "US") {

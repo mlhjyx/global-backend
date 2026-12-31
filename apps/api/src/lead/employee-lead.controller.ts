@@ -35,7 +35,7 @@ const summary = {
   status: enumeration(...EMPLOYEE_LEAD_STATUSES), queue: enumeration(...EMPLOYEE_LEAD_QUEUES),
 };
 const validUntil = { ...instant, nullable: true };
-const channels = listOf(closed({ kind: enumeration('email', 'contact_form'), value: text }));
+const channels = listOf(closed({ kind: enumeration('email', 'contact_form', 'supplier_portal'), value: text }));
 const contacts = closed({ contacts: listOf(closed({
   contactId: uuid, contactPointId: uuid, name: nullableText, nameDerivedPendingReview: flag, email: { ...text, format: 'email' },
 })) });

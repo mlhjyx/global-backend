@@ -693,6 +693,7 @@
               "email",
               "phone",
               "form",
+              "supplier_portal",
               "whatsapp"
             ]
           },
@@ -754,7 +755,7 @@
             "if": {
               "properties": {
                 "channel": {
-                  "const": "form"
+                  "enum": ["form", "supplier_portal"]
                 }
               }
             },
@@ -764,6 +765,20 @@
                   "format": "uri",
                   "pattern": "^https://"
                 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "channel": {
+                  "const": "supplier_portal"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "source_url": { "type": "string" }
               }
             }
           },

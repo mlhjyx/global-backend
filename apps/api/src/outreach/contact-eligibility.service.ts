@@ -1,3 +1,4 @@
+import { requiresVerifiedMarketingConsent } from '../compliance/outreach-jurisdiction-policy';
 import { isPendingImageContact } from '../discovery/contact-image-ocr/config';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -324,6 +325,12 @@ export class ContactEligibilityService {
         hit?.pending || (d3Policy && !d3Policy.emailAllowedNow)
           ? baseActions.filter((action) => action !== 'outreach')
           : [...baseActions];
+      // Distinct from outreach. Only a verified, same-thread manual reply may
+      // consume this action. Never qualify a pending or undeliverable point.
+      if (hit && !hit.pending && baseActions.includes('outreach') &&
+          requiresVerifiedMarketingConsent(countryCode) && d3Policy?.emailPolicy === 'CONSENT_REQUIRED') {
+        allowedActions.push('reply');
+      }
       const recommendedChannel: ContactRecommendedChannel =
         d3Policy && d3Policy.emailPolicy === 'CONSENT_REQUIRED' && !d3Policy.emailAllowedNow
           ? 'linkedin_first'

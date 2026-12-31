@@ -6,7 +6,10 @@ import { attributedPurchase, eligibleActivityContext, hostedPurchase, buyerActiv
 import { declaredBuyerRoles } from '../buyer-role-scope';
 import { BUYER_ROLES, RELATIONSHIP_ROLES, SALE_RELATIONSHIP_VERSION, roleAllowsActivity, type BuyerGap, type BuyerProof } from '../buyer-verification';
 import { evidenceBlocksEnabled, formatPageEvidence, type PageEvidence } from '../../adapters/page-evidence-blocks';
-import { STREAMING_L1_STRONG_MIN_FALLBACK_MS } from '../../execution-limits/streaming-l1-limits';
+import {
+  STREAMING_L1_STRONG_BACKOFF_MS, STREAMING_L1_STRONG_MIN_FALLBACK_MS,
+  STREAMING_L1_STRONG_PRIMARY_MS, STREAMING_L1_STRONG_SETTLEMENT_MS,
+} from '../../execution-limits/streaming-l1-limits';
 import { WebsiteDeadline } from './fetch-deadline';
 import { INSTALLATION_CHANNEL_EVIDENCE, installationChannelEnabled, profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
 import { directProductTerms, hasProductTerm, productTerms, readProductIntent } from '../product-intent';
@@ -981,6 +984,23 @@ export function hasDefaultChinesePeerExclusion(
   return evaluateDefaultChinesePeerExclusion(icp, company).excluded;
 }
 
+/** Permit time includes prompt preparation and settlement, including when the primary fails early. */
+export function strongJudgeBudget(deadlineAt: number) {
+  const available = () => deadlineAt - performance.now() - STREAMING_L1_STRONG_SETTLEMENT_MS;
+  const primaryAttemptTimeoutMs = Math.min(STREAMING_L1_STRONG_PRIMARY_MS, Math.floor(available()));
+  if (!(primaryAttemptTimeoutMs > 0)) throw new WebsiteDeadline();
+  return {
+    primaryAttemptTimeoutMs,
+    singleFallback: {
+      backoffMs: STREAMING_L1_STRONG_BACKOFF_MS,
+      timeoutMs: STREAMING_L1_STRONG_MIN_FALLBACK_MS,
+    },
+    beforeFallback(plannedDelayMs: number) {
+      if (available() - plannedDelayMs < STREAMING_L1_STRONG_MIN_FALLBACK_MS) throw new WebsiteDeadline();
+    },
+  };
+}
+
 export async function judgeCompanyFitV3(args: {
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
@@ -1140,11 +1160,7 @@ export async function judgeCompanyFitV3(args: {
     {
       telemetry: args.runtimeTelemetry, primaryAttemptTimeoutMs: args.primaryAttemptTimeoutMs,
       fallbackOnInvalidPrimary: args.primaryAttemptTimeoutMs !== undefined,
-      ...(strongDeadlineAt === undefined ? {} : { beforeFallback: (plannedDelayMs) => {
-        if (strongDeadlineAt - performance.now() - plannedDelayMs < STREAMING_L1_STRONG_MIN_FALLBACK_MS) {
-          throw new WebsiteDeadline();
-        }
-      } }),
+      ...(strongDeadlineAt === undefined ? {} : strongJudgeBudget(strongDeadlineAt)),
     },
   );
 

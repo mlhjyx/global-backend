@@ -27,6 +27,27 @@
    确认没有在途重建后，按授权从已核对的 Parquet 快照[重建](../../apps/api/scripts/patents/rebuild-patent-subset.mts)，核对代次与成功账目、研究数据和已知样例查询，记录恢复时间与缺口。企业召回窄切片单独核对 `recall_ready_sync_run_id`。存量库或增量导入后可在导入锁保护下用 `rebuild-patent-subset.mts --refresh-recall-slice-only` 构建并绑定，回退时将 `patent.data_generation.recall_ready_sync_run_id` 置为 `NULL` 切回基表查询。
 5. 回退先停新写入与新入口，核对旧客户端、旧事件和在途工作流能否读取当前数据，再按 RUNBOOK §2 切回兼容制品。迁移向前修正，禁止用旧备份覆盖后续事实作为常规回退。换版后重查实际制品和上述业务结果。
 
+## 独立专利冷备与组合恢复（Step 1D）
+
+保留原有快速备份。另在获准的备份盘新目录中运行同一版本的 `local-config/bin/db-backup-patent`。要求与 Backend 仓并列检出、Node 22、Python 3.11+、宿主 `pg_restore` 不低于源端版本。明确指定已授权的 PostgreSQL 容器和有两库导出权限的本地套接字角色，禁止把口令写入命令行。执行前检查可用空间，暂停清表、迁移与投递并等 ACK 和投影收尾。若两个库已拆分到不同实例，先调整备份方案。
+
+```bash
+set -euo pipefail
+# 从 backend 根目录执行。NEW_DIR 必须不存在，MAX_SKEW_MS 由演练计划指定。
+../local-config/bin/db-backup-patent --source "$PG_CONTAINER" --user "$DUMP_ROLE" \
+  --max-skew-ms "$MAX_SKEW_MS" "$NEW_DIR"
+PAIR="$NEW_DIR/pair"
+pg_restore -l "$PAIR/global_dev.pgdump" | node scripts/check-discovery-contracts.mjs --patent-toc
+pg_restore -l "$PAIR/patent-data.pgdump" | node scripts/check-discovery-contracts.mjs --patent-data-toc
+node scripts/check-discovery-contracts.mjs --patent-pair "$PAIR"
+# 清单摘要从导出时单独保存的可信回执取得。镜像用本地已批准、扩展兼容的版本。
+../local-config/bin/db-restore-rehearsal "$PAIR" --manifest-sha256 "$MANIFEST_SHA256" --image "$PG_IMAGE"
+```
+
+导出事务保持只读、可重复读并持有表访问共享锁。`global_dev.pgdump` 与仅含九表数据及关联序列的 `patent-data.pgdump` 导入同一导出快照，`gain-saas.pgdump` 单独使用 `gain_saas` 快照。以同批清单核验快照时间差、数据库及工具版本、专利代次、行数、业务查询结果摘要和每份归档的 SHA-256。仅成功批次发布为 `pair`，`incomplete` 不可用。保密保存清单及归档，摘要不能证明来源可信。
+
+演练只使用新建的断网容器，不接受目标连接。先恢复主库前置结构及数据，再装入专利数据，最后创建主库索引与外键（含申请人字典自引用），另还原 SaaS。角色仅建 NOLOGIN 占位，不能据此签收生产权限。核对十表持久性、九表行数、最新成功代次与企业申请人关联样本。逐条比对按空间、事件 ID、类型和版本排序的 SaaS 投递账本与入箱摘要，要求非空、全部 ACK 且投影 APPLIED。两端留存窗口不一致、历史缺证、未结、单侧孤儿或跨空间错配都须另行核查，禁止用自动重投或补写消除差异。退出后仅清理本次新建的演练容器。
+
 ## 发现、取证和交付的核对顺序
 
 1. 先在卖家档案确认具体产品，再沿画像、计划、运行、线索、采纳包追踪同一单。产品名称相近时优先用产品 ID，名称只接受归一化后的唯一匹配。画像保留当时的 `product_scope`。勾选为空、从未勾选和只有探索词含义不同。找人读取本画像的采购岗位，不能用公司的业务类型代替岗位。撤回、改型号或改动关键证据后，先复核，再为这份订单起草。
