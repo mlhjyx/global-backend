@@ -12,6 +12,8 @@ import { withDiscoveryV3OperationScope } from '../../apps/api/dist/discovery/dis
 import { OutreachDncService } from '../../apps/api/dist/outreach/outreach-dnc.service.js';
 import { CHANNEL_CATALOG_V4_COUNTRIES, mapChannelCatalogRowToRecord, queryChannelCatalogRecords } from '../../apps/api/dist/discovery/channel-catalog-query.js';
 import { canonicalDigest } from '../../apps/api/dist/model-runtime/context-engine.js';
+import { buildChannelSuppressionLookup } from '../../apps/api/dist/discovery/suppression-value.js';
+import { legacyPhoneCases } from './step1e-phone-fixtures.mjs';
 import { isolatedPostgres } from './isolated-postgres.mjs';
 import { assertDisposableDatabase, deployMigrations } from '../../packages/db/scripts/lib/gate-runtime.mjs';
 import { discoveryQueryKey, parseDiscoveryQueryReceipt } from '../../apps/api/dist/discovery/discovery-query-receipt.js';
@@ -161,6 +163,71 @@ test('workspace phone prefilter retains formatted historical rows and excludes u
       workspaceId, type: 'phone', value: stored, reason: 'recipient_request', protectionClass: 'PREFERENCE',
     } })), error => error === rollback);
   }
+});
+
+test('phone SQL prefilter agrees with shared suppression lookup for every max numbering plan', async t => {
+  const require = createRequire(new URL('../../apps/api/package.json', import.meta.url));
+  const { getCountries, getExampleNumber, parsePhoneNumber } = require('libphonenumber-js/max');
+  const metadata = require('libphonenumber-js/max/metadata');
+  const examples = require('libphonenumber-js/mobile/examples');
+  const countries = getCountries();
+  assert.equal(countries.length, 245);
+  const cases = [...legacyPhoneCases,
+    ['+541123456789', '+5491123456789'], ['+5491123456789', '+541123456789'],
+    ['+86110001234567', '+861234567'], ['+35215000123456', '+352123456'],
+    ['+2612345678', '+261202345678'], ['+378891234', '+3780549891234'], ['+67221234', '+672321234'],
+  ];
+  for (const country of countries) {
+    const { countryCallingCode: cc, nationalNumber, number } = getExampleNumber(country, examples);
+    const trunk = metadata.countries[country][5];
+    for (const prefix of new Set(['', '0', ...(trunk ? [trunk] : [])])) {
+      cases.push(['+' + cc + prefix + nationalNumber, number]);
+    }
+  }
+  for (const [country, prefixes] of [
+    ['MX', ['1', '01', '044', '045']], ['AR', ['9']], ['HU', ['06']], ['US', ['1']],
+    ['RU', ['8', '80', '810']], ['KZ', ['8', '80', '810']], ['BY', ['8', '80', '810']],
+    ['LT', ['8', '80', '810']], ['TM', ['8', '80', '810']], ['BO', ['01', '012']],
+  ]) {
+    const { countryCallingCode: cc, nationalNumber, number } = getExampleNumber(country, examples);
+    for (const prefix of prefixes) cases.push(['+' + cc + prefix + nationalNumber, number]);
+  }
+
+  let total = 0, blocked = 0;
+  for (const [stored, target] of cases) {
+    const cc = parsePhoneNumber(target).countryCallingCode;
+    const compact = stored.replace(/\s/gu, '');
+    for (const value of new Set([stored, compact, '+' + cc + ' ' + compact.slice(cc.length + 1)])) {
+      const row = { type: 'phone', value, reason: 'recipient_request', protectionClass: 'PREFERENCE' };
+      const expected = buildChannelSuppressionLookup([row])('whatsapp', target).suppressed;
+      const rollback = new Error('temporary phone fixture');
+      await assert.rejects(asApp(async tx => {
+        const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });
+        const result = await service.checkChannelsWithCoverage(workspaceId, [{ type: 'whatsapp', value: target }]);
+        assert.equal(result.legacyPhoneKeysChecked, true);
+        assert.equal(result.results[0].suppressed, expected, value + ' -> ' + target);
+        assert.equal(await service.isWhatsAppSuppressed(workspaceId, target), expected, value + ' -> ' + target);
+        throw rollback;
+      }, tx => tx.suppressionRecord.create({ data: { workspaceId, ...row } })), error => error === rollback);
+      total++;
+      if (expected) blocked++;
+    }
+  }
+  t.diagnostic(`${countries.length} plans, ${total} stored forms, ${blocked} suppressed, ${total - blocked} clear, both paths`);
+});
+
+test('a full batch of short subscribers with carrier codes fits a single DNC check', async () => {
+  const rollback = new Error('temporary phone batch');
+  await assert.rejects(asApp(async tx => {
+    const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });
+    const channels = Array.from({ length: 50 }, (_, i) => ({ type: 'phone', value: '+86' + (1234567 + i) }));
+    const { results } = await service.checkChannelsWithCoverage(workspaceId, channels);
+    assert.equal(results.length, 50);
+    assert.deepEqual(results.map(r => r.suppressed), channels.map((_, i) => i === 0));
+    throw rollback;
+  }, tx => tx.suppressionRecord.create({ data: {
+    workspaceId, type: 'phone', value: '+86110001234567', reason: 'recipient_request', protectionClass: 'PREFERENCE',
+  } })), error => error === rollback);
 });
 
 // Roll each temporary approval and Raw back before the idempotency fixture below.

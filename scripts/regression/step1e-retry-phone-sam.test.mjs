@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { describe, it } from 'node:test';
+import { legacyPhoneCases } from './step1e-phone-fixtures.mjs';
 import { computeCompanyContactNumberBlindKeyCandidates } from '../../apps/api/dist/discovery/company-contact-number.js';
 import { loadPublishedNumberSummaries } from '../../apps/api/dist/discovery/published-number-summary.js';
 import { OutreachDncController } from '../../apps/api/dist/outreach/outreach-dnc.controller.js';
@@ -204,6 +205,28 @@ describe('BUG-08-backend', () => {
     assert.equal((await check(reader, [{ type: 'phone', value: main }])).results[0].suppressed, false);
   });
 
+  for (const [stored, target] of legacyPhoneCases) {
+    it(`checks ${stored} against ${target} on both DNC paths`, async () => {
+      const workspaceId = randomUUID();
+      const row = { type: 'phone', value: stored, reason: 'recipient_request' };
+      assert.equal(buildChannelSuppressionLookup([row])('whatsapp', target).suppressed, true);
+      const tx = {
+        workspace: { findUnique: async () => ({ id: workspaceId }) },
+        // The PG regression exercises the actual digit folding and LIKE predicates.
+        $queryRaw: async () => stored.includes(' ') ? [row] : [],
+        suppressionRecord: { findMany: async ({ where }) =>
+          where.OR.some(({ value }) => value.in?.includes(stored) ||
+            (value.startsWith && stored.startsWith(value.startsWith))) ? [row] : [] },
+      };
+      const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });
+      const result = await service.checkChannelsWithCoverage(workspaceId,
+        ['phone', 'whatsapp'].map(type => ({ type, value: target })));
+      assert.equal(result.legacyPhoneKeysChecked, true);
+      assert.deepEqual(result.results.map(hit => hit.suppressed), [true, true]);
+      assert.equal(await service.isWhatsAppSuppressed(workspaceId, target), true);
+    });
+  }
+
   it('checks every raw extension of a deduplicated German main number on both read paths', async () => {
     const workspaceId = randomUUID();
     const value = '+49 30 123456;ext=12';
@@ -306,6 +329,13 @@ describe('BUG-09', () => {
       '100 ROAD GB', 'MAIN ST', 'PARK PL', '101 BROADWAY AI', 'Halifax NS', 'St Johns NL',
       'Regina SK', 'Charlottetown PE', 'Adelaide SA', 'Victoria VIC', 'Natal RN', 'Recife PE',
     ].map(line => 'EXAMPLE CORP<br>' + line),
+    ...['MUELLER UG', 'IBERIA SL', 'ACME IT', 'VERTEX AI', 'ACME HR', 'SIEMENS SE', 'ACME SAS']
+      .map(name => 'ACME GROUP<br>' + name),
+    ...['IND', 'COM', 'CAN', 'ARM', 'GEO', 'AND', 'ARE', 'FIN', 'EST', 'PAN', 'TON', 'VAT', 'USA']
+      .map(word => 'ACME ' + word),
+    ...['SUITE PH', 'BLDG IT', 'STE HR', 'BUILDING PH', 'APT PH', 'UNIT PH', 'FLOOR PH', 'FL PH',
+      'RM PH', 'ROOM PH', 'DEPT PH', 'OFFICE PH', 'OFC PH', 'Ste. PH']
+      .map(unit => 'EXAMPLE CORP<br>123 MAIN ST, ' + unit),
     'SIEMENS SE', 'MUELLER UG', 'IBERIA SL', 'ACME IT', 'VERTEX AI', 'ACME HR',
     'IBERIA SAU', 'ACME INC', 'ACME LLC', 'ACME LTD', 'ACME PLC', 'ACME SAS', 'ACME SPA', 'ACME SRL', 'ACME PTY',
   ]) {
@@ -316,6 +346,9 @@ describe('BUG-09', () => {
 
   it('accepts unambiguous ISO3 and explicit US address suffixes', () => {
     assert.equal(resolveSamAwardeeCountry('Example Ltd GBR'), 'GB');
+    assert.equal(resolveSamAwardeeCountry('Example Ltd, London GBR'), 'GB');
+    assert.equal(resolveSamAwardeeCountry('Example Ltd<br>123 MAIN ST, London GBR'), 'GB');
+    assert.equal(resolveSamAwardeeCountry('Example Ltd<br>IT'), 'IT');
     assert.equal(resolveSamAwardeeCountry('Example Ltd<br>Denver CO 80202 USA'), 'US');
     assert.equal(resolveSamAwardeeCountry('Example Ltd<br>USA'), 'US');
     assert.equal(resolveSamAwardeeCountry('Example Ltd<br>123 MAIN ST USA'), 'US');

@@ -184,6 +184,8 @@ const AMBIGUOUS_ADDRESS_END = new RegExp(
   '^(?:' + STREET_SUFFIX_TOKEN + '|PK|CR|TR|SR|BL|CV|SE|NE|NW|SW)$', 'u',
 );
 const STREET_OR_BOX_START = /^(?:\d+[A-Z]?(?:[-/]\d+)?\s|P\.?\s*O\.?\s+BOX\b)/iu;
+const DEPARTMENT_END = /^(?:IT|AI|HR)$/u;
+const UNIT_DESIGNATOR = /(?:^|,)\s*(?:SUITE|STE|BLDG|BUILDING|APT|UNIT|FLOOR|FL|RM|ROOM|DEPT|OFFICE|OFC)\.?\s*$/iu;
 
 /** Country evidence comes from the awardee only, never the contracting office or PopCountry. */
 export function resolveSamAwardeeCountry(rawAwardee: string | undefined | null): string {
@@ -197,15 +199,20 @@ export function resolveSamAwardeeCountry(rawAwardee: string | undefined | null):
 
   const token = /(?:^|[\s,])([A-Z]{2,3})$/u.exec(tail)?.[1];
   if (!token) return 'UNKNOWN';
-  // A single line may be just a company name. Only a verified ISO3 code
-  // provides evidence there. A separate country-only line is stronger.
-  if (lines.length === 1 && (token.length !== 3 || LEGAL_SUFFIX_MAP.has(token.toLowerCase()))) return 'UNKNOWN';
-  if (token === 'USA') return 'US';
-  if (tail !== token) {
-    if (DIRECTORY_ADDRESS_HELPERS.AMBIGUOUS_STATE_ABBR_SET.has(token) || AMBIGUOUS_ADDRESS_END.test(token)) {
-      return 'UNKNOWN';
-    }
-    const address = tail.slice(0, -token.length).trim();
+  const address = tail.slice(0, -token.length).trim();
+  if (lines.length === 1) {
+    // A bare business word can itself be ISO3 (IND, COM, CAN...). Require a
+    // field boundary, postal evidence or a completed name such as "Ltd GBR".
+    const preceding = address.split(/\s+/u).at(-1)?.replace(/\.$/u, '').toLowerCase();
+    const separated = !address || address.includes(',') || /\b\d{4,6}$/u.test(address) ||
+      (preceding && LEGAL_SUFFIX_MAP.has(preceding));
+    if (token.length !== 3 || !separated) return 'UNKNOWN';
+  }
+  if (address) {
+    if (UNIT_DESIGNATOR.test(address)) return 'UNKNOWN';
+    if (token === 'USA') return 'US';
+    if (DIRECTORY_ADDRESS_HELPERS.AMBIGUOUS_STATE_ABBR_SET.has(token) || AMBIGUOUS_ADDRESS_END.test(token) ||
+        LEGAL_SUFFIX_MAP.has(token.toLowerCase()) || DEPARTMENT_END.test(token)) return 'UNKNOWN';
     if (STREET_OR_BOX_START.test(address) && !/,\s*\p{L}|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?$/u.test(address)) {
       return 'UNKNOWN';
     }
