@@ -1,12 +1,13 @@
 /**
  * 本地平台渠道库（`source_channel_record`）确定性查询、企业映射与匹配联系人读取（Batch 1.4-B / PR-4）：
  *
- * - 公司级发现查询只读取启用渠道的 APPROVED/PENDING 企业事实，保持公司 Raw 记录零 PII；
+ * - 公司级发现查询只读取启用渠道中当前审批有效的 APPROVED 企业事实，保持公司 Raw 记录零 PII；
  * - 当租户线索命中对应公司时，由 `loadChannelCatalogContactsForCompany` 按公司身份读取并解密
  *   已加密存储的联系人字段（contactName/contactTitle/email/phone），交由
  *   `platform-contact-projection.ts` 按本空间禁联与四态规则投影到租户联系人/渠道层。
  */
-import { createHash } from 'node:crypto';
+import { getAlpha2Codes, getAlpha3Codes } from 'i18n-iso-countries/index';
+import { normalizeIsoCountryCode } from '../common/iso3166-alpha3';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { decryptChannelRecordPii } from '../channels/channel-records';
 import { hasProductTerm, productSearchAnchors, productTerms as readProductTerms, readProductIntent } from './product-intent';
@@ -17,22 +18,22 @@ import { isSharedOrNonCompanyDomain } from './shared-company-domains';
 import { isIso3166Alpha2 } from '../common/iso3166';
 import { isStableSafeHttpsUrl } from './raw-source-provider-normalizer';
 import { validateRawSourceProviderPayload } from './raw-source-provider-schema';
-import { targetCountryCodes } from './search-localization';
-import { lookupCountryIso } from './vocab';
+import { SEARCH_COUNTRY_ALIASES, targetCountryCodes } from './search-localization';
+import { COUNTRY_ISO, lookupCountryIso } from './vocab';
 import type { ProviderCompanyRecord } from './provider-contract';
 
 export const CHANNEL_CATALOG_DEFAULT_LIMIT = 100;
 export const CHANNEL_CATALOG_MAX_LIMIT = 500;
 const CHANNEL_ROW_PAGE_SIZE = 100;
 const CHANNEL_QUERY_CONCURRENCY = 8;
-const REVIEWED_FIRST = ['APPROVED', 'PENDING'] as const;
 const PARSER_VERSION = 'channel_catalog/v1';
 
 export interface ChannelCatalogRow {
   readonly id: string;
   readonly channelId: string;
   readonly dedupeKey: string;
-  readonly reviewStatus?: string;
+  readonly reviewStatus: string;
+  readonly reviewedContentHash: string | null;
   readonly name: string;
   readonly website: string | null;
   readonly country: string | null;
@@ -70,6 +71,20 @@ function normalizeCountryToIso2(raw: string | null | undefined): string | undefi
   if (mapped && isIso3166Alpha2(mapped)) return mapped.toUpperCase();
   const codes = targetCountryCodes({ filters: { country: trimmed } });
   return codes.length === 1 ? codes[0]!.toUpperCase() : undefined;
+}
+
+// A reviewed row must name one country, not a search region or a list. Freeze
+// this exact vocabulary into the v4 SQL verifier; v3 replays retain their resolver.
+export const CHANNEL_CATALOG_V4_COUNTRIES: ReadonlyMap<string, string> = new Map(
+  [...Object.keys(getAlpha2Codes()), ...Object.keys(getAlpha3Codes()), 'UK', 'XKX', 'UNK',
+    ...Object.keys(COUNTRY_ISO), ...SEARCH_COUNTRY_ALIASES].flatMap(alias => {
+    const code = normalizeIsoCountryCode(alias) ?? normalizeCountryToIso2(alias);
+    return code && isIso3166Alpha2(code) ? [[alias.toLowerCase(), code] as const] : [];
+  }),
+);
+
+function approvedCountry(raw: string | null): string | undefined {
+  return raw ? CHANNEL_CATALOG_V4_COUNTRIES.get(raw.trim().normalize('NFC').toLowerCase()) : undefined;
 }
 
 export function channelCatalogTargetCountries(filters: Record<string, unknown>): string[] {
@@ -121,9 +136,9 @@ type ChannelMatchRow = Pick<ChannelCatalogRow, 'country' | 'name' | 'industry' |
   readonly channel?: { name: string } | null;
 };
 
-function rowMatchesFilters(row: ChannelMatchRow, query: ChannelCatalogQueryInput): boolean {
+function rowMatchesFilters(row: ChannelMatchRow, query: ChannelCatalogQueryInput, version: 3 | 4 = 4): boolean {
   if (query.countries.length > 0) {
-    const rowCountry = normalizeCountryToIso2(row.country);
+    const rowCountry = version === 4 ? approvedCountry(row.country) : normalizeCountryToIso2(row.country);
     if (!rowCountry || !query.countries.includes(rowCountry)) return false;
   }
   const products = asStringArray(row.products);
@@ -179,7 +194,7 @@ export async function loadChannelCatalogCountries(
       const page = await db.sourceChannelRecord.findMany({
         where: {
           channel: { status: 'ENABLED' },
-          reviewStatus: { in: [...REVIEWED_FIRST] },
+          ...currentApproval(db),
           country: { not: null },
           ...(after === undefined ? {} : { id: { gt: after } }),
         },
@@ -191,7 +206,7 @@ export async function loadChannelCatalogCountries(
         take: CHANNEL_ROW_PAGE_SIZE,
       });
       for (const row of page) {
-        const country = normalizeCountryToIso2(row.country);
+        const country = approvedCountry(row.country);
         if (!country) continue;
         const input = remaining.get(country);
         if (!input || !rowMatchesFilters(row, input)) continue;
@@ -223,35 +238,32 @@ function safeProvenanceUrl(raw: string): string | undefined {
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 
-function resolveRecordContentHash(row: ChannelCatalogRow, sourceUrl: string): string {
-  const raw = typeof row.contentHash === 'string' ? row.contentHash.trim().toLowerCase() : '';
-  if (SHA256_HEX_RE.test(raw)) return raw;
-  return createHash('sha256')
-    .update(
-      JSON.stringify([
-        row.channelId,
-        row.dedupeKey,
-        row.name,
-        row.website ?? null,
-        row.country ?? null,
-        row.industry ?? null,
-        sourceUrl,
-      ]),
-      'utf8',
-    )
-    .digest('hex');
+function currentApproval(db: Pick<Prisma.TransactionClient, 'sourceChannelRecord'>) {
+  return {
+    reviewStatus: 'APPROVED',
+    contentHash: { not: null, equals: db.sourceChannelRecord.fields.reviewedContentHash },
+  } satisfies Prisma.SourceChannelRecordWhereInput;
 }
 
-/** 单行 `source_channel_record` → `ProviderCompanyRecord`（零 PII，稳定 ASCII externalId）。 */
-export function mapChannelCatalogRowToRecord(row: ChannelCatalogRow): ProviderCompanyRecord | null {
+/**
+ * recordContentHash covers products, keywords and plaintext contacts. Never infer a
+ * substitute digest from the public subset. The DB review trigger clears the stamp
+ * on any change to the public fields, even when the crawler hash is unchanged.
+ */
+export function mapChannelCatalogRowToRecord(
+  row: ChannelCatalogRow,
+  version: 3 | 4 = 4,
+): ProviderCompanyRecord | null {
+  if (row.reviewStatus !== 'APPROVED' || !row.contentHash || !SHA256_HEX_RE.test(row.contentHash) ||
+      row.contentHash !== row.reviewedContentHash) return null;
   const name = normalizeCompanyNameTypography(row.name);
   if (!name) return null;
   const domain = row.website ? normalizeDomain(row.website) : undefined;
-  const country = normalizeCountryToIso2(row.country);
+  const country = version === 4 ? approvedCountry(row.country) : normalizeCountryToIso2(row.country);
   const safeExternalId = `channel_catalog:${row.channelId}:${row.id}`.slice(0, 200);
   const sourceUrl = safeProvenanceUrl(row.sourceUrl);
   if (!sourceUrl) return null;
-  return {
+  const validated = validateRawSourceProviderPayload('channel_catalog', {
     externalId: safeExternalId,
     name,
     ...(domain ? { domain } : {}),
@@ -261,14 +273,18 @@ export function mapChannelCatalogRowToRecord(row: ChannelCatalogRow): ProviderCo
       channel_id: row.channelId,
       record_id: row.id,
       source_class: 'industry_data',
+      // Preserve the exact v3 local result. The Raw normalizer bounds and
+      // sanitizes each optional business term before it leaves the provider.
+      ...(version === 4 ? { products: row.products, keywords: row.keywords } : {}),
     },
     provenance: {
       sourceUrl,
       fetchedAt: row.lastSeenAt.toISOString(),
-      contentHash: resolveRecordContentHash(row, sourceUrl),
+      contentHash: row.contentHash,
       parserVersion: PARSER_VERSION,
     },
-  };
+  });
+  return validated.ok ? validated.value as unknown as ProviderCompanyRecord : null;
 }
 
 const CHANNEL_CATALOG_ROW_SELECT = {
@@ -276,6 +292,7 @@ const CHANNEL_CATALOG_ROW_SELECT = {
   channelId: true,
   dedupeKey: true,
   reviewStatus: true,
+  reviewedContentHash: true,
   name: true,
   website: true,
   country: true,
@@ -294,7 +311,7 @@ async function* findChannelMatches(
   channelId: string,
   reviewedRecordFilter: Prisma.SourceChannelRecordWhereInput,
   input: ChannelCatalogQueryInput,
-  requireCurrentApproval: boolean,
+  version: 3 | 4,
 ): AsyncGenerator<ProviderCompanyRecord> {
   let after: string | undefined;
   while (true) {
@@ -312,67 +329,53 @@ async function* findChannelMatches(
     });
     for (const row of page) {
       // Keep the same matching rules for legacy countries, localized names and JSON list fields.
-      if (!rowMatchesFilters(row, input)) continue;
-      const mapped = mapChannelCatalogRowToRecord(row);
-      if (!mapped) continue;
-      if (!requireCurrentApproval) {
-        yield mapped;
-        continue;
-      }
-      // Legacy rows can use an inferred hash, while v3 only uses the approved bytes.
-      if (!row.contentHash || !SHA256_HEX_RE.test(row.contentHash)) continue;
-      const validated = validateRawSourceProviderPayload('channel_catalog', mapped);
-      if (validated.ok) yield validated.value as unknown as ProviderCompanyRecord;
+      if (!rowMatchesFilters(row, input, version)) continue;
+      const mapped = mapChannelCatalogRowToRecord(row, version);
+      if (mapped) yield mapped;
     }
     if (page.length < CHANNEL_ROW_PAGE_SIZE) return;
     after = page[page.length - 1]!.dedupeKey;
   }
 }
 
-/** Choose an eligible match per enabled channel per round, with all APPROVED before any PENDING. */
+/** Choose an eligible match per enabled channel per round, requiring current approval for every version. */
 export async function queryChannelCatalogRecords(
   prisma: PrismaClient,
   input: ChannelCatalogQueryInput,
-  requireCurrentApproval = false,
+  version: 3 | 4 = 4,
 ): Promise<ProviderCompanyRecord[]> {
   const records: ProviderCompanyRecord[] = [];
   const seen = new Set<string>();
-  const statuses = requireCurrentApproval ? ['APPROVED'] : REVIEWED_FIRST;
-  for (const reviewStatus of statuses) {
-    const reviewedRecordFilter = {
-      reviewStatus,
-      ...(requireCurrentApproval ? { contentHash: { equals: prisma.sourceChannelRecord.fields.reviewedContentHash } } : {}),
-    } satisfies Prisma.SourceChannelRecordWhereInput;
-    const channels = await prisma.sourceChannel.findMany({
-      where: {
-        status: 'ENABLED',
-        records: { some: {
-          ...reviewedRecordFilter,
-          ...(input.countries.length > 0 ? { country: { not: null } } : {}),
-        } },
-      },
-      select: { id: true },
-      orderBy: { id: 'asc' },
-    });
-    let active = channels.map(({ id }) => findChannelMatches(prisma, id, reviewedRecordFilter, input, requireCurrentApproval));
-    while (active.length > 0) {
-      const nextRound: typeof active = [];
-      for (let offset = 0; offset < active.length; offset += CHANNEL_QUERY_CONCURRENCY) {
-        const batch = active.slice(offset, offset + CHANNEL_QUERY_CONCURRENCY);
-        const results = await Promise.all(batch.map((source) => source.next()));
-        for (const [index, result] of results.entries()) {
-          if (result.done) continue;
-          nextRound.push(batch[index]!);
-          const row = result.value;
-          const key = row.domain ?? row.externalId;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          records.push(row);
-          if (records.length >= input.limit) return records;
-        }
+  const reviewedRecordFilter = currentApproval(prisma);
+  const channels = await prisma.sourceChannel.findMany({
+    where: {
+      status: 'ENABLED',
+      records: { some: {
+        ...reviewedRecordFilter,
+        ...(input.countries.length > 0 ? { country: { not: null } } : {}),
+      } },
+    },
+    select: { id: true },
+    orderBy: { id: 'asc' },
+  });
+  let active = channels.map(({ id }) => findChannelMatches(prisma, id, reviewedRecordFilter, input, version));
+  while (active.length > 0) {
+    const nextRound: typeof active = [];
+    for (let offset = 0; offset < active.length; offset += CHANNEL_QUERY_CONCURRENCY) {
+      const batch = active.slice(offset, offset + CHANNEL_QUERY_CONCURRENCY);
+      const results = await Promise.all(batch.map((source) => source.next()));
+      for (const [index, result] of results.entries()) {
+        if (result.done) continue;
+        nextRound.push(batch[index]!);
+        const row = result.value;
+        const key = row.domain ?? row.externalId;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        records.push(row);
+        if (records.length >= input.limit) return records;
       }
-      active = nextRound;
     }
+    active = nextRound;
   }
   return records;
 }

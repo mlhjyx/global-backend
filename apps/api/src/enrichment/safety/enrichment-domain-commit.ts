@@ -52,7 +52,7 @@ export interface EnrichmentContactApplyDecision {
 export interface LockedEnrichmentContactCommitState extends EnrichmentContactCommitAddress {
   readonly authorityId: string; readonly accountId: string; readonly generation: number; readonly businessRunId: string | null;
   readonly target: ContactTargetSnapshot;
-  readonly currentInput: Pick<FindEmailInput, "fullName" | "domain" | "companyName" | "linkedinUrl">;
+  readonly currentInput: Pick<FindEmailInput, "fullName" | "domain" | "companyName" | "linkedinUrl" | "verifiedAliasDomains">;
   readonly currentPoints: readonly EnrichmentPointBeforeSnapshot[];
   /** Typed email categories of the same locked rows; absent in ports that cannot prove them. */
   readonly qualityPoints?: readonly ContactQualityPoint[];
@@ -167,7 +167,10 @@ export class EnrichmentDomainCommitter {
     const finder = this.singleFinder(results);
     const candidate = parseContactEmailFindPayload(finder.result);
     if (candidate.status === "miss" && results.length !== 1) return this.hold();
-    if (candidate.email !== null && normalizeEnrichedEmail(candidate.email, state.currentInput.domain, { allowCorporateGroup: true }) !== candidate.email) return this.hold();
+    if (candidate.email !== null && normalizeEnrichedEmail(candidate.email, state.currentInput.domain, {
+      allowCorporateGroup: true,
+      verifiedAliasDomains: state.currentInput.verifiedAliasDomains,
+    }) !== candidate.email) return this.hold();
     if (!isValidLawfulBasis(state.lawfulBasis)) return this.hold();
     if (!(await this.deps.authorizeCurrent(tx, address, candidate.email ?? undefined))) {
       await this.deps.store.savePending(tx, address, "SUPPRESSED");

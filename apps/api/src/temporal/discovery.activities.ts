@@ -125,6 +125,7 @@ import {
 import { directorySourcePolicyCheck } from '../discovery/directory-source-policy';
 import { createDirectoryScanActivity } from '../discovery/directory-scan-activity';
 import { persistPreparedRawSourceRecord } from '../discovery/raw-source-writer';
+import { channelCatalogV4Proof } from '../discovery/channel-catalog-v4-proof';
 import {
   buildDiscoveryCompanyResultLineage,
   declaresDiscoveryCompanyLineage,
@@ -1618,6 +1619,11 @@ export function createDiscoveryActivities(deps: {
                 providerKey: key,
                 sourceClass: q.sourceClass,
                 row,
+                ...(key === 'channel_catalog' ? {
+                  channelCatalogProof: channelCatalogV4Proof(
+                    admission.claimId, queryKey, receiptIdentity.queryOrdinal, r.records[rowIndex],
+                  ),
+                } : {}),
                 costCents: 0,
               },
             );

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
+import type { ChannelCatalogV4Proof } from "./channel-catalog-v4-proof";
 import {
   buildSqlRejectedFallbackRow,
   type PreparedRawSourceRow,
@@ -44,6 +45,7 @@ function buildWriterCommand(args: {
   sourceClass: string;
   row: PreparedRawSourceRow;
   costCents?: number;
+  channelCatalogProof?: ChannelCatalogV4Proof;
 }) {
   return {
     schemaVersion: "raw-source-writer/v2",
@@ -65,6 +67,7 @@ function buildWriterCommand(args: {
     sourcePolicyId: sourcePolicyId(args.row.sourcePolicySnapshot),
     retentionDays: args.row.retentionDays,
     costCents: args.costCents ?? 0,
+    ...(args.channelCatalogProof ? { channelCatalogProof: args.channelCatalogProof } : {}),
   };
 }
 
@@ -148,6 +151,7 @@ export async function persistPreparedRawSourceRecord(
     sourceClass: string;
     row: PreparedRawSourceRow;
     costCents?: number;
+    channelCatalogProof?: ChannelCatalogV4Proof;
   },
 ): Promise<RawSourceWriterResult> {
   const command = buildWriterCommand(args);

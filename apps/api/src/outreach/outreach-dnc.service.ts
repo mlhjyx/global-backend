@@ -9,6 +9,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { phoneSuppressionPrefixes } from './phone-suppression-prefixes';
 import { createHash, createHmac } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import {
@@ -20,12 +21,14 @@ import { PrismaService } from '../prisma/prisma.service';
 import {
   ACTIVE_EMAIL_SIGNAL_KINDS,
   activeWorkspaceEmailReasons,
+  buildChannelSuppressionLookup,
   companyMatchesSuppression,
   EMAIL_SUPPRESSION_REVIEW_REASON,
   emailSuppressionNeedsReview,
   personalEmailSuppressionReasons,
   primaryExplicitEmailRestriction,
   canonicalizeSuppressionValue,
+  canonicalizeSuppressionValues,
   isWorkspaceSuppressionRevocable,
   WORKSPACE_CHANNEL_SUPPRESSION_TYPES,
   type GlobalHardBounceFact,
@@ -108,6 +111,73 @@ export interface WorkspaceChannelCheckInput {
   value: string;
 }
 
+interface NormalizedChannel extends WorkspaceChannelCheckInput {
+  rawInputs?: Set<string>;
+}
+
+function lookupPhone(
+  lookup: ReturnType<typeof buildChannelSuppressionLookup>,
+  type: 'phone' | 'whatsapp',
+  value: string,
+  rawInputs?: Iterable<string>,
+) {
+  let status = lookup(type, value);
+  for (const raw of rawInputs ?? []) {
+    if (status.suppressed) break;
+    if (raw !== value) status = lookup(type, raw);
+  }
+  return status;
+}
+
+/** Fetch only candidates. The shared lookup still decides whether a suffix is
+ * an extension or part of a valid, longer national number. */
+async function phoneSuppressionClauses(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  phones: readonly NormalizedChannel[],
+): Promise<Prisma.SuppressionRecordWhereInput[]> {
+  const prefixes = new Set<string>();
+  const exact = new Set<string>();
+  const patterns = new Set<string>();
+  for (const { value, rawInputs } of phones) {
+    const candidates = phoneSuppressionPrefixes(value);
+    for (const prefix of candidates.prefixes) {
+      prefixes.add(prefix);
+      patterns.add(prefix.slice(1) + '%');
+      // Explicit (0) can precede another legacy prefix, e.g. +52 (0)1 ...
+      const cc = candidates.cc;
+      if (cc) patterns.add(cc + '0' + prefix.slice(cc.length + 1) + '%');
+    }
+    for (const key of canonicalizeSuppressionValues('phone', rawInputs ?? [value])) exact.add(key);
+  }
+
+  // Under RLS, LIKE alone cannot drive an index scan. Use the leakproof
+  // text_pattern_ops bounds for each +digits prefix, then recheck LIKE.
+  // ':' sorts just after '9'. Carrier wildcards expand to their digit bounds.
+  // OFFSET 0 keeps each range probe correlated with its own prefix.
+  const candidates = await tx.$queryRaw<{ value: string }[]>`
+    SELECT hit.value
+    FROM unnest(${[...prefixes]}::text[]) AS probe(prefix)
+    CROSS JOIN LATERAL (
+      SELECT value FROM suppression_record
+      WHERE workspace_id = ${workspaceId}::uuid AND revoked_at IS NULL
+        AND type IN ('phone', 'whatsapp')
+        AND value ~>=~ replace(probe.prefix, '_', '0')
+        AND value ~<~ (replace(probe.prefix, '_', '9') || ':')
+        AND value LIKE (probe.prefix || '%')
+      OFFSET 0
+    ) AS hit
+    UNION ALL
+    SELECT value FROM suppression_record
+    WHERE workspace_id = ${workspaceId}::uuid AND revoked_at IS NULL
+      AND type IN ('phone', 'whatsapp') AND value !~ '^[+][0-9]+$'
+      AND regexp_replace(regexp_replace(normalize(value, NFKC), '^.*[?&]phone=', '', 'i'),
+        '[^0-9]', '', 'g') LIKE ANY (${[...patterns].flatMap(p => [p, '00' + p])}::text[])
+  `;
+  for (const row of candidates) exact.add(row.value);
+  return [{ type: { in: ['phone', 'whatsapp'] }, value: { in: [...exact] } }];
+}
+
 export interface WorkspaceChannelCheckResult {
   type: WorkspaceChannelSuppressionType;
   valueHash: string;
@@ -121,6 +191,11 @@ export interface WorkspaceChannelCheckResult {
   suppressedAt: string | null;
   revocable: boolean;
   scope: 'workspace' | 'global' | null;
+}
+
+export interface ChannelDecisions {
+  results: WorkspaceChannelCheckResult[];
+  legacyPhoneKeysChecked?: true;
 }
 
 export interface WorkspaceSuppressionView {
@@ -509,7 +584,6 @@ export class OutreachDncService {
   /** The internal messaging path only needs a stop bit. It must not
    * expose the suppression list, reasons, owners, or another workspace's data. */
   async isWhatsAppSuppressed(workspaceId: string, phoneE164: string): Promise<boolean> {
-    const phone = this.canonicalChannelValue('phone', phoneE164);
     const whatsapp = this.canonicalChannelValue('whatsapp', phoneE164);
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const workspace = await tx.workspace.findUnique({
@@ -518,14 +592,14 @@ export class OutreachDncService {
       if (!workspace) {
         throw new NotFoundException({ error: { code: 'WORKSPACE_NOT_FOUND', message: 'workspace not found' } });
       }
-      const match = await tx.suppressionRecord.findFirst({
-        where: {
-          workspaceId, revokedAt: null,
-          OR: [{ type: 'phone', value: phone }, { type: 'whatsapp', value: whatsapp }],
-        },
-        select: { id: true },
+      const OR = await phoneSuppressionClauses(tx, workspaceId, [
+        { type: 'whatsapp', value: whatsapp, rawInputs: new Set([phoneE164]) },
+      ]);
+      const rows = await tx.suppressionRecord.findMany({
+        where: { workspaceId, revokedAt: null, OR },
+        select: { type: true, value: true },
       });
-      return match !== null;
+      return lookupPhone(buildChannelSuppressionLookup(rows), 'whatsapp', whatsapp, [phoneE164]).suppressed;
     });
   }
 
@@ -535,6 +609,14 @@ export class OutreachDncService {
     channels: readonly WorkspaceChannelCheckInput[],
     includePreferenceTarget = false,
   ): Promise<WorkspaceChannelCheckResult[]> {
+    return (await this.checkChannelsWithCoverage(workspaceId, channels, includePreferenceTarget)).results;
+  }
+
+  async checkChannelsWithCoverage(
+    workspaceId: string,
+    channels: readonly WorkspaceChannelCheckInput[],
+    includePreferenceTarget = false,
+  ): Promise<ChannelDecisions> {
     if (!Array.isArray(channels)) {
       invalid('OUTREACH_DNC_INVALID_BATCH', 'channels must be an array');
     }
@@ -544,30 +626,30 @@ export class OutreachDncService {
         `at most ${OUTREACH_DNC_MAX_EMAILS} channels per check`,
       );
     }
-    const normalized: Array<{ type: WorkspaceChannelSuppressionType; value: string }> = [];
-    const seen = new Set<string>();
+    const byKey = new Map<string, NormalizedChannel>();
     for (const item of channels) {
       const value = this.canonicalChannelValue(item?.type, item?.value);
-      const key = `${item.type}\n${value}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      normalized.push({ type: item.type, value });
+      const key = item.type + '\n' + value;
+      const channel = byKey.get(key) ?? { type: item.type, value, rawInputs: new Set<string>() };
+      if (item.type !== 'email') channel.rawInputs?.add(item.value);
+      byKey.set(key, channel);
     }
-    if (normalized.length === 0) return [];
+    const normalized = [...byKey.values()];
+    if (normalized.length === 0) return { results: [] };
 
-    const { results } = await this.prisma.withWorkspace(workspaceId, tx =>
+    const { results, legacyPhoneKeysChecked } = await this.prisma.withWorkspace(workspaceId, tx =>
       this.readChannelDecisions(tx, workspaceId, normalized, undefined, includePreferenceTarget),
     { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
-    return results;
+    return legacyPhoneKeysChecked ? { results, legacyPhoneKeysChecked } : { results };
   }
 
   private async readChannelDecisions(
     tx: Prisma.TransactionClient,
     workspaceId: string,
-    channels: readonly WorkspaceChannelCheckInput[],
+    channels: readonly NormalizedChannel[],
     binding?: BoundRecipient,
     includePreferenceTarget = false,
-  ): Promise<{ results: WorkspaceChannelCheckResult[]; bindingVerified: boolean }> {
+  ): Promise<ChannelDecisions & { bindingVerified: boolean }> {
     const emails = channels.filter(channel => channel.type === 'email').map(channel => channel.value);
     const hashesByEmail = new Map(emails.map(email => [email, this.storageEmailHashCandidates(email)]));
 
@@ -580,10 +662,8 @@ export class OutreachDncService {
     const orClauses: Prisma.SuppressionRecordWhereInput[] = relatedEmails.size
       ? [{ type: 'email', value: { in: storedEmails } }, { type: 'domain' }, { type: 'company_name' }]
       : [];
-    for (const type of ['phone', 'whatsapp'] as const) {
-      const values = channels.filter(channel => channel.type === type).map(channel => channel.value);
-      if (values.length) orClauses.push({ type, value: { in: values } });
-    }
+    const phones = channels.filter(channel => channel.type !== 'email');
+    if (phones.length) orClauses.push(...await phoneSuppressionClauses(tx, workspaceId, phones));
 
     const [tenantRows, { sanctionsHeld, channelCompanies }, globalRows] = await Promise.all([
       tx.suppressionRecord.findMany({
@@ -606,6 +686,9 @@ export class OutreachDncService {
         select: { emailHash: true, reason: true, createdAt: true },
       }) : [],
     ]);
+    const phoneLookup = phones.length
+      ? buildChannelSuppressionLookup(tenantRows.filter(row => row.type === 'phone' || row.type === 'whatsapp'))
+      : undefined;
     const tenantByKey = new Map(tenantRows.map(row => [`${row.type}\n${row.value}`, row]));
     const emailRows = new Map<string, typeof tenantRows>();
     for (const row of tenantRows) {
@@ -620,12 +703,21 @@ export class OutreachDncService {
     const domainRules = tenantRows.filter(row => row.type === 'domain');
     const companyRules = tenantRows.filter(row => row.type === 'company_name');
 
-    const results = channels.map(({ type, value }): WorkspaceChannelCheckResult => {
+    const results = channels.map(({ type, value, rawInputs }): WorkspaceChannelCheckResult => {
       const valueHash = this.valueHash(value);
       const matches = type === 'email' ? emailRows.get(value) ?? [] : [];
       const exact = type === 'email'
         ? matches.length === 1 ? matches[0] : undefined
         : tenantByKey.get(`${type}\n${value}`);
+      // Aliases and peer channels block contact but cannot prove or revoke an exact parent.
+      const status = type !== 'email' && phoneLookup ? lookupPhone(phoneLookup, type, value, rawInputs) : undefined;
+      if (status && !exact) {
+        return {
+          type, valueHash, ...status, revocable: false,
+          reasons: status.suppressed ? [`tenant:${status.reason}`] : [],
+          exactWorkspaceReasons: [], hasUnprovenWorkspaceParent: false,
+        };
+      }
       const exactRows = type === 'email' ? matches : exact ? [exact] : [];
       const exactReasons = new Set<string>();
       const preferenceTargets: string[] = [];
@@ -712,7 +804,7 @@ export class OutreachDncService {
         scope: tenantReason !== null ? 'workspace' : global ? 'global' : null,
       };
     });
-    return { results, bindingVerified };
+    return { results, bindingVerified, ...(phoneLookup ? { legacyPhoneKeysChecked: true as const } : {}) };
   }
 
   private async resolveEmailOwners(

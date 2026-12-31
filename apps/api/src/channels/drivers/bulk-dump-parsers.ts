@@ -1,4 +1,5 @@
 import { PassThrough, pipeline, Readable, Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { createGunzip, createInflateRaw } from 'node:zlib';
 import type { BulkDumpCompression } from '@global/contracts';
 import { decodeHtmlEntities } from '../html-select';
@@ -125,6 +126,17 @@ export async function openDecompressedStream(
   return extractZipEntryStream(archive, target, maxBytes);
 }
 
+// Decode once per stream. The final bytes must pass through the same parser and size checks.
+async function* decodeChunks(input: Readable, encoding: 'utf-8' | 'latin1'): AsyncGenerator<string> {
+  const decoder = new StringDecoder(encoding);
+  for await (const chunk of input) {
+    const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    if (text) yield text;
+  }
+  const tail = decoder.end();
+  if (tail) yield tail;
+}
+
 interface CsvScanState {
   inQuotes: boolean;
   pendingQuote: boolean;
@@ -205,8 +217,7 @@ export async function* streamDelimitedRecords(
     header: null,
     rowNumber: 0,
   };
-  for await (const rawChunk of input) {
-    const text = Buffer.isBuffer(rawChunk) ? rawChunk.toString(encoding) : String(rawChunk);
+  for await (const text of decodeChunks(input, encoding)) {
     const emitted: ParsedBulkRecord[] = [];
     for (let i = 0; i < text.length; i += 1) {
       feedCsvChar(text[i]!, delimiter, state, emitted);
@@ -290,8 +301,8 @@ export async function* streamJsonlRecords(
   let rowNumber = 0;
   let jsonFallbackMode = false;
 
-  for await (const rawChunk of input) {
-    buffer += Buffer.isBuffer(rawChunk) ? rawChunk.toString(encoding) : String(rawChunk);
+  for await (const text of decodeChunks(input, encoding)) {
+    buffer += text;
     if (buffer.length > MAX_LINE_CHARS && !buffer.includes('\n')) {
       throw new Error('BULK_DUMP_JSONL_LINE_TOO_LARGE');
     }
@@ -357,8 +368,8 @@ export async function* streamXmlTagRecords(
   let buffer = '';
   let rowNumber = 0;
 
-  for await (const rawChunk of input) {
-    buffer += Buffer.isBuffer(rawChunk) ? rawChunk.toString(encoding) : String(rawChunk);
+  for await (const text of decodeChunks(input, encoding)) {
+    buffer += text;
     while (true) {
       const openMatch = openPattern.exec(buffer);
       if (!openMatch) {

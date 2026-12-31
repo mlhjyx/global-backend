@@ -1,3 +1,4 @@
+import { hasProductTerm } from "../../../discovery/product-intent";
 import type { IndustryRule, PackManifest } from "../pack-manifest";
 
 /**
@@ -172,7 +173,10 @@ export const BUILTIN_INDUSTRY_PACKS: readonly BuiltinIndustryPackEntry[] = Objec
     slug: "solar_pv",
     packKey: "industry.solar_pv",
     parentSlug: "clean_energy",
-    matchKeywords: ["solar", "pv", "photovoltaic", "photovoltaik", "fotovoltaico", "solaire", "光伏", "太阳能", "组件"],
+    matchKeywords: [
+      "solar", "pv", "photovoltaic", "photovoltaik", "photovoltaikanlage", "photovoltaikanlagen",
+      "fotovoltaico", "solaire", "光伏", "太阳能", "光伏组件", "太阳能组件",
+    ],
     manifest: makeIndustryManifest({
       slug: "solar_pv",
       title: "光伏与光储分销/EPC 行业包",
@@ -308,7 +312,7 @@ export const BUILTIN_INDUSTRY_PACKS: readonly BuiltinIndustryPackEntry[] = Objec
     parentSlug: "industrial_manufacturing",
     matchKeywords: [
       "packaging", "packing", "carton", "corrugated", "bottling", "filling", "labeling",
-      "flexible packaging", "pouch", "包装", "灌装", "贴标", "纸箱", "软包",
+      "flexible packaging", "packaging machinery", "pouch", "包装", "包装机械", "灌装", "贴标", "纸箱",
     ],
     manifest: makeIndustryManifest({
       slug: "packaging_equipment",
@@ -358,7 +362,7 @@ export const BUILTIN_INDUSTRY_PACKS: readonly BuiltinIndustryPackEntry[] = Objec
     parentSlug: "general_b2b",
     matchKeywords: [
       "medical", "medtech", "diagnostic", "ivd", "surgical", "dental", "hospital",
-      "clinical", "healthcare", "医疗", "器械", "诊断", "齿科", "耗材",
+      "clinical", "healthcare", "医疗", "医用", "手术", "体外诊断", "医学诊断", "齿科", "牙科",
     ],
     manifest: makeIndustryManifest({
       slug: "medical_devices",
@@ -421,13 +425,15 @@ export function matchBuiltinIndustryPack(rawIndustry: string | null | undefined)
   const direct = BY_SLUG.get(normalized.replace(/[\s-]+/gu, "_"));
   if (direct) return direct;
 
+  // 拉丁词按完整词匹配（PV 不命中 PVC），汉字与缩写相邻时保留边界（PV组件）。
+  const searchable = normalized.replace(/(\p{Script=Han}+)/gu, " $1 ");
   // 优先匹配更具体的子行业包（跳过根父包 general_b2b，避免把冷门细分行业误判为已收录）。
   let best: { entry: BuiltinIndustryPackEntry; score: number } | null = null;
   for (const entry of BUILTIN_INDUSTRY_PACKS) {
     if (entry.slug === "general_b2b" || entry.slug === "industrial_manufacturing") continue;
     let score = 0;
     for (const kw of entry.matchKeywords) {
-      if (normalized.includes(kw.toLowerCase())) {
+      if (hasProductTerm(searchable, [kw])) {
         score += kw.length >= 5 ? 3 : 2;
       }
     }

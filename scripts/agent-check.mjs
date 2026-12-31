@@ -134,6 +134,11 @@ function runChecks({ changed, base, head }) {
           '--experimental-strip-types', '--test', 'scripts/regression/discovery-stop.test.mjs',
         ]));
         add('api-lint', run('pnpm', ['--fail-if-no-match', '--filter', '@global/api', 'lint'], { timeoutMs: 180_000 }));
+        add('step1e-domain-stream-industry', run(process.execPath, ['--test', 'scripts/regression/step1e-domain-stream-industry.test.mjs']));
+        add('step1e-retry-phone-sam', run(process.execPath, ['--test', 'scripts/regression/step1e-retry-phone-sam.test.mjs']));
+        add('channel-catalog-v4-pg', run(process.execPath, [
+          '--test', 'scripts/regression/channel-catalog-v4-pg.test.mjs',
+        ], { timeoutMs: 360_000, env: { DATABASE_URL: undefined } }));
         add('health-and-sweep-scheduling', run(process.execPath, ['--test', 'scripts/regression/health-and-sweep-scheduling.test.mjs']));
         add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
         add('document-limits-bytes', run(process.execPath, ['--test', 'scripts/regression/document-limits-bytes.test.mjs']));

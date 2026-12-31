@@ -3,7 +3,7 @@ import { CUSTOMER_COMMAND_VERSION } from '../../temporal/customer-command';
  * channel_catalog 发现适配器（Batch 1.4-B；local_query 零出网血缘变体）：
  *
  * 与 `RegistryFrameDiscoveryProvider` 同构：零出网、零成本，从平台表 `source_channel_record`
- * 读取启用渠道（ENABLED）的 APPROVED/PENDING 企业记录，按国家与行业/关键词
+ * 读取启用渠道（ENABLED）的 APPROVED 企业记录，按国家与行业/关键词
  * 确定性过滤并构造 `channel_catalog.query` 确定性回执。
  *
  * 双重开关：
@@ -69,7 +69,7 @@ export class ChannelCatalogDiscoveryProvider implements CompanyDiscoveryAdapter 
       limit: query.limit,
     });
     const v3 = currentDiscoveryV3OperationScope(ctx);
-    const records = await queryChannelCatalogRecords(prisma, input, Boolean(v3));
+    const records = await queryChannelCatalogRecords(prisma, input, v3 ? 3 : CUSTOMER_COMMAND_VERSION);
     const emptyOutcome: DiscoveryOutcome | undefined =
       records.length === 0
         ? { errorClass: 'EMPTY_RESULT', reasonCode: 'NO_ROWS' }

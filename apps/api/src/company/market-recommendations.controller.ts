@@ -67,6 +67,10 @@ export class MarketRecommendationsController {
           referencePeriod: {
             type: 'string', pattern: '^[0-9]{6}$', example: '202608', description: '进口额参考月份（YYYYMM），同比使用上年同月',
           },
+          coveredHsCodes: { type: 'array', items: { type: 'string' }, description: '有两期可比数据并参与排名的 HS 码' },
+          missingHsCodes: { type: 'array', items: { type: 'string' }, description: '缺少两期可比数据的 HS 码' },
+          partialCoverage: { type: 'boolean', description: '仅部分所选 HS 码有两期可比数据时为 true，此时申报者数量、排名和份额均仅按 coveredHsCodes 计算' },
+          comparabilityNote: { type: 'string', description: '部分覆盖时说明排名及份额的适用范围' },
           coverage: { type: 'integer', minimum: 0, description: '两期均完整覆盖所选 HS 码的申报者数量，包含未显示在推荐列表中的申报者' },
           shareBasis: { type: 'string', enum: ['comparable_reporters'], description: '同一批完整可比申报者的当期进口额之和' },
         },

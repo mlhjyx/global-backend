@@ -164,6 +164,9 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
   if (avatarTests.has(path) ||
       path === 'scripts/regression/candidate-check.test.mjs' ||
       path === 'scripts/regression/candidate-api-e2e.test.mjs' ||
+      path === 'scripts/regression/step1e-domain-stream-industry.test.mjs' ||
+      path === 'scripts/regression/step1e-retry-phone-sam.test.mjs' ||
+      path === 'scripts/regression/channel-catalog-v4-pg.test.mjs' ||
       path === 'scripts/regression/health-and-sweep-scheduling.test.mjs' ||
       path === 'scripts/regression/discovery-stop.test.mjs' || path === 'scripts/regression/document-signing.test.mjs' ||
       path === 'scripts/regression/document-limits-bytes.test.mjs' ||

@@ -1,6 +1,9 @@
 import { parse } from 'csv-parse';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
+import { normalizeIsoCountryCode } from '../common/iso3166-alpha3';
+import { DIRECTORY_ADDRESS_HELPERS } from '../discovery/directory-card-address';
+import { LEGAL_SUFFIX_MAP } from '../patents/patent-legal-forms-elf';
 import { isNonCommercialBuyerName } from '../discovery/tender-buyer-filter';
 
 /**
@@ -71,8 +74,10 @@ export interface SamAwardNotice {
   awardAmount?: number; // Award$（数值，美元）
   awardeeName: string; // 清洗后的私营中标商名（已过滤政府/高校/军方/占位名与地址残渣）
   awardeeUei?: string; // Awardee UEI（12 位 SAM UEI）
-  /** 中标商归属国（与履约地 `popCountry` 分离，默认推断自 Awardee 文本或 US，绝不把海外履约地当公司注册国）。 */
-  awardeeCountry?: string;
+  /** SAM.gov 发布国，与中标商注册国和履约地分别记录。 */
+  publishingCountry: 'US';
+  /** 注册国缺乏可靠证据时为 UNKNOWN，不能用作 ISO2。 */
+  awardeeCountry: string;
   description?: string;
   /** 履约地国别（Place of Performance，不等于中标商注册国）。 */
   popCountry?: string;
@@ -173,42 +178,46 @@ const RESIDUAL_ZIP_OR_ADDRESS_RE = new RegExp(
   'iu',
 );
 
-const AWARDEE_TRAILING_COUNTRY_RE = /\b(US|USA|CA|CAN|GB|UK|DE|DEU|FR|FRA|JP|JPN|KR|KOR|AU|AUS|IL|ISR|IT|ITA|ES|ESP|NL|NLD|BE|BEL|CH|CHE|SE|SWE|NO|NOR|DK|DNK|PL|POL)\s*$/iu;
-const COUNTRY_TOKEN_TO_ALPHA2: Readonly<Record<string, string>> = Object.freeze({
-  US: 'US', USA: 'US',
-  CA: 'CA', CAN: 'CA',
-  GB: 'GB', UK: 'GB',
-  DE: 'DE', DEU: 'DE',
-  FR: 'FR', FRA: 'FR',
-  JP: 'JP', JPN: 'JP',
-  KR: 'KR', KOR: 'KR',
-  AU: 'AU', AUS: 'AU',
-  IL: 'IL', ISR: 'IL',
-  IT: 'IT', ITA: 'IT',
-  ES: 'ES', ESP: 'ES',
-  NL: 'NL', NLD: 'NL',
-  BE: 'BE', BEL: 'BE',
-  CH: 'CH', CHE: 'CH',
-  SE: 'SE', SWE: 'SE',
-  NO: 'NO', NOR: 'NO',
-  DK: 'DK', DNK: 'DK',
-  PL: 'PL', POL: 'PL',
-});
+// Reuse the SAM street vocabulary. Additional abbreviated street types and
+// compass points overlap real country codes and cannot identify a country here.
+const AMBIGUOUS_ADDRESS_END = new RegExp(
+  '^(?:' + STREET_SUFFIX_TOKEN + '|PK|CR|TR|SR|BL|CV|SE|NE|NW|SW)$', 'u',
+);
+const STREET_OR_BOX_START = /^(?:\d+[A-Z]?(?:[-/]\d+)?\s|P\.?\s*O\.?\s+BOX\b)/iu;
+const DEPARTMENT_END = /^(?:IT|AI|HR)$/u;
+const UNIT_DESIGNATOR = /(?:^|,)\s*(?:SUITE|STE|BLDG|BUILDING|APT|UNIT|FLOOR|FL|RM|ROOM|DEPT|OFFICE|OFC)\.?\s*$/iu;
 
-/**
- * 从 SAM Awardee 原文末尾解析国别；未显式出现已知国别码时回退 `'US'`（绝不误用海外履约地 `PopCountry`）。
- */
+/** Country evidence comes from the awardee only, never the contracting office or PopCountry. */
 export function resolveSamAwardeeCountry(rawAwardee: string | undefined | null): string {
-  const flat = decodeBasicHtmlEntities(rawAwardee ?? '')
-    .replace(/<br\s*\/?>|\r?\n/giu, ' ')
-    .replace(/<[^>]+>/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
-  const match = flat.match(AWARDEE_TRAILING_COUNTRY_RE);
-  if (match?.[1]) {
-    return COUNTRY_TOKEN_TO_ALPHA2[match[1].toUpperCase()] ?? 'US';
+  const lines = decodeBasicHtmlEntities(rawAwardee ?? '')
+    .split(/<br\s*\/?>|\r?\n|\\n/iu)
+    .map(line => line.replace(/<[^>]+>/gu, ' ').replace(/\s+/gu, ' ').trim())
+    .filter(Boolean);
+  const tail = lines.at(-1) ?? '';
+  const stateZip = /(?:^|[\s,])([A-Z]{2})\s+\d{5}(?:-\d{4})?$/iu.exec(tail);
+  if (stateZip && DIRECTORY_ADDRESS_HELPERS.US_STATES.has(stateZip[1]!.toUpperCase())) return 'US';
+
+  const token = /(?:^|[\s,])([A-Z]{2,3})$/u.exec(tail)?.[1];
+  if (!token) return 'UNKNOWN';
+  const address = tail.slice(0, -token.length).trim();
+  if (lines.length === 1) {
+    // A bare business word can itself be ISO3 (IND, COM, CAN...). Require a
+    // field boundary, postal evidence or a completed name such as "Ltd GBR".
+    const preceding = address.split(/\s+/u).at(-1)?.replace(/\.$/u, '').toLowerCase();
+    const separated = !address || address.includes(',') || /\b\d{4,6}$/u.test(address) ||
+      (preceding && LEGAL_SUFFIX_MAP.has(preceding));
+    if (token.length !== 3 || !separated) return 'UNKNOWN';
   }
-  return 'US';
+  if (address) {
+    if (UNIT_DESIGNATOR.test(address)) return 'UNKNOWN';
+    if (token === 'USA') return 'US';
+    if (DIRECTORY_ADDRESS_HELPERS.AMBIGUOUS_STATE_ABBR_SET.has(token) || AMBIGUOUS_ADDRESS_END.test(token) ||
+        LEGAL_SUFFIX_MAP.has(token.toLowerCase()) || DEPARTMENT_END.test(token)) return 'UNKNOWN';
+    if (STREET_OR_BOX_START.test(address) && !/,\s*\p{L}|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?$/u.test(address)) {
+      return 'UNKNOWN';
+    }
+  }
+  return normalizeIsoCountryCode(token) ?? 'UNKNOWN';
 }
 
 /**
@@ -329,7 +338,7 @@ export function mapSamRow(row: Record<string, string>): SamSourcesSought {
     ...(classificationCode ? { classificationCode } : {}),
     ...(setAside ? { setAside } : {}),
     ...(description ? { description } : {}),
-    popCountry: g('PopCountry') || undefined,
+    popCountry: normalizeIsoCountryCode(g('PopCountry')),
     link: g('Link') || undefined,
     ...(contacts.length ? { contacts } : {}),
   };
@@ -344,7 +353,9 @@ export function mapSamAwardRow(row: Record<string, string>): SamAwardNotice {
   const awardAmount = parseSamAwardAmount(firstCsvValue(row, ['Award$', 'AwardAmount']));
   const rawAwardee = firstCsvValue(row, ['Awardee', 'AwardeeName']);
   const awardeeName = cleanSamAwardeeName(rawAwardee);
-  const awardeeCountry = awardeeName ? resolveSamAwardeeCountry(rawAwardee) : undefined;
+  const awardeeCountry = normalizeIsoCountryCode(firstCsvValue(row, [
+    'AwardeeCountryCode', 'AwardeeCountry', 'Awardee Country Code', 'Awardee Country',
+  ])) ?? resolveSamAwardeeCountry(rawAwardee);
   const awardeeUei =
     firstCsvValue(row, ['AwardeeUEI', 'Awardee UEI', 'AwardeeUei', 'AwardeeUEISAM']) || undefined;
   const awardDateIso = samDateToIso(row['AwardDate']);
@@ -365,9 +376,10 @@ export function mapSamAwardRow(row: Record<string, string>): SamAwardNotice {
     ...(awardAmount !== undefined ? { awardAmount } : {}),
     awardeeName,
     ...(awardeeUei ? { awardeeUei } : {}),
-    ...(awardeeCountry ? { awardeeCountry } : {}),
+    publishingCountry: 'US',
+    awardeeCountry,
     ...(description ? { description } : {}),
-    popCountry: g('PopCountry') || undefined,
+    popCountry: normalizeIsoCountryCode(g('PopCountry')),
     link: g('Link') || undefined,
     ...(contacts.length ? { contacts } : {}),
   };
