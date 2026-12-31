@@ -112,8 +112,8 @@ for (const path of paths) {
     ]);
     if (!LEGACY_WORLD_COUNTRIES_IMPORTERS.has(path)) {
       const src = readFileSync(resolve(root, path), 'utf8');
-      if (/(?:from\s+['"]world-countries['"]|require\(\s*['"]world-countries['"]\s*\)|import\(\s*['"]world-countries['"]\s*\))/.test(src)) {
-        fail(path, 'new import of world-countries (ODbL-1.0) is forbidden; only 6 grandfathered apps/api files are waived until Step-1 replacement');
+      if (/(?:from\s+['"]world-countries(?:\/[^'"]*)?['"]|require\(\s*['"]world-countries(?:\/[^'"]*)?['"]\s*\)|import\(\s*['"]world-countries(?:\/[^'"]*)?['"]\s*\))/.test(src)) {
+        fail(path, 'new import of world-countries (or subpath, ODbL-1.0) is forbidden; only 6 grandfathered apps/api files are waived until Step-1 replacement');
       }
     }
   }
@@ -185,7 +185,8 @@ const PNPM_LICENSE_WAIVERS = {
   'world-countries@5.1.0': { license: 'ODbL-1.0', scope: '6 grandfathered apps/api files; sunset=Step-1 replacement' },
   '@img/sharp-libvips-linux-x64@1.3.4': { license: 'LGPL-3.0-or-later', scope: 'sharp optional dynamic native libvips' },
 };
-for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS)) {
-  fail('pnpm-lock.yaml', `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
+const workspacePkgJsons = [...paths].filter(p => /(?:^|\/)package\.json$/.test(p));
+for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS, workspacePkgJsons)) {
+  fail(v.reason ? v.path : 'pnpm-lock.yaml', v.reason || `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
 }
 console.log('Verified relative links:', links);
