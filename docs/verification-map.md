@@ -1,0 +1,13 @@
+# Backend 模块验证地图
+
+按改动范围直接查对应入口、确定性检查、隔离验收与常见误判点，无需每次通读整套手册。
+
+| 改动范围 | 仓库确定性检查 | 隔离业务验收入口 | 常见误判 / 必测反例 |
+|---|---|---|---|
+| 纯文档 / 非治理说明 | `node scripts/check-repository.mjs <BASE_SHA>` | 核对相对链接与内容准确 | 改动 `AGENTS.md` / `docs/governance/**` / `hooks.json` 在 CI 中均按 `runtime` 处理 |
+| 脚本 / Hook / CI 配置 | `node scripts/agent-check.mjs --mode fast --json` + `node --test scripts/regression/candidate-check.test.mjs` | 实测干净工作树（零回执写入）与语法错误反例 | Stop `fast` 仅查 `git diff --check` 与 `.js/.mjs/.cjs` 语法，**不查 TypeScript/Prisma** |
+| 模型任务 / Prompt / 路由 | `node scripts/check-model-task-registry.mjs` | 固定样本核对真实作答、回退与台账一致 | 禁止用开发模型替代 `global-new-api` 产品链路 |
+| 引擎 API / 合同（`packages/contracts`） | `node scripts/check-engine-contracts.mjs` + `node scripts/agent-check.mjs --mode candidate --base <BASE_SHA>` | `node scripts/regression/candidate-api-e2e.test.mjs` 或跨仓 `candidate-pair.mjs` | 下线接口须先确认 SaaS 消费方已移除并上线 |
+| 获客 / 联系人头像 / 停权保护 | `node scripts/agent-check.mjs --mode full --json --base <BASE_SHA>`（含 `discovery-stop`、`contact-avatar`、`employee-discovery-protection`、`employee-confirmation-evidence`） | 隔离数据库 + Temporal + 可计数替身验证停止/在途入账/跨空间拒读 | 禁止在多来源查询中以单一来源失败抹掉其他来源证据；修改共享热点 `apps/api/src/temporal/discovery.streaming.activities.ts` 须唯一写入人 |
+| 数据库迁移 / Prisma Schema | `pnpm --filter @global/db generate` + 临时 PostgreSQL 真迁移 | 新旧双版本兼容与行级隔离（RLS）复核 | 严禁对真实库无授权迁移 |
+| 依赖新增 / 数据表替换 | `node scripts/check-repository.mjs <BASE_SHA>` + 核查 `node_modules/<pkg>/package.json` 许可证字段 | 实测替换前后边界输入（如 `.com.my`、多字节 UTF-8、分机号、非英文回信） | 警惕 `ODbL`/`GPL`/`LGPL`/`CC BY-SA`/`CC BY-NC` 传染，禁止手搓复写已装库（`tldts`/`libphonenumber-js`/`csv-parse`/`LinkeDOM`） |
