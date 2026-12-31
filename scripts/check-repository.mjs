@@ -1,5 +1,6 @@
 import ts from 'typescript';
 import { avatarLifecycle, avatarOffline } from './regression/contact-avatar.mjs';
+import { hasPackageImport, scanPnpmLicenses } from './spdx-license-check.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -93,6 +94,43 @@ for (const path of paths) {
   if (/\.(?:ts|mjs|yaml|yml|json|md|sh|example)$/.test(path) && existsSync(resolve(root, path))) {
     checkRuntimeWrites(path, readFileSync(resolve(root, path), 'utf8'));
   }
+  if (/^(?:\.codex\/hooks\.json|\.agents\/hooks\.json|scripts\/agent-(?:stop-hook|check)\.mjs|scripts\/candidate-check\.mjs)$/.test(path) &&
+      existsSync(resolve(root, path))) {
+    const content = readFileSync(resolve(root, path), 'utf8');
+    if (/(?:\/home\/[A-Za-z0-9._-]+\/|\/Users\/[A-Za-z0-9._-]+\/|\/root\/|\$HOME\/\.fnm\/node-versions\/)/.test(content)) {
+      fail(path, 'hook or check script must not hardcode a personal home directory or pinned $HOME/.fnm runtime path');
+    }
+  }
+  if (/\.(?:[cm]?[jt]s|tsx|jsx)$/.test(path) && existsSync(resolve(root, path))) {
+    const LEGACY_WORLD_COUNTRIES_IMPORTERS = new Set([
+      'apps/api/scripts/seed-taxonomy.mjs',
+      'apps/api/src/adapters/companies-house.ts',
+      'apps/api/src/company/website-subject-grounding.ts',
+      'apps/api/src/common/person-name-evidence.ts',
+      'apps/api/src/sanctions/sanctions-refresh.service.ts',
+      'apps/api/src/discovery/enrichment-identity.ts',
+    ]);
+    if (!LEGACY_WORLD_COUNTRIES_IMPORTERS.has(path)) {
+      const src = readFileSync(resolve(root, path), 'utf8');
+      if (hasPackageImport(ts, src, path, 'world-countries')) {
+        fail(path, 'new import of world-countries (or subpath, ODbL-1.0) is forbidden; only 6 grandfathered apps/api files are waived until Step-1 replacement');
+      }
+    }
+  }
+  if (/(?:^|\/)package\.json$/.test(path) && existsSync(resolve(root, path))) {
+    try {
+      const pkg = JSON.parse(readFileSync(resolve(root, path), 'utf8'));
+      const allDeps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}), ...(pkg.optionalDependencies ?? {}) };
+      for (const banned of ['country-state-city', 'date-holidays', 'pdf-parse']) {
+        if (banned in allDeps) {
+          fail(path, `disallowed copyleft/share-alike/unmaintained dependency: ${banned}`);
+        }
+      }
+      if ('world-countries' in allDeps && path !== 'apps/api/package.json') {
+        fail(path, 'world-countries (ODbL-1.0) must not be added to new packages; use Intl.DisplayNames + i18n-iso-countries (MIT)');
+      }
+    } catch { /* ignore malformed non-json */ }
+  }
   if (/^\.github\/workflows\/.*\.ya?ml$/.test(path)) {
     const yaml = readFileSync(resolve(root, path), 'utf8');
     for (const [, ref] of yaml.matchAll(/^\s*(?:-\s*)?uses:\s*['"]?([^'"\s#]+)/gm)) {
@@ -139,5 +177,16 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       /(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
   }
+}
+// Layer-1 npm/pnpm SPDX metadata scan (direct + installed transitive packages;
+// checks both singular `license` and plural `licenses` array).
+// Layers 2-3 (embedded datasets & model weights) remain governed by review rule & Step 1-2 follow-up.
+const PNPM_LICENSE_WAIVERS = {
+  'world-countries@5.1.0': { license: 'ODbL-1.0', scope: '6 grandfathered apps/api files; sunset=Step-1 replacement' },
+  '@img/sharp-libvips-linux-x64@1.3.4': { license: 'LGPL-3.0-or-later', scope: 'sharp optional dynamic native libvips' },
+};
+const workspacePkgJsons = [...paths].filter(p => /(?:^|\/)package\.json$/.test(p));
+for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS, workspacePkgJsons)) {
+  fail(v.reason ? v.path : 'pnpm-lock.yaml', v.reason || `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
 }
 console.log('Verified relative links:', links);
