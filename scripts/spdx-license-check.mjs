@@ -154,7 +154,36 @@ export function scanPnpmLicenses(root, waivers = {}, workspacePackageJsons = [])
 export function hasPackageImport(ts, src, filePath, pkgName) {
   if (!src || !src.includes(pkgName)) return false;
   const matches = s => typeof s === 'string' && (s === pkgName || s.startsWith(pkgName + '/'));
+  const unwrap = node => {
+    let cur = node;
+    while (cur) {
+      if (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) ||
+          ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur) ||
+          ts.isTypeAssertionExpression(cur)) {
+        cur = cur.expression;
+        continue;
+      }
+      break;
+    }
+    return cur;
+  };
+  const isCreateRequireExpr = expr => {
+    const u = unwrap(expr);
+    return ts.isCallExpression(u) && (
+      (ts.isIdentifier(u.expression) && u.expression.text === 'createRequire') ||
+      (ts.isPropertyAccessExpression(u.expression) && u.expression.name.text === 'createRequire')
+    );
+  };
   const ast = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true);
+  const requireAliases = new Set(['require']);
+  const collectAliases = node => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && isCreateRequireExpr(node.initializer)) {
+      requireAliases.add(node.name.text);
+    }
+    ts.forEachChild(node, collectAliases);
+  };
+  collectAliases(ast);
+
   let found = false;
   const visit = node => {
     if (found) return;
@@ -176,21 +205,19 @@ export function hasPackageImport(ts, src, filePath, pkgName) {
       found = true;
       return;
     }
-    if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteralLike(node.arguments[0]) &&
-        matches(node.arguments[0].text)) {
-      const expr = node.expression;
-      const isDynImport = expr.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequire = ts.isIdentifier(expr) && expr.text === 'require';
-      const isRequireResolve = ts.isPropertyAccessExpression(expr) &&
-        ts.isIdentifier(expr.expression) && expr.expression.text === 'require' &&
-        expr.name.text === 'resolve';
-      const isCreateRequireCall = ts.isCallExpression(expr) && (
-        (ts.isIdentifier(expr.expression) && expr.expression.text === 'createRequire') ||
-        (ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'createRequire')
-      );
-      if (isDynImport || isRequire || isRequireResolve || isCreateRequireCall) {
-        found = true;
-        return;
+    if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const arg0 = unwrap(node.arguments[0]);
+      if (arg0 && ts.isStringLiteralLike(arg0) && matches(arg0.text)) {
+        const expr = unwrap(node.expression);
+        const isDynImport = expr.kind === ts.SyntaxKind.ImportKeyword;
+        const isRequire = ts.isIdentifier(expr) && requireAliases.has(expr.text);
+        const isRequireResolve = ts.isPropertyAccessExpression(expr) &&
+          ts.isIdentifier(expr.expression) && requireAliases.has(expr.expression.text) &&
+          expr.name.text === 'resolve';
+        if (isDynImport || isRequire || isRequireResolve || isCreateRequireExpr(expr)) {
+          found = true;
+          return;
+        }
       }
     }
     ts.forEachChild(node, visit);

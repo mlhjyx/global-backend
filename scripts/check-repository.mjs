@@ -1,5 +1,6 @@
 import ts from 'typescript';
 import { avatarLifecycle, avatarOffline } from './regression/contact-avatar.mjs';
+import { findOrphanRegressionTests } from './ci-regression-guard.mjs';
 import { hasPackageImport, scanPnpmLicenses } from './spdx-license-check.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -188,5 +189,14 @@ const PNPM_LICENSE_WAIVERS = {
 const workspacePkgJsons = [...paths].filter(p => /(?:^|\/)package\.json$/.test(p));
 for (const v of scanPnpmLicenses(root, PNPM_LICENSE_WAIVERS, workspacePkgJsons)) {
   fail(v.reason ? v.path : 'pnpm-lock.yaml', v.reason || `disallowed SPDX license in installed dependency ${v.id}: ${v.license}`);
+}
+// Orphan regression test guard: every scripts/regression/*.test.mjs must be executed by CI
+// unless explicitly documented as a local-only candidate journey.
+const LOCAL_ONLY_REGRESSION_TESTS = new Set(['scripts/regression/candidate-api-e2e.test.mjs']);
+const ciWorkflowPath = resolve(root, '.github/workflows/ci.yml');
+if (existsSync(ciWorkflowPath)) {
+  for (const orphan of findOrphanRegressionTests(paths, readFileSync(ciWorkflowPath, 'utf8'), LOCAL_ONLY_REGRESSION_TESTS)) {
+    fail(orphan, 'orphan regression test is not executed in .github/workflows/ci.yml');
+  }
 }
 console.log('Verified relative links:', links);
