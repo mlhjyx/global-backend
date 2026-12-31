@@ -506,6 +506,10 @@ export class OutreachDncController {
     type: 'object',
     required: ['results'],
     properties: {
+      legacyPhoneKeysChecked: {
+        type: 'boolean',
+        description: '仅在本次检查已覆盖当前空间有效的电话和 WhatsApp 历史号码键时返回 true。',
+      },
       results: {
         type: 'array',
         items: {
@@ -547,10 +551,10 @@ export class OutreachDncController {
       throw new ForbiddenException('DNC read scope mismatch');
     }
     const manage = ctx.scopes?.includes('compliance:manage') === true;
-    const results = await this.dnc.checkChannels(ctx.workspaceId, dto.channels, manage);
-    if (manage) return envelope({ results });
+    const decisions = await this.dnc.checkChannelsWithCoverage(ctx.workspaceId, dto.channels, manage);
+    if (manage) return envelope(decisions);
     // Keep exact-address evidence within the compliance scope.
-    return envelope({ results: results.map(({ type, valueHash, suppressed, reasons, reason }) => ({
+    return envelope({ ...decisions, results: decisions.results.map(({ type, valueHash, suppressed, reasons, reason }) => ({
       type, valueHash, suppressed, reasons, reason, actorId: null, suppressedAt: null, revocable: false, scope: null,
     })) });
   }

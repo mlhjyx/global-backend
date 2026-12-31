@@ -38,10 +38,17 @@ export interface MarketRecommendationItem {
   readonly alreadySelected: boolean;
 }
 
+interface HsCoverage {
+  readonly coveredHsCodes: readonly string[];
+  readonly missingHsCodes: readonly string[];
+  readonly partialCoverage: boolean;
+  readonly comparabilityNote?: string;
+}
+
 export interface MarketRecommendationsResponse {
   readonly companyId: string;
   readonly isRecommendationOnly: true;
-  readonly basis: {
+  readonly basis: HsCoverage & {
     readonly hsCodes: readonly MarketRecommendationHsBasis[];
     readonly inferredFrom: 'query_hs' | 'offerings_and_industry' | 'fallback_general';
     readonly dataSource: 'un_comtrade_baseline_v1' | 'un_comtrade_live';
@@ -132,16 +139,14 @@ function aggregateRecommendations(
   inferredFrom: 'query_hs' | 'offerings_and_industry' | 'fallback_general',
   selectedMarkets: ReadonlySet<string>,
   limit: number,
-): { coverage: number; recommendations: MarketRecommendationItem[] } {
-  const hsCodes = matched.map(({ entry }) => entry.code);
+): HsCoverage & { coverage: number; recommendations: MarketRecommendationItem[] } {
+  const coveredHsCodes: string[] = [];
+  const missingHsCodes: string[] = [];
   const byReporter = new Map<string, { currentUsd: number; previousUsd: number; matchedCodes: number }>();
 
-  for (const hsCode of hsCodes) {
-    const flows = COMTRADE_MONTHLY_FLOWS[hsCode];
-    if (!flows?.length) return { coverage: 0, recommendations: [] };
-
+  for (const { entry } of matched) {
     const seenReporters = new Set<string>();
-    for (const { code, importValueUsd, previousImportValueUsd } of flows) {
+    for (const { code, importValueUsd, previousImportValueUsd } of COMTRADE_MONTHLY_FLOWS[entry.code] ?? []) {
       const reporter = code.trim().toUpperCase();
       // The repository's country helper also accepts XK. This series needs assigned ISO codes.
       if (!isIso3166Alpha2(reporter) || reporter === 'XK' || seenReporters.has(reporter) ||
@@ -155,6 +160,8 @@ function aggregateRecommendations(
       totals.matchedCodes += 1;
       byReporter.set(reporter, totals);
     }
+    if (seenReporters.size > 0) coveredHsCodes.push(entry.code);
+    else missingHsCodes.push(entry.code);
   }
 
   const confidence: 'high' | 'medium' | 'low' =
@@ -164,7 +171,7 @@ function aggregateRecommendations(
         ? 'medium'
         : 'low';
 
-  const comparable = [...byReporter].filter(([, totals]) => totals.matchedCodes === hsCodes.length);
+  const comparable = [...byReporter].filter(([, totals]) => totals.matchedCodes === coveredHsCodes.length);
   const comparableImportUsd = comparable.reduce((sum, [, totals]) => sum + totals.currentUsd, 0);
   const recommendations = comparable
     .sort(([codeA, a], [codeB, b]) => b.currentUsd - a.currentUsd || codeA.localeCompare(codeB))
@@ -174,7 +181,7 @@ function aggregateRecommendations(
       name: REGION_NAME_ZH.of(code) ?? code,
       labelEn: REGION_NAME_EN.of(code) ?? code,
       rank: idx + 1,
-      hsCodes,
+      hsCodes: coveredHsCodes,
       importVolumeUsd: totals.currentUsd,
       yoyGrowthPct: Number(((totals.currentUsd / totals.previousUsd - 1) * 100).toFixed(1)),
       globalImportSharePct: Number((totals.currentUsd / comparableImportUsd * 100).toFixed(1)),
@@ -182,7 +189,17 @@ function aggregateRecommendations(
       confidence,
       alreadySelected: selectedMarkets.has(code),
     }));
-  return { coverage: comparable.length, recommendations };
+  const partialCoverage = coveredHsCodes.length > 0 && missingHsCodes.length > 0;
+  return {
+    coverage: comparable.length,
+    coveredHsCodes,
+    missingHsCodes,
+    partialCoverage,
+    ...(partialCoverage ? {
+      comparabilityNote: `HS ${missingHsCodes.join(', ')} 缺少两期可比数据，排名与份额仅基于 HS ${coveredHsCodes.join(', ')}，不能代表全部所选商品。`,
+    } : {}),
+    recommendations,
+  };
 }
 
 @Injectable()
@@ -231,7 +248,7 @@ export class ComtradeMarketRecommendationService {
     const selectedMarkets = new Set(
       (company.targetMarkets ?? []).map((code) => code.trim().toUpperCase()),
     );
-    const { coverage, recommendations } = aggregateRecommendations(entries, inferredFrom, selectedMarkets, limit);
+    const { recommendations, ...coverage } = aggregateRecommendations(entries, inferredFrom, selectedMarkets, limit);
 
     return {
       companyId: company.id,
@@ -247,7 +264,7 @@ export class ComtradeMarketRecommendationService {
         dataSource: 'un_comtrade_baseline_v1',
         referenceYear: Number(COMTRADE_MONTHLY_PERIOD.slice(0, 4)),
         referencePeriod: COMTRADE_MONTHLY_PERIOD,
-        coverage,
+        ...coverage,
         shareBasis: 'comparable_reporters',
       },
       recommendations,

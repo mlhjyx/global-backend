@@ -23,9 +23,25 @@ export function isRetryableStatus(status: number): boolean {
 export function parseRetryAfterMs(value: string | undefined, nowMs: number): number | null {
   if (value === undefined) return null;
   const trimmed = value.trim();
-  if (/^\d{1,6}$/u.test(trimmed)) return Number(trimmed) * 1000;
-  const date = Date.parse(trimmed);
-  if (Number.isNaN(date)) return null;
+  // RFC 9110 §10.2.3 has no digit limit. Even an overflowing value must defer.
+  if (/^\d+$/u.test(trimmed)) return Math.min(Number(trimmed) * 1000, Number.MAX_SAFE_INTEGER);
+  // Normalize obsolete HTTP-date forms to IMF-fixdate, then round-trip in UTC.
+  // Date.parse alone accepts signed/fractional seconds and even rolls Feb 31 into March.
+  let httpDate = trimmed;
+  const asctime = /^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/u.exec(trimmed);
+  const rfc850 = /^([A-Z][a-z]{5,8}), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/u.exec(trimmed);
+  if (asctime) {
+    const [, day, month, num, time, year] = asctime;
+    httpDate = `${day}, ${num!.replace(' ', '0')} ${month} ${year} ${time} GMT`;
+  } else if (rfc850) {
+    const [, day, num, month, shortYear, time] = rfc850;
+    const latestYear = new Date(nowMs).getUTCFullYear() + 50;
+    const year = latestYear - ((latestYear - Number(shortYear)) % 100);
+    httpDate = `${day!.slice(0, 3)}, ${num} ${month} ${year} ${time} GMT`;
+  } else if (trimmed.length !== 29) return null;
+  const date = Date.parse(httpDate);
+  if (!Number.isFinite(date) || new Date(date).toUTCString() !== httpDate) return null;
+  if (rfc850 && new Date(date).toLocaleString('en-US', { weekday: 'long', timeZone: 'UTC' }) !== rfc850[1]) return null;
   return Math.max(0, date - nowMs);
 }
 
@@ -61,26 +77,19 @@ export async function runWithRetries<T>(
   options: RunWithRetriesOptions<T>,
 ): Promise<T> {
   const policy = options.policy ?? DEFAULT_RETRY_POLICY;
-  const now = options.now ?? Date.now;
   let waitedMs = 0;
   let last: T | null = null;
   for (let attempt = 1; attempt <= policy.maxAttempts; attempt += 1) {
     last = await run(attempt);
     if (!options.isRetryable(last) || attempt === policy.maxAttempts) return last;
     const retryAfter = options.retryAfterOf?.(last) ?? null;
-    // Retry-After 超过 30s 视为「上游要求长时间退避」：不硬等，按指数退避 + 等待预算处理。
-    const delay =
-      policy.respectRetryAfter && retryAfter !== null && retryAfterTrustworthy(retryAfter)
-        ? retryAfter
-        : backoffDelayMs(attempt, { random: options.random });
+    const serverDelay = retryAfter !== null && Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : null;
+    // Opting out of server-directed sleeps may defer a request, never send it early.
+    if (!policy.respectRetryAfter && serverDelay !== null && serverDelay > 0) return last;
+    const delay = serverDelay ?? backoffDelayMs(attempt, { random: options.random });
     if (waitedMs + delay > policy.totalWaitCapMs) return last;
     waitedMs += delay;
     await options.sleep(delay);
-    void now;
   }
   return last as T;
-}
-
-function retryAfterTrustworthy(delayMs: number): boolean {
-  return Number.isFinite(delayMs) && delayMs >= 0 && delayMs <= 30_000;
 }

@@ -1,6 +1,13 @@
 import type { Prisma } from '@prisma/client';
+import { validatePhoneNumberLength } from 'libphonenumber-js/max';
 import { cleanEmail, cleanName } from '../acquisition/clean';
 import { canonicalDomain } from './canonical-domain';
+import {
+  canonicalizeCompanyChannelPhoneE164,
+  normalizePhoneBaseForParsing,
+  parseCanonicalPhoneWithExtension,
+  splitPhoneAndExtension,
+} from './company-channel-phone-guard';
 
 /** 多通道抑制类型（D3：在原有邮箱/域名/公司名之外覆盖 phone 与 whatsapp E.164 号码抑制）。 */
 export const CHANNEL_SUPPRESSION_TYPES = ['email', 'domain', 'company_name', 'phone', 'whatsapp'] as const;
@@ -189,17 +196,30 @@ export function buildChannelSuppressionLookup(
   globalHardBounces?: ReadonlyMap<string, GlobalHardBounceFact> | ReadonlySet<string>,
 ): (type: WorkspaceChannelSuppressionType, rawValue: string) => ChannelSuppressionStatus {
   const byKey = new Map<string, WorkspaceSuppressionFact>();
+  const legacy = new Map<string, WorkspaceSuppressionFact>();
   for (const row of rows) {
     if (row.revokedAt) continue;
     if (row.type !== 'email' && row.type !== 'phone' && row.type !== 'whatsapp') continue;
     const canonical = canonicalizeSuppressionValue(row.type, row.value);
     if (!canonical) continue;
     byKey.set(`${row.type}\n${canonical}`, row);
+    if (row.type !== 'email') {
+      for (const alias of phoneReadAliases(row.value, canonical)) legacy.set(`${row.type}\n${alias}`, row);
+    }
   }
   return (type, rawValue) => {
     const canonical = canonicalizeSuppressionValue(type, rawValue);
     if (!canonical) return NOT_SUPPRESSED_CHANNEL_STATUS;
-    const tenantHit = byKey.get(`${type}\n${canonical}`);
+    const aliases = type === 'email' ? [] : phoneReadAliases(rawValue, canonical, false);
+    const match = (channel: WorkspaceChannelSuppressionType) => {
+      for (const value of [canonical, ...aliases]) {
+        const key = `${channel}\n${value}`;
+        const hit = byKey.get(key) ?? legacy.get(key);
+        if (hit) return hit;
+      }
+      return undefined;
+    };
+    const tenantHit = match(type);
     if (tenantHit) {
       const parentReason = tenantHit.reason ?? 'manual';
       const emailReasons = activeWorkspaceEmailReasons(tenantHit);
@@ -209,7 +229,8 @@ export function buildChannelSuppressionLookup(
         reason,
         actorId: reason === parentReason ? tenantHit.actorId ?? null : null,
         suppressedAt: reason === parentReason ? isoTimestamp(tenantHit.updatedAt ?? tenantHit.createdAt) : null,
-        revocable: isWorkspaceSuppressionRevocable(tenantHit) &&
+        revocable: (type === 'email' || tenantHit.value === canonical) &&
+          isWorkspaceSuppressionRevocable(tenantHit) &&
           (type !== 'email' || (!globalHardBounces?.has(canonical) &&
             emailReasons.every(reason => reason === 'recipient_request'))),
         scope: 'workspace' as const,
@@ -217,7 +238,7 @@ export function buildChannelSuppressionLookup(
     }
     if (type === 'phone' || type === 'whatsapp') {
       const peerType: WorkspaceChannelSuppressionType = type === 'phone' ? 'whatsapp' : 'phone';
-      const peerHit = byKey.get(`${peerType}\n${canonical}`);
+      const peerHit = match(peerType);
       if (peerHit) {
         return Object.freeze({
           suppressed: true,
@@ -276,32 +297,43 @@ function hasForbiddenCompanyControl(value: string): boolean {
 
 const MAX_PHONE_INPUT_LENGTH = 128;
 
+function phoneCandidate(raw: string): string {
+  const input = raw.trim();
+  const wa = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(input)
+    ?? /[?&]phone=(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(input);
+  return wa ? `+${wa[1]!.replace(/\D/gu, '')}` : input;
+}
+
 function canonicalPhone(raw: string): string | null {
   if (!raw.trim() || raw.length > MAX_PHONE_INPUT_LENGTH) return null;
-  let candidate = raw.trim();
-  const waPath = /^(?:https?:\/\/)?(?:www\.)?wa\.me\/(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
-  if (waPath) {
-    candidate = `+${waPath[1]!.replace(/\D/gu, '')}`;
-  } else {
-    const waApi = /[?&]phone=(\+?[0-9][0-9\s\-().]{5,30})/iu.exec(candidate);
-    if (waApi) {
-      candidate = `+${waApi[1]!.replace(/\D/gu, '')}`;
-    } else {
-      candidate = candidate.replace(/^tel:/iu, '').trim();
+  // Shared max-metadata parser splits extensions before applying its international-only fallback.
+  return parseCanonicalPhoneWithExtension(phoneCandidate(raw))?.e164 ?? null;
+}
+
+/** Read-only compatibility. Never persist a flattened extension or offer to revoke an alias. */
+function phoneReadAliases(raw: string, canonical: string, stored = true): Set<string> {
+  const aliases = new Set<string>();
+  const input = phoneCandidate(raw);
+  const normalized = normalizePhoneBaseForParsing(input);
+  const flattened = '+' + normalized.replace(/\D/gu, '');
+  if (/^\+[1-9]\d{6,14}$/u.test(flattened)) aliases.add(flattened);
+  // Older clients also retained the optional trunk zero when flattening the original input.
+  const withTrunk = '+' + input.replace(/^tel:/iu, '').replace(/^00/u, '').replace(/\D/gu, '');
+  if (/^\+[1-9]\d{6,14}$/u.test(withTrunk)) aliases.add(withTrunk);
+  const { phoneExt } = splitPhoneAndExtension(input);
+  if (phoneExt && canonical.length + phoneExt.length <= 16) aliases.add(canonical + phoneExt);
+
+  // Published-number summaries only have the main number's blind key. For an overlong
+  // digits-only historical row, recover valid prefixes (at most eight extension digits).
+  // A valid full number is never shortened, even in variable-length numbering plans.
+  if (stored && /^\+[1-9]\d{7,14}$/u.test(input) && validatePhoneNumberLength(input) === 'TOO_LONG') {
+    for (let end = input.length - 1; end >= 8; end -= 1) {
+      const main = canonicalizeCompanyChannelPhoneE164(input.slice(0, end));
+      if (main) aliases.add(main);
     }
   }
-  const normalized = candidate
-    .replace(/^\+{2,}\s*/u, '+')
-    .replace(/^\(\s*\+{1,2}\s*(\d{1,3})\s*\)/u, '+$1')
-    .replace(/^\(\s*00\s*([1-9]\d{0,2})\s*\)/u, '+$1')
-    .replace(/^\+\s+(?=\d)/u, '+')
-    .replace(/^00[\s.\-–—]*(?=[1-9])/u, '+')
-    .replace(/^(\+(?!39(?:\D|$)|378(?:\D|$))\d{1,3})[\s.\-–—/]*\(\s*0\s*\)[\s.\-–—/]*/u, '$1 ')
-    .replace(/[^\d+]/gu, '');
-  if (!normalized.startsWith('+')) return null;
-  const digits = normalized.slice(1).replace(/\D/gu, '');
-  if (digits.length < 7 || digits.length > 15 || digits.startsWith('0')) return null;
-  return `+${digits}`;
+  aliases.delete(canonical);
+  return aliases;
 }
 
 /**
@@ -335,7 +367,11 @@ export function canonicalizeSuppressionValues(type: string, values: Iterable<str
   const canonical = new Set<string>();
   for (const value of values) {
     const normalized = canonicalizeSuppressionValue(type, value);
-    if (normalized) canonical.add(normalized);
+    if (!normalized) continue;
+    canonical.add(normalized);
+    if (type === 'phone' || type === 'whatsapp') {
+      for (const alias of phoneReadAliases(value, normalized)) canonical.add(alias);
+    }
   }
   return canonical;
 }

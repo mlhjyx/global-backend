@@ -1,21 +1,14 @@
 // TSX_TSCONFIG_PATH=apps/api/tsconfig.json node --import tsx --test apps/api/scripts/test-avatar-lifecycle.mts
 // Local fixture only. Uses the candidate Postgres digest and never pulls images.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, readdir, rm, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { promisify } from 'node:util';
 import sharp from 'sharp';
-import { candidateImages } from '../../../scripts/candidate-images.mjs';
+import { isolatedPostgres } from '../../../scripts/regression/isolated-postgres.mjs';
 import type { RequestContext } from '../src/auth/request-context';
 import type { ProviderContactRecord } from '../src/discovery/provider-contract';
 import type { Tx } from '../src/contact-avatar/policy';
 
-const root = resolve(import.meta.dirname, '../../..');
-const execute = promisify(execFile);
 const workspaceId = randomUUID();
 const otherWorkspaceId = randomUUID();
 const domain = 'example.com';
@@ -38,129 +31,8 @@ const admin: RequestContext = {
   scopes: ['contact-discovery:read', 'acquisition:read'],
 };
 
-async function isolatedPostgres(t: TestContext) {
-  const dir = await mkdtemp(join(tmpdir(), 'gainos-avatar-'));
-  const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, DOTENV_CONFIG_PATH: '/dev/null' };
-  const ownerPassword = randomBytes(24).toString('hex');
-  const appPassword = randomBytes(24).toString('hex');
-  const name = 'gainos-avatar-' + randomUUID();
-  const label = 'gainos.avatar=' + randomUUID();
-  const run = async (cmd: string, args: string[], extra: Record<string, string> = {}, stdin?: string) => {
-    const child = execute(cmd, args, {
-      cwd: dir,
-      env: { ...env, ...extra },
-      timeout: 180000,
-      encoding: 'utf8',
-    });
-    child.child.stdin?.on('error', () => {}).end(stdin);
-    try {
-      return (await child).stdout.trim();
-    } catch (error) {
-      const result = error as { stderr?: string; code?: number };
-      const reason = (result.stderr || '')
-        .replaceAll(ownerPassword, '[redacted]')
-        .replaceAll(appPassword, '[redacted]');
-      // The child error can include fixture credentials in stderr. Report only the redacted diagnostic.
-      // eslint-disable-next-line preserve-caught-error
-      throw new Error(`${cmd} exited ${result.code}: ${reason.slice(-900)}`);
-    }
-  };
-  const docker = (args: string[], extra?: Record<string, string>, input?: string) =>
-    run('docker', ['--host', 'unix:///var/run/docker.sock', ...args], extra, input);
-  const container: { id?: string } = {};
-  t.after(async () => {
-    try {
-      const ids = await docker([
-        'ps',
-        '-a',
-        '--no-trunc',
-        '--filter',
-        'label=' + label,
-        '--filter',
-        'name=^/' + name + '$',
-        '--format',
-        '{{.ID}}',
-      ]);
-      if (ids) {
-        assert.match(ids, /^[a-f0-9]{64}$/u);
-        if (container.id) assert.equal(ids, container.id);
-        await docker(['rm', '-fv', ids]);
-      }
-      assert.equal(await docker(['ps', '-aq', '--filter', 'label=' + label]), '');
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-  const image = candidateImages().postgres;
-  await docker(['image', 'inspect', '--format', '{{.Id}}', image]);
-  const id = await docker(
-    [
-      'create',
-      '--pull=never',
-      '--name',
-      name,
-      '--label',
-      label,
-      '--publish',
-      '127.0.0.1::5432',
-      '--tmpfs',
-      '/var/lib/postgresql/data',
-      '-e',
-      'POSTGRES_USER=global',
-      '-e',
-      'POSTGRES_DB=global_test',
-      '-e',
-      'POSTGRES_PASSWORD',
-      image,
-    ],
-    { POSTGRES_PASSWORD: ownerPassword },
-  );
-  container.id = id;
-  assert.match(id, /^[a-f0-9]{64}$/u);
-  await docker(['start', id]);
-  const address = await docker(['port', id, '5432/tcp']);
-  assert.match(address, /^127\.0\.0\.1:\d+$/u);
-  await docker([
-    'exec',
-    id,
-    'sh',
-    '-ec',
-    'for i in $(seq 1 80); do pg_isready -qh 127.0.0.1 -U global -d global_test && exit 0; sleep 0.2; done; exit 1',
-  ]);
-  const sql = (input: string) =>
-    docker(
-      ['exec', '-i', id!, 'psql', '-XAtq', '-v', 'ON_ERROR_STOP=1', '-U', 'global', '-d', 'global_test'],
-      {},
-      input,
-    );
-  await sql(`CREATE ROLE app_user LOGIN PASSWORD '${appPassword}';`);
-  const schema = join(root, 'packages/db/prisma');
-  await copyFile(join(schema, 'schema.prisma'), join(dir, 'schema.prisma'));
-  await symlink(join(schema, 'migrations'), join(dir, 'migrations'), 'dir');
-  await run(
-    process.execPath,
-    [
-      join(root, 'packages/db/node_modules/prisma/build/index.js'),
-      'migrate',
-      'deploy',
-      '--schema',
-      'schema.prisma',
-    ],
-    {
-      DATABASE_URL: `postgresql://global:${ownerPassword}@${address}/global_test`,
-      CHECKPOINT_DISABLE: '1',
-      PRISMA_HIDE_UPDATE_MESSAGE: '1',
-    },
-  );
-  const expected = (await readdir(join(schema, 'migrations'), { withFileTypes: true }))
-    .filter((d) => d.isDirectory())
-    .map((d) => d.name)
-    .sort();
-  const deployed = await sql(
-    'SELECT migration_name FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;',
-  );
-  assert.deepEqual(deployed.split('\n').sort(), expected);
-  t.diagnostic(`Applied ${expected.length} migrations to disposable loopback database`);
+async function avatarPostgres(t: TestContext) {
+  const { sql, appUrl } = await isolatedPostgres(t, 'avatar');
   await sql(`
     INSERT INTO workspace (id, updated_at) VALUES ('${workspaceId}', now()), ('${otherWorkspaceId}', now());
     INSERT INTO source_policy(id, domain, source_type, access_mode, robots_status, terms_status,
@@ -168,11 +40,11 @@ async function isolatedPostgres(t: TestContext) {
     VALUES ('${randomUUID()}', '${domain}', 'official_website', 'crawl', 'ALLOWS', 'REVIEWED_OK',
       true, '["discovery","enrichment"]'::jsonb, 0, 7, 'APPROVED', now());
   `);
-  return { sql, appUrl: `postgresql://app_user:${appPassword}@${address}/global_test` };
+  return { sql, appUrl };
 }
 
 test('website observation through encrypted avatar approval, scoped read, expiry and version-specific rejection', async (t) => {
-  const fixture = await isolatedPostgres(t);
+  const fixture = await avatarPostgres(t);
   const keyring = JSON.stringify({ activeKeyId: 'test', keys: { test: randomBytes(32).toString('base64') } });
   Object.assign(process.env, {
     NODE_ENV: 'test',

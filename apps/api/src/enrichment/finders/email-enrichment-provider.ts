@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { isSameCorporateGroupDomain } from '../../discovery/corporate-group-domains';
+import { isSameCorporateGroupDomain, normalizeDomainHost } from '../../discovery/corporate-group-domains';
 
 /**
  * P1-07：付费邮箱富集（finder）适配器的统一接口（计划 §2.3.4.4）。
@@ -125,24 +125,13 @@ export function normalizeEnrichedEmail(
   if (!EMAIL_SHAPE.test(email)) return null;
   const at = email.lastIndexOf('@');
   const domain = email.slice(at + 1).replace(/\.+$/u, '');
-  const expected = expectedDomain.trim().toLowerCase().replace(/^www\./u, '');
-  if (domain === expected) return email;
-  if (options && (options.allowCorporateGroup || (options.verifiedAliasDomains?.length ?? 0) > 0)) {
-    // 子域（如 mail.acme.example）除非显式列在 verifiedAliasDomains 中，否则保持拒绝；
-    // 集团主域/品牌变体（如 coesaenergy.it ↔ coesa.it）经 isSameCorporateGroupDomain 严格校验后放行。
-    const explicitAlias = (options.verifiedAliasDomains ?? []).some(
-      (alias) => alias.trim().toLowerCase().replace(/^www\./u, '') === domain,
-    );
-    if (explicitAlias) return email;
-    if (
-      options.allowCorporateGroup &&
-      !domain.endsWith(`.${expected}`) &&
-      isSameCorporateGroupDomain(domain, expected, options.verifiedAliasDomains)
-    ) {
-      return email;
-    }
-  }
-  return null;
+  const expected = normalizeDomainHost(expectedDomain);
+  if (!expected || normalizeDomainHost(domain) !== domain) return null;
+  const aliases = options?.verifiedAliasDomains;
+  // 集团同源不能自动授权官网下的邮箱子域，须逐域核验。
+  if (domain !== expected && (!options?.allowCorporateGroup || domain.endsWith(`.${expected}`)) &&
+      !aliases?.some((alias) => normalizeDomainHost(alias) === domain)) return null;
+  return isSameCorporateGroupDomain(domain, expected, aliases) ? email : null;
 }
 
 /** 人名拆分（Hunter domain-search 按 first_name/last_name 匹配用）。 */

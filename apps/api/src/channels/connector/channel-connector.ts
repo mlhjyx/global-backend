@@ -49,6 +49,8 @@ export interface ConnectorRunResult {
   readonly http429: number;
   readonly truncated: boolean;
   readonly errorCode: ChannelErrorCode | null;
+  /** Remaining server delay on terminal failure. Return the result without an immediate outer retry. */
+  readonly retryAfterMs: number | null;
   readonly circuitState: CircuitStateValue;
   readonly transitions: CircuitTransition[];
   readonly durationMs: number;
@@ -56,7 +58,7 @@ export interface ConnectorRunResult {
 }
 
 type AttemptOutcome =
-  | { readonly kind: 'response'; readonly response: ChannelHttpResponse }
+  | { readonly kind: 'response'; readonly response: ChannelHttpResponse; readonly retryAfterMs: number | null }
   | { readonly kind: 'error'; readonly error: ChannelRuntimeError };
 
 const RETRYABLE_CODES: ReadonlySet<ChannelErrorCode> = new Set(['CHANNEL_TIMEOUT', 'CHANNEL_UPSTREAM_5XX', 'CHANNEL_RATE_LIMITED']);
@@ -87,6 +89,7 @@ export class ManifestChannelConnector {
       http429: 0,
       truncated: false,
       errorCode: null,
+      retryAfterMs: null,
       transitions,
       durationMs: Math.max(0, this.now() - startedAt),
       fieldFillRates: {},
@@ -133,7 +136,8 @@ export class ManifestChannelConnector {
     let errorCode: ChannelErrorCode | null = null;
 
     let plan: RequestPlanDraft | null = paginator.first();
-    let firstPage = true;
+    let lastRequestAt: number | undefined;
+    let retryAfterMs: number | null = null;
     while (plan) {
       if (requests >= options.maxRequests) {
         truncated = true;
@@ -143,23 +147,32 @@ export class ManifestChannelConnector {
       if (decision.transition) transitions.push(decision.transition);
       if (!decision.allowed) {
         errorCode = 'CHANNEL_CIRCUIT_OPEN';
+        retryAfterMs = decision.retryAfterMs ?? null;
         break;
       }
 
-      const waitMs = bucket.acquire(this.now());
-      if (waitMs > 0) await this.sleep(waitMs);
-      bucket.commit();
-      if (!firstPage && domainDelayMs > 0) await this.sleep(domainDelayMs);
-
       const requestUrl = this.appendQuery(plan.url, auth.query);
       const pageUrl = this.redactUrl(plan.url, auth.query);
+      const policy = this.deps.retryPolicy ?? DEFAULT_RETRY_POLICY;
       const retryPolicy: RetryPolicy = {
-        ...(this.deps.retryPolicy ?? DEFAULT_RETRY_POLICY),
-        respectRetryAfter:
-          manifest.rateLimit?.respectRetryAfter ?? this.deps.retryPolicy?.respectRetryAfter ?? DEFAULT_RETRY_POLICY.respectRetryAfter,
+        ...policy,
+        maxAttempts: breaker.snapshot().circuit === 'half_open'
+          ? 1
+          : Math.min(policy.maxAttempts, options.maxRequests - requests),
+        respectRetryAfter: manifest.rateLimit?.respectRetryAfter ?? policy.respectRetryAfter,
       };
       const outcome = await runWithRetries<AttemptOutcome>(
         async () => {
+          // Retry-After/backoff time already counts toward domain spacing and token refill.
+          const now = this.now();
+          const spacing = lastRequestAt === undefined ? 0 : lastRequestAt + domainDelayMs - now;
+          const waitMs = Math.max(bucket.acquire(now), spacing);
+          if (waitMs > 0) {
+            await this.sleep(waitMs);
+            bucket.acquire(this.now()); // credit elapsed time before debiting the token
+          }
+          bucket.commit();
+          lastRequestAt = this.now();
           requests += 1;
           try {
             const response = await this.deps.http.request({
@@ -174,7 +187,8 @@ export class ManifestChannelConnector {
             if (response.status === 429) http429 += 1;
             else if (response.status >= 500) http5xx += 1;
             else if (response.status >= 400) http4xx += 1;
-            return { kind: 'response', response } as const;
+            const header = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'retry-after')?.[1];
+            return { kind: 'response', response, retryAfterMs: parseRetryAfterMs(header, this.now()) } as const;
           } catch (error) {
             return { kind: 'error', error: normalizeError(error) } as const;
           }
@@ -183,8 +197,7 @@ export class ManifestChannelConnector {
           policy: retryPolicy,
           isRetryable: (value) =>
             value.kind === 'error' ? RETRYABLE_CODES.has(value.error.code) : isRetryableStatus(value.response.status),
-          retryAfterOf: (value) =>
-            value.kind === 'response' ? parseRetryAfterMs(value.response.headers['retry-after'], this.now()) : null,
+          retryAfterOf: (value) => value.kind === 'response' ? value.retryAfterMs : null,
           sleep: this.sleep,
           now: this.now,
         },
@@ -200,6 +213,7 @@ export class ManifestChannelConnector {
 
       if (response.status < 200 || response.status >= 300) {
         errorCode = classifyStatus(response.status);
+        retryAfterMs = outcome.retryAfterMs;
         transitions.push(...breaker.recordFailure(errorCode));
         break;
       }
@@ -222,7 +236,6 @@ export class ManifestChannelConnector {
       const page = extractRecordsFromJson(manifest, body, this.redactUrl(response.finalUrl || pageUrl, auth.query));
       records.push(...page.records);
       pagesFetched += 1;
-      firstPage = false;
       try {
         plan = paginator.next({ bodyText: response.bodyText, recordsCount: items.length });
       } catch (error) {
@@ -251,6 +264,7 @@ export class ManifestChannelConnector {
       http429,
       truncated,
       errorCode,
+      retryAfterMs,
       fieldFillRates,
     });
   }
