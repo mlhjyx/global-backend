@@ -170,10 +170,25 @@ export function hasPackageImport(ts, src, filePath, pkgName) {
       found = true;
       return;
     }
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) &&
+        ts.isStringLiteralLike(node.argument.literal) &&
+        matches(node.argument.literal.text)) {
+      found = true;
+      return;
+    }
     if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteralLike(node.arguments[0]) &&
         matches(node.arguments[0].text)) {
-      if (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-          (ts.isIdentifier(node.expression) && node.expression.text === 'require')) {
+      const expr = node.expression;
+      const isDynImport = expr.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(expr) && expr.text === 'require';
+      const isRequireResolve = ts.isPropertyAccessExpression(expr) &&
+        ts.isIdentifier(expr.expression) && expr.expression.text === 'require' &&
+        expr.name.text === 'resolve';
+      const isCreateRequireCall = ts.isCallExpression(expr) && (
+        (ts.isIdentifier(expr.expression) && expr.expression.text === 'createRequire') ||
+        (ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'createRequire')
+      );
+      if (isDynImport || isRequire || isRequireResolve || isCreateRequireCall) {
         found = true;
         return;
       }

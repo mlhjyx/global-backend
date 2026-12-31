@@ -201,6 +201,9 @@ test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR 
     "const f = () => import ('world-countries/index.mjs');",
     "export * from 'world-countries/countries.json';",
     "const c = require('world-countries/index.cjs');",
+    "const p = require.resolve('world-countries/index.mjs');",
+    "const r = createRequire(import.meta.url)('world-countries/index.mjs');",
+    "type Wc = typeof import('world-countries/index.mjs');",
   ]) {
     assert.equal(hasPackageImport(ts, snippet, 'sample.ts', 'world-countries'), true, `must catch: ${snippet}`);
   }
