@@ -324,11 +324,11 @@ function phoneReadAliases(raw: string, canonical: string, stored = true): Set<st
   if (phoneExt && canonical.length + phoneExt.length <= 16) aliases.add(canonical + phoneExt);
 
   // Published-number summaries only have the main number's blind key. For an overlong
-  // digits-only historical row, recover valid prefixes (at most eight extension digits).
+  // historical row, inspect the normalized digits so separators and 00 are immaterial.
   // A valid full number is never shortened, even in variable-length numbering plans.
-  if (stored && /^\+[1-9]\d{7,14}$/u.test(input) && validatePhoneNumberLength(input) === 'TOO_LONG') {
-    for (let end = input.length - 1; end >= 8; end -= 1) {
-      const main = canonicalizeCompanyChannelPhoneE164(input.slice(0, end));
+  if (stored && validatePhoneNumberLength(canonical) === 'TOO_LONG') {
+    for (let end = canonical.length - 1; end >= 8; end -= 1) {
+      const main = canonicalizeCompanyChannelPhoneE164(canonical.slice(0, end));
       if (main) aliases.add(main);
     }
   }

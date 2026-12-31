@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { normalizeIsoCountryCode } from '../common/iso3166-alpha3';
 import { DIRECTORY_ADDRESS_HELPERS } from '../discovery/directory-card-address';
-import { normalizeCompanyName } from '../discovery/identity';
+import { LEGAL_SUFFIX_MAP } from '../patents/patent-legal-forms-elf';
 import { isNonCommercialBuyerName } from '../discovery/tender-buyer-filter';
 
 /**
@@ -178,6 +178,13 @@ const RESIDUAL_ZIP_OR_ADDRESS_RE = new RegExp(
   'iu',
 );
 
+// Reuse the SAM street vocabulary. Additional abbreviated street types and
+// compass points overlap real country codes and cannot identify a country here.
+const AMBIGUOUS_ADDRESS_END = new RegExp(
+  '^(?:' + STREET_SUFFIX_TOKEN + '|PK|CR|TR|SR|BL|CV|SE|NE|NW|SW)$', 'u',
+);
+const STREET_OR_BOX_START = /^(?:\d+[A-Z]?(?:[-/]\d+)?\s|P\.?\s*O\.?\s+BOX\b)/iu;
+
 /** Country evidence comes from the awardee only, never the contracting office or PopCountry. */
 export function resolveSamAwardeeCountry(rawAwardee: string | undefined | null): string {
   const lines = decodeBasicHtmlEntities(rawAwardee ?? '')
@@ -190,10 +197,19 @@ export function resolveSamAwardeeCountry(rawAwardee: string | undefined | null):
 
   const token = /(?:^|[\s,])([A-Z]{2,3})$/u.exec(tail)?.[1];
   if (!token) return 'UNKNOWN';
-  // A company suffix (e.g. AG, AS, CO) is not country evidence. In address lines
-  // a bare state abbreviation needs a ZIP or an explicit country column to disambiguate.
-  if (lines.length === 1 && !normalizeCompanyName(token)) return 'UNKNOWN';
-  if (tail !== token && DIRECTORY_ADDRESS_HELPERS.US_STATES.has(token)) return 'UNKNOWN';
+  // A single line may be just a company name. Only a verified ISO3 code
+  // provides evidence there. A separate country-only line is stronger.
+  if (lines.length === 1 && (token.length !== 3 || LEGAL_SUFFIX_MAP.has(token.toLowerCase()))) return 'UNKNOWN';
+  if (token === 'USA') return 'US';
+  if (tail !== token) {
+    if (DIRECTORY_ADDRESS_HELPERS.AMBIGUOUS_STATE_ABBR_SET.has(token) || AMBIGUOUS_ADDRESS_END.test(token)) {
+      return 'UNKNOWN';
+    }
+    const address = tail.slice(0, -token.length).trim();
+    if (STREET_OR_BOX_START.test(address) && !/,\s*\p{L}|\b[A-Z]{2}\s+\d{5}(?:-\d{4})?$/u.test(address)) {
+      return 'UNKNOWN';
+    }
+  }
   return normalizeIsoCountryCode(token) ?? 'UNKNOWN';
 }
 

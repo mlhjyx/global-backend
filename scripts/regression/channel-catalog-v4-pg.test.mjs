@@ -4,11 +4,13 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { after, before, test } from 'node:test';
+import { isIso3166Alpha2 } from '../../apps/api/dist/common/iso3166.js';
 import { buildChannelRecordRows } from '../../apps/api/dist/channels/channel-records.js';
 import { ChannelCatalogDiscoveryProvider } from '../../apps/api/dist/discovery/providers/channel-catalog.provider.js';
 import { channelCatalogV4Proof } from '../../apps/api/dist/discovery/channel-catalog-v4-proof.js';
 import { withDiscoveryV3OperationScope } from '../../apps/api/dist/discovery/discovery-v3-operation-scope.js';
-import { queryChannelCatalogRecords } from '../../apps/api/dist/discovery/channel-catalog-query.js';
+import { OutreachDncService } from '../../apps/api/dist/outreach/outreach-dnc.service.js';
+import { CHANNEL_CATALOG_V4_COUNTRIES, mapChannelCatalogRowToRecord, queryChannelCatalogRecords } from '../../apps/api/dist/discovery/channel-catalog-query.js';
 import { canonicalDigest } from '../../apps/api/dist/model-runtime/context-engine.js';
 import { isolatedPostgres } from './isolated-postgres.mjs';
 import { assertDisposableDatabase, deployMigrations } from '../../packages/db/scripts/lib/gate-runtime.mjs';
@@ -63,7 +65,7 @@ const approval = { reviewStatus: 'APPROVED', reviewedContentHash: source.content
 const input = { countries: [], terms: [channelId], limit: 10 };
 const provider = tx => new ChannelCatalogDiscoveryProvider({ prisma: tx, lineageEnabled: true });
 const companyQuery = { sourceClass: query.source_class, filters: {}, keywords: query.keywords, limit: 10 };
-let policy, record, row, providerRecords;
+let policy, record, row, providerRecords, approvedSource;
 
 async function asApp(fn, setup) {
   return db.$transaction(async tx => {
@@ -87,7 +89,7 @@ before(async t => {
   await db.sourceChannel.create({ data: { id: channelId, name: channelId, mode: 'import',
     category: 'association', config: {}, status: 'ENABLED' } });
   await db.sourceChannelRecord.create({ data: { ...source, id: recordId } });
-  await db.sourceChannelRecord.update({ where: { id: recordId }, data: approval });
+  approvedSource = await db.sourceChannelRecord.update({ where: { id: recordId }, data: approval });
   await db.sourceChannelRecord.create({ data: { ...source, name: 'Pending Pumps',
     website: 'https://pendingpumps.org', dedupeKey: 'd:pendingpumps.org' } });
   await db.discoveryRun.create({ data: { id: runId, workspaceId, planId, icpId, materializationContractVersion: 'discovery-company-materialization/v1', executionContractVersion: 4,
@@ -115,6 +117,105 @@ test('default catalog excludes PENDING', async () => {
   assert.deepEqual((await queryChannelCatalogRecords(db, input)).map(r => r.attributes.record_id), [recordId]);
 });
 
+test('the PG country dictionary matches all v4 projection aliases and denies app execution', async () => {
+  const expected = new Map(CHANNEL_CATALOG_V4_COUNTRIES);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  for (const first of alphabet) {
+    for (const second of alphabet) {
+      const token = first + second;
+      const iso = isIso3166Alpha2(token) ? token : token === 'UK' ? 'GB' : null;
+      assert.equal(CHANNEL_CATALOG_V4_COUNTRIES.get(token.toLowerCase()) ?? null, iso, token);
+      expected.set(token, iso);
+    }
+  }
+  const names = [...expected.keys()];
+  const resolved = await db.$queryRaw`
+    SELECT alias, public.discovery_v4_channel_country(alias) AS code
+    FROM jsonb_array_elements_text(${JSON.stringify(names)}::jsonb) AS aliases(alias)
+  `;
+  assert.equal(resolved.length, names.length);
+  for (const { alias, code } of resolved) assert.equal(code, expected.get(alias), alias);
+  const [acl] = await db.$queryRaw`
+    SELECT has_function_privilege('app_user', 'public.discovery_v4_channel_country(text)', 'EXECUTE') AS allowed
+  `;
+  assert.equal(acl.allowed, false);
+});
+
+test('workspace phone prefilter retains formatted historical rows and excludes unrelated numbers', async () => {
+  for (const [stored, input] of [
+    ['+44 (0)20 7946-0000', '+442079460000'], ['0044 20-7946-0000', '+442079460000'],
+    ['+4903012345612', '+49 30 123456;ext=12'], ['+493012345612', '+49 30 123456;ext=12'],
+    ['+49 (0)30-123456;ext=12', '+4930123456'],
+    ['+44 (0)20-7946-0000-12', '+442079460000'], ['0044 20-7946-000012', '+442079460000'],
+  ]) {
+    const rollback = new Error('temporary phone fixture');
+    await assert.rejects(asApp(async tx => {
+      const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });
+      const [decision] = await service.checkChannels(workspaceId, [{ type: 'phone', value: input }]);
+      assert.equal(decision.suppressed, true, stored);
+      assert.equal(decision.revocable, false);
+      assert.equal(await service.isWhatsAppSuppressed(workspaceId, input), true, stored);
+      assert.equal(await service.isWhatsAppSuppressed(workspaceId, '+442079460001'), false);
+      throw rollback;
+    }, tx => tx.suppressionRecord.create({ data: {
+      workspaceId, type: 'phone', value: stored, reason: 'recipient_request', protectionClass: 'PREFERENCE',
+    } })), error => error === rollback);
+  }
+});
+
+// Roll each temporary approval and Raw back before the idempotency fixture below.
+for (const [country, expected, forged] of [
+  ['UK', 'GB', 'UK'], ['ZZ', undefined, 'ZZ'], ['Germany', 'DE', 'CN'], ['DEU', 'DE', 'KP'],
+  ['United States', 'US', 'KP'], ['XK', 'XK', 'CN'], ['\tde\r\n', 'DE', 'CN'],
+  ['', undefined, 'KP'], ['   ', undefined, 'CN'], [null, undefined, 'CN'], ['unresolved', undefined, 'CN'],
+]) {
+  test('v4 binds country independently for ' + JSON.stringify(country), async () => {
+    const setup = async tx => {
+      await changeSource({ country })(tx);
+      await changeSource(approval)(tx);
+    };
+    const projected = mapChannelCatalogRowToRecord({ ...approvedSource, country });
+    assert.equal(projected.country, expected);
+    assert.equal(Object.hasOwn(projected, 'country'), expected !== undefined);
+    await acceptTemporary(projected, setup);
+    const fake = { ...projected, country: forged };
+    await denied({ row: { ...row, payload: fake }, ...proof({ record: fake }) }, setup);
+    if (expected) {
+      const missing = { ...projected };
+      delete missing.country;
+      await denied({ row: { ...row, payload: missing }, ...proof({ record: missing }) }, setup);
+    }
+  });
+}
+
+async function acceptTemporary(projected, setup) {
+  const [prepared] = prepareRawSourceBatch({ providerKey: 'channel_catalog', records: [projected], policies: [policy] }).rows;
+  assert.equal(prepared.ingestStatus, 'ACCEPTED');
+  const rollback = new Error('temporary approved projection');
+  await assert.rejects(asApp(async tx => {
+    const receipt = await write(tx, { row: prepared, ...proof({ record: projected }) });
+    assert.equal(receipt.inserted, true);
+    const stored = await tx.rawSourceRecord.findUniqueOrThrow({ where: { id: receipt.id } });
+    assert.deepEqual(stored.payload, projected);
+    throw rollback;
+  }, setup), error => error === rollback);
+}
+
+test('v4 trims industry and website, drops query before port and omits non-web schemes', async () => {
+  for (const website of ['\thttps://www.acme.de:443?ref=1\r\n', 'https://acme.de:8080#fragment',
+    'mailto:info@acme.de', 'tel:+4930123456', 'FTP://acme.de', 'javascript:void(0)', 'data:text/plain,test',
+    'file:///tmp/test', 'sms:123', 'whatsapp:123']) {
+    const patch = { website, industry: 'Manufacturing\n' };
+    const projected = mapChannelCatalogRowToRecord({ ...approvedSource, ...patch });
+    assert.equal(projected.domain, website.includes('https://') ? 'acme.de' : undefined);
+    assert.equal(projected.industry, 'Manufacturing');
+    await acceptTemporary(projected, async tx => {
+      await changeSource(patch)(tx);
+      await changeSource(approval)(tx);
+    });
+  }
+});
+
 test('v4 writes one ACCEPTED Raw with an operation receipt and both approved lists', async () => {
   const receipt = await asApp(tx => write(tx));
   assert.equal(receipt.inserted, true);
@@ -135,7 +236,10 @@ test('v4 writes one ACCEPTED Raw with an operation receipt and both approved lis
 // Every denial must come from the PG binding check, not a client validation
 // error or the uniqueness constraint on the already committed positive row.
 async function denied(overrides, change) {
-  await assert.rejects(asApp(tx => write(tx, overrides), change), error => error.meta?.code === '23503' && error.meta.message.includes('RAW_SOURCE_WRITER_CHANNEL_BINDING_INVALID'));
+  await assert.rejects(asApp(async tx => {
+    await write(tx, overrides);
+    assert.fail('unexpectedly accepted a forged projection');
+  }, change), error => error.meta?.code === '23503' && error.meta.message.includes('RAW_SOURCE_WRITER_CHANNEL_BINDING_INVALID'));
 }
 const proof = data => ({ channelCatalogProof: { ...channelCatalogV4Proof(operationId, queryKey, 0, record), ...data } });
 const changeSource = data => tx => tx.sourceChannelRecord.update({ where: { id: recordId }, data });

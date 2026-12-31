@@ -83,6 +83,9 @@ const COUNTRIES: readonly CountryEntry[] = Object.freeze([
   { iso2: 'ru', language: 'en', name: 'Russia', aliases: ['russia', 'ru', 'rus', '俄罗斯'] },
 ]);
 
+/** Exact country aliases only. Region expansion belongs to query planning. */
+export const SEARCH_COUNTRY_ALIASES = Object.freeze(COUNTRIES.flatMap(country => country.aliases));
+
 const ISO2_ALPHA = /^[a-z]{2}$/u;
 const DYNAMIC_COUNTRIES = new Map<string, CountryEntry>();
 const REGION_DISPLAY_EN = (() => {

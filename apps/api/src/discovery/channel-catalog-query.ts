@@ -6,6 +6,8 @@
  *   已加密存储的联系人字段（contactName/contactTitle/email/phone），交由
  *   `platform-contact-projection.ts` 按本空间禁联与四态规则投影到租户联系人/渠道层。
  */
+import { getAlpha2Codes, getAlpha3Codes } from 'i18n-iso-countries/index';
+import { normalizeIsoCountryCode } from '../common/iso3166-alpha3';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { decryptChannelRecordPii } from '../channels/channel-records';
 import { hasProductTerm, productSearchAnchors, productTerms as readProductTerms, readProductIntent } from './product-intent';
@@ -16,8 +18,8 @@ import { isSharedOrNonCompanyDomain } from './shared-company-domains';
 import { isIso3166Alpha2 } from '../common/iso3166';
 import { isStableSafeHttpsUrl } from './raw-source-provider-normalizer';
 import { validateRawSourceProviderPayload } from './raw-source-provider-schema';
-import { targetCountryCodes } from './search-localization';
-import { lookupCountryIso } from './vocab';
+import { SEARCH_COUNTRY_ALIASES, targetCountryCodes } from './search-localization';
+import { COUNTRY_ISO, lookupCountryIso } from './vocab';
 import type { ProviderCompanyRecord } from './provider-contract';
 
 export const CHANNEL_CATALOG_DEFAULT_LIMIT = 100;
@@ -71,6 +73,20 @@ function normalizeCountryToIso2(raw: string | null | undefined): string | undefi
   return codes.length === 1 ? codes[0]!.toUpperCase() : undefined;
 }
 
+// A reviewed row must name one country, not a search region or a list. Freeze
+// this exact vocabulary into the v4 SQL verifier; v3 replays retain their resolver.
+export const CHANNEL_CATALOG_V4_COUNTRIES: ReadonlyMap<string, string> = new Map(
+  [...Object.keys(getAlpha2Codes()), ...Object.keys(getAlpha3Codes()), 'UK', 'XKX', 'UNK',
+    ...Object.keys(COUNTRY_ISO), ...SEARCH_COUNTRY_ALIASES].flatMap(alias => {
+    const code = normalizeIsoCountryCode(alias) ?? normalizeCountryToIso2(alias);
+    return code && isIso3166Alpha2(code) ? [[alias.toLowerCase(), code] as const] : [];
+  }),
+);
+
+function approvedCountry(raw: string | null): string | undefined {
+  return raw ? CHANNEL_CATALOG_V4_COUNTRIES.get(raw.trim().normalize('NFC').toLowerCase()) : undefined;
+}
+
 export function channelCatalogTargetCountries(filters: Record<string, unknown>): string[] {
   const countries = new Set(targetCountryCodes({ filters }).map((code) => code.toUpperCase()));
   for (const raw of [...asStringArray(filters.country), ...asStringArray(filters._countryCode)]) {
@@ -120,9 +136,9 @@ type ChannelMatchRow = Pick<ChannelCatalogRow, 'country' | 'name' | 'industry' |
   readonly channel?: { name: string } | null;
 };
 
-function rowMatchesFilters(row: ChannelMatchRow, query: ChannelCatalogQueryInput): boolean {
+function rowMatchesFilters(row: ChannelMatchRow, query: ChannelCatalogQueryInput, version: 3 | 4 = 4): boolean {
   if (query.countries.length > 0) {
-    const rowCountry = normalizeCountryToIso2(row.country);
+    const rowCountry = version === 4 ? approvedCountry(row.country) : normalizeCountryToIso2(row.country);
     if (!rowCountry || !query.countries.includes(rowCountry)) return false;
   }
   const products = asStringArray(row.products);
@@ -190,7 +206,7 @@ export async function loadChannelCatalogCountries(
         take: CHANNEL_ROW_PAGE_SIZE,
       });
       for (const row of page) {
-        const country = normalizeCountryToIso2(row.country);
+        const country = approvedCountry(row.country);
         if (!country) continue;
         const input = remaining.get(country);
         if (!input || !rowMatchesFilters(row, input)) continue;
@@ -243,7 +259,7 @@ export function mapChannelCatalogRowToRecord(
   const name = normalizeCompanyNameTypography(row.name);
   if (!name) return null;
   const domain = row.website ? normalizeDomain(row.website) : undefined;
-  const country = normalizeCountryToIso2(row.country);
+  const country = version === 4 ? approvedCountry(row.country) : normalizeCountryToIso2(row.country);
   const safeExternalId = `channel_catalog:${row.channelId}:${row.id}`.slice(0, 200);
   const sourceUrl = safeProvenanceUrl(row.sourceUrl);
   if (!sourceUrl) return null;
@@ -313,7 +329,7 @@ async function* findChannelMatches(
     });
     for (const row of page) {
       // Keep the same matching rules for legacy countries, localized names and JSON list fields.
-      if (!rowMatchesFilters(row, input)) continue;
+      if (!rowMatchesFilters(row, input, version)) continue;
       const mapped = mapChannelCatalogRowToRecord(row, version);
       if (mapped) yield mapped;
     }

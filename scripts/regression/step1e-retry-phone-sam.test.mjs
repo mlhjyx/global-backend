@@ -146,7 +146,8 @@ describe('BUG-08-backend', () => {
           assert.equal(where.revokedAt, null);
           return rows.filter(row => (where.OR ?? [where]).some(clause =>
             (clause.type.in ?? [clause.type]).includes(row.type) &&
-            (!clause.value || clause.value.in.includes(row.value))));
+            (!clause.value || clause.value.in?.includes(row.value) ||
+              (clause.value.startsWith && row.value.startsWith(clause.value.startsWith)))));
         },
       },
     };
@@ -203,6 +204,43 @@ describe('BUG-08-backend', () => {
     assert.equal((await check(reader, [{ type: 'phone', value: main }])).results[0].suppressed, false);
   });
 
+  it('checks every raw extension of a deduplicated German main number on both read paths', async () => {
+    const workspaceId = randomUUID();
+    const value = '+49 30 123456;ext=12';
+    const canonical = '+4930123456';
+    for (const stored of ['+493012345612', '+4903012345612']) {
+      for (const type of ['phone', 'whatsapp']) {
+        const row = { type, value: stored, reason: 'recipient_request' };
+        const tx = {
+          workspace: { findUnique: async () => ({ id: workspaceId }) },
+          $queryRaw: async () => [],
+          suppressionRecord: { findMany: async ({ where }) => {
+            assert.equal(where.workspaceId, workspaceId);
+            assert.equal(where.revokedAt, null);
+            const clauses = where.OR ?? [where];
+            assert.ok(clauses.every(c => c.value?.in?.length || c.value?.startsWith));
+            assert.deepEqual(clauses.flatMap(c => c.value.startsWith ?? []), [canonical, '+49030123456']);
+            return clauses.some(c => c.type.in.includes(type) && (c.value.in?.includes(stored) ||
+              (c.value.startsWith && stored.startsWith(c.value.startsWith)))) ? [row] : [];
+          } },
+        };
+        const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });
+        for (const inputs of [[value], [canonical, canonical + ' x99', value]]) {
+          const { results, legacyPhoneKeysChecked } = await service.checkChannelsWithCoverage(
+            workspaceId, inputs.map(input => ({ type: 'phone', value: input })));
+          assert.equal(legacyPhoneKeysChecked, true);
+          assert.equal(results.length, 1);
+          assert.equal(results[0].suppressed, true, stored);
+          assert.equal(results[0].revocable, false);
+          assert.equal(results[0].valueHash, service.valueHash(canonical));
+        }
+        assert.equal((await service.checkChannels(workspaceId, [{ type, value }]))[0].suppressed, true);
+        assert.equal(await service.isWhatsAppSuppressed(workspaceId, value), true);
+        assert.equal(await service.isWhatsAppSuppressed(workspaceId, canonical), false);
+      }
+    }
+  });
+
   it('filters suppressed main numbers across extensions in published summaries, keeping the adjacent number', async t => {
     useTestKeyring(t);
     const workspaceId = randomUUID();
@@ -226,6 +264,11 @@ describe('BUG-08-backend', () => {
   });
 
   it('retains both flattened legacy keys on read, including main-only lookups and peer channels', () => {
+    for (const value of ['+44 (0)20-7946-0000-12', '0044 20 7946 000012']) {
+      const lookup = buildChannelSuppressionLookup([{ type: 'phone', value }]);
+      assert.equal(lookup('whatsapp', main).suppressed, true, value);
+      assert.equal(lookup('phone', '+442079460001').suppressed, false);
+    }
     const keys = canonicalizeSuppressionValues('phone', [raw]);
     for (const key of [main, ...aliases]) assert.ok(keys.has(key), key);
     for (const value of aliases) {
@@ -257,6 +300,26 @@ describe('BUG-09', () => {
       assert.equal(resolveSamAwardeeCountry('Example Ltd<br>' + tail), expected);
     });
   }
+
+  for (const awardee of [
+    ...['123 MAIN ST', '450 PARK PL', '800 CAPITOL AVE SE', '100 INDUSTRIAL PK', 'PO BOX 100 CR',
+      '100 ROAD GB', 'MAIN ST', 'PARK PL', '101 BROADWAY AI', 'Halifax NS', 'St Johns NL',
+      'Regina SK', 'Charlottetown PE', 'Adelaide SA', 'Victoria VIC', 'Natal RN', 'Recife PE',
+    ].map(line => 'EXAMPLE CORP<br>' + line),
+    'SIEMENS SE', 'MUELLER UG', 'IBERIA SL', 'ACME IT', 'VERTEX AI', 'ACME HR',
+    'IBERIA SAU', 'ACME INC', 'ACME LLC', 'ACME LTD', 'ACME PLC', 'ACME SAS', 'ACME SPA', 'ACME SRL', 'ACME PTY',
+  ]) {
+    it(`requires country evidence for ${awardee}`, () => {
+      assert.equal(resolveSamAwardeeCountry(awardee), 'UNKNOWN');
+    });
+  }
+
+  it('accepts unambiguous ISO3 and explicit US address suffixes', () => {
+    assert.equal(resolveSamAwardeeCountry('Example Ltd GBR'), 'GB');
+    assert.equal(resolveSamAwardeeCountry('Example Ltd<br>Denver CO 80202 USA'), 'US');
+    assert.equal(resolveSamAwardeeCountry('Example Ltd<br>USA'), 'US');
+    assert.equal(resolveSamAwardeeCountry('Example Ltd<br>123 MAIN ST USA'), 'US');
+  });
 
   it('does not infer a country from company suffixes, publisher or place of performance', () => {
     for (const Awardee of ['Example AG', 'Example Co', 'Example AS', 'Example Inc', 'Example Ltd', '']) {
