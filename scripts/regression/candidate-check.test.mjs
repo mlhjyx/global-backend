@@ -204,8 +204,39 @@ test('spdx license scanner handles plural licenses arrays, parenthesized AND/OR 
     "const p = require.resolve('world-countries/index.mjs');",
     "const r = createRequire(import.meta.url)('world-countries/index.mjs');",
     "type Wc = typeof import('world-countries/index.mjs');",
+    "const p2 = () => import(('world-countries/index.cjs'));",
+    "const p3 = () => import('world-countries/index.cjs' as const);",
+    "const p4 = () => import('world-countries/index.cjs' satisfies string);",
+    "const load = createRequire(import.meta.url); const data = load('world-countries/index.cjs');",
   ]) {
     assert.equal(hasPackageImport(ts, snippet, 'sample.ts', 'world-countries'), true, `must catch: ${snippet}`);
   }
   assert.equal(hasPackageImport(ts, "// comment mentioning world-countries/index.mjs\nconst s = 'world-countries';", 'sample.ts', 'world-countries'), false);
+});
+
+test('orphan regression test guard catches unwired scripts/regression/*.test.mjs and ignores comments and local-only allowlist', async () => {
+  const { findOrphanRegressionTests } = await import('../ci-regression-guard.mjs');
+  const paths = new Set([
+    'scripts/regression/candidate-api-e2e.test.mjs',
+    'scripts/regression/wired.test.mjs',
+    'scripts/regression/orphan.test.mjs',
+  ]);
+  const ciYaml = [
+    'steps:',
+    '  - run: |',
+    '      # scripts/regression/orphan.test.mjs',
+    '      node --test scripts/regression/wired.test.mjs',
+  ].join('\n');
+  assert.deepEqual(
+    findOrphanRegressionTests(paths, ciYaml, new Set(['scripts/regression/candidate-api-e2e.test.mjs'])),
+    ['scripts/regression/orphan.test.mjs'],
+  );
+  assert.deepEqual(
+    findOrphanRegressionTests(
+      paths,
+      ciYaml + '\n      node --test scripts/regression/orphan.test.mjs\n',
+      new Set(['scripts/regression/candidate-api-e2e.test.mjs']),
+    ),
+    [],
+  );
 });
