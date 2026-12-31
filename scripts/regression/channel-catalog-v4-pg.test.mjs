@@ -20,7 +20,7 @@ import { discoveryQueryKey, parseDiscoveryQueryReceipt } from '../../apps/api/di
 import { prepareRawSourceBatch } from '../../apps/api/dist/discovery/raw-source-ingestion.js';
 import { persistPreparedRawSourceRecord } from '../../apps/api/dist/discovery/raw-source-writer.js';
 
-const { PrismaClient } = createRequire(new URL('../../apps/api/package.json', import.meta.url))('@prisma/client');
+const { PrismaClient, Prisma } = createRequire(new URL('../../apps/api/package.json', import.meta.url))('@prisma/client');
 let db;
 const cleanup = [];
 async function fixtureUrl(t) {
@@ -228,6 +228,36 @@ test('a full batch of short subscribers with carrier codes fits a single DNC che
   }, tx => tx.suppressionRecord.create({ data: {
     workspaceId, type: 'phone', value: '+86110001234567', reason: 'recipient_request', protectionClass: 'PREFERENCE',
   } })), error => error === rollback);
+});
+
+test('the actual phone candidate query uses bounded index ranges with workspace RLS', async () => {
+  const rollback = new Error('temporary index fixture');
+  await assert.rejects(asApp(async tx => {
+    let query;
+    const service = new OutreachDncService({ withWorkspace: async (_, run) => run({
+      workspace: tx.workspace, suppressionRecord: tx.suppressionRecord,
+      $queryRaw: (...args) => {
+        query = Prisma.sql(...args);
+        return tx.$queryRaw(query);
+      },
+    }) });
+    assert.equal(await service.isWhatsAppSuppressed(workspaceId, '+525512345678'), true);
+    const plan = await tx.$queryRaw`EXPLAIN (ANALYZE, COSTS OFF) ${query}`;
+    const text = plan.map(row => row['QUERY PLAN']).join('\n');
+    assert.match(text, /Index (?:Only )?Scan .*suppression_record_active_phone_prefix_idx/u);
+    assert.match(text, /Index Cond: .*value ~>=~ .*value ~<~/u);
+    assert.doesNotMatch(text, /Seq Scan on suppression_record|Rows Removed by Filter: [1-9]\d{3}/u);
+    throw rollback;
+  }, async tx => {
+    await tx.$executeRaw`
+      INSERT INTO suppression_record (id, workspace_id, type, value, reason, protection_class, updated_at)
+      SELECT gen_random_uuid(), ${workspaceId}::uuid, 'phone',
+        CASE WHEN i = 1 THEN '+5215512345678' ELSE '+5255' || (40000000 + i) END,
+        'recipient_request', 'PREFERENCE', now()
+      FROM generate_series(1, 5000) i
+    `;
+    await tx.$executeRaw`ANALYZE suppression_record`;
+  }), error => error === rollback);
 });
 
 // Roll each temporary approval and Raw back before the idempotency fixture below.

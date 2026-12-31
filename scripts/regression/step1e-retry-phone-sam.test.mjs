@@ -140,15 +140,15 @@ describe('BUG-08-backend', () => {
       workspace: { findUnique: async ({ where }) => where.id === workspaceId ? { id: workspaceId } : null },
       contactPoint: { findMany: async () => [] },
       outreachGlobalSuppression: { findMany: async () => [] },
-      $queryRaw: async () => [],
+      $queryRaw: async (_, prefixes) => Array.isArray(prefixes)
+        ? rows.filter(row => prefixes.some(prefix => row.value.startsWith(prefix))) : [],
       suppressionRecord: {
         findMany: async ({ where }) => {
           assert.equal(where.workspaceId, workspaceId);
           assert.equal(where.revokedAt, null);
           return rows.filter(row => (where.OR ?? [where]).some(clause =>
             (clause.type.in ?? [clause.type]).includes(row.type) &&
-            (!clause.value || clause.value.in?.includes(row.value) ||
-              (clause.value.startsWith && row.value.startsWith(clause.value.startsWith)))));
+            (!clause.value || clause.value.in?.includes(row.value))));
         },
       },
     };
@@ -213,10 +213,11 @@ describe('BUG-08-backend', () => {
       const tx = {
         workspace: { findUnique: async () => ({ id: workspaceId }) },
         // The PG regression exercises the actual digit folding and LIKE predicates.
-        $queryRaw: async () => stored.includes(' ') ? [row] : [],
+        $queryRaw: async (_, prefixes, _id, _workspace, patterns) =>
+          prefixes.some(prefix => stored.startsWith(prefix)) ||
+          patterns.some(pattern => stored.replace(/\D/gu, '').startsWith(pattern.slice(0, -1))) ? [row] : [],
         suppressionRecord: { findMany: async ({ where }) =>
-          where.OR.some(({ value }) => value.in?.includes(stored) ||
-            (value.startsWith && stored.startsWith(value.startsWith))) ? [row] : [] },
+          where.OR.some(({ value }) => value.in?.includes(stored)) ? [row] : [] },
       };
       const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });
       const result = await service.checkChannelsWithCoverage(workspaceId,
@@ -236,15 +237,16 @@ describe('BUG-08-backend', () => {
         const row = { type, value: stored, reason: 'recipient_request' };
         const tx = {
           workspace: { findUnique: async () => ({ id: workspaceId }) },
-          $queryRaw: async () => [],
+          $queryRaw: async (_, prefixes) => {
+            assert.deepEqual(prefixes, [canonical, '+49030123456']);
+            return prefixes.some(prefix => stored.startsWith(prefix)) ? [row] : [];
+          },
           suppressionRecord: { findMany: async ({ where }) => {
             assert.equal(where.workspaceId, workspaceId);
             assert.equal(where.revokedAt, null);
             const clauses = where.OR ?? [where];
-            assert.ok(clauses.every(c => c.value?.in?.length || c.value?.startsWith));
-            assert.deepEqual(clauses.flatMap(c => c.value.startsWith ?? []), [canonical, '+49030123456']);
-            return clauses.some(c => c.type.in.includes(type) && (c.value.in?.includes(stored) ||
-              (c.value.startsWith && stored.startsWith(c.value.startsWith)))) ? [row] : [];
+            assert.ok(clauses.every(c => c.value?.in?.length));
+            return clauses.some(c => c.type.in.includes(type) && c.value.in.includes(stored)) ? [row] : [];
           } },
         };
         const service = new OutreachDncService({ withWorkspace: async (_, run) => run(tx) });

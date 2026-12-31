@@ -151,21 +151,31 @@ async function phoneSuppressionClauses(
     for (const key of canonicalizeSuppressionValues('phone', rawInputs ?? [value])) exact.add(key);
   }
 
-  // Both old and new writers store +digits. The schema also admits formatted
-  // imports. Only the partial index of non-canonical rows needs digit folding.
-  const formatted = await tx.$queryRaw<{ value: string }[]>`
+  // Under RLS, LIKE alone cannot drive an index scan. Use the leakproof
+  // text_pattern_ops bounds for each +digits prefix, then recheck LIKE.
+  // ':' sorts just after '9'. Carrier wildcards expand to their digit bounds.
+  // OFFSET 0 keeps each range probe correlated with its own prefix.
+  const candidates = await tx.$queryRaw<{ value: string }[]>`
+    SELECT hit.value
+    FROM unnest(${[...prefixes]}::text[]) AS probe(prefix)
+    CROSS JOIN LATERAL (
+      SELECT value FROM suppression_record
+      WHERE workspace_id = ${workspaceId}::uuid AND revoked_at IS NULL
+        AND type IN ('phone', 'whatsapp')
+        AND value ~>=~ replace(probe.prefix, '_', '0')
+        AND value ~<~ (replace(probe.prefix, '_', '9') || ':')
+        AND value LIKE (probe.prefix || '%')
+      OFFSET 0
+    ) AS hit
+    UNION ALL
     SELECT value FROM suppression_record
     WHERE workspace_id = ${workspaceId}::uuid AND revoked_at IS NULL
       AND type IN ('phone', 'whatsapp') AND value !~ '^[+][0-9]+$'
       AND regexp_replace(regexp_replace(normalize(value, NFKC), '^.*[?&]phone=', '', 'i'),
-        '[^0-9]', '', 'g') LIKE ANY (ARRAY[${Prisma.join([...patterns].flatMap(p => [p, '00' + p]))}])
+        '[^0-9]', '', 'g') LIKE ANY (${[...patterns].flatMap(p => [p, '00' + p])}::text[])
   `;
-  for (const row of formatted) exact.add(row.value);
-  const type = { in: ['phone', 'whatsapp'] };
-  return [
-    { type, value: { in: [...exact] } },
-    ...[...prefixes].map(startsWith => ({ type, value: { startsWith } })),
-  ];
+  for (const row of candidates) exact.add(row.value);
+  return [{ type: { in: ['phone', 'whatsapp'] }, value: { in: [...exact] } }];
 }
 
 export interface WorkspaceChannelCheckResult {
