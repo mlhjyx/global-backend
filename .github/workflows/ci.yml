@@ -118,6 +118,7 @@ jobs:
           node --test scripts/regression/employee-confirmation-evidence.test.mjs
           node --import tsx --test apps/api/src/skills/packs/vertical/vertical-pack.registry.test.ts
           node --test scripts/regression/employee-discovery-protection.test.mjs
+          node --test scripts/regression/floor-guard.test.mjs
           node --test scripts/regression/step1e-domain-stream-industry.test.mjs scripts/regression/step1e-retry-phone-sam.test.mjs
           node scripts/regression/contact-avatar.mjs offline
           node scripts/supply-chain-source-policy.mjs validate-sources --repository-root "$PWD"
