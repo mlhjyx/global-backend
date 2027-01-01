@@ -420,15 +420,17 @@ class ExecuteTaskRefDto {
   taskRunId!: string;
 }
 
-const INVESTIGATION_TARGET_SCHEMA = { oneOf: [
-  { type: 'integer', enum: DISCOVERY_DELIVERY_TARGETS.filter(target => typeof target === 'number') },
-  { type: 'string', enum: ['all'] },
-] };
+// Readers may encounter historical and future integer tiers. Only the write DTO
+// controls which targets the caller may request.
+const RUN_TARGET_SCHEMA = {
+  oneOf: [{ type: 'integer' }, { type: 'string', enum: ['all'] }],
+  description: '引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。',
+};
 const MANDATE_VERSION_SCHEMA = { type: 'integer' as const, minimum: 1, maximum: MAX_DISCOVERY_MANDATE_VERSION };
 
 class ExecuteQueryPlanDto implements DiscoveryDeliveryOptions {
   @ApiPropertyOptional({
-    ...INVESTIGATION_TARGET_SCHEMA,
+    enum: DISCOVERY_DELIVERY_TARGETS,
     description: '引擎调查目标数。all 表示按候选耗尽继续。1000 仅允许重放已有执行。',
   })
   @ValidateIf((_object, value) => value !== undefined)
@@ -690,7 +692,7 @@ export class DiscoveryController {
       verticalPackSnapshot: { ...verticalPackSnapshotSchema, nullable: true },
       stats: {
         type: 'object', additionalProperties: true, properties: {
-          deliveryTarget: INVESTIGATION_TARGET_SCHEMA,
+          deliveryTarget: RUN_TARGET_SCHEMA,
           deliveryMode: { type: 'string', enum: [...DISCOVERY_DELIVERY_MODES] },
           mandateVersion: MANDATE_VERSION_SCHEMA,
           streamingQualification: {
@@ -701,7 +703,7 @@ export class DiscoveryController {
             type: 'object', description: '锁定后仅提供交付摘要，省略公司 ID、核实修订及内部授权信息。',
             properties: {
               version: { type: 'string' },
-              deliveryTarget: INVESTIGATION_TARGET_SCHEMA,
+              deliveryTarget: RUN_TARGET_SCHEMA,
               lockedAt: { type: 'string', format: 'date-time' },
               lockedCount: LOSS_COUNT, resumedCount: LOSS_COUNT, verifiedCount: LOSS_COUNT,
               additionalCount: LOSS_COUNT, unavailableCount: LOSS_COUNT, overTechnicalLimit: LOSS_COUNT,

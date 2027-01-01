@@ -109,6 +109,8 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 #### 小批委托执行
 
+请求的 `deliveryTarget` 使用混合枚举，数字按 JSON 数值发送，只有 `all` 使用字符串。运行详情中 `stats.deliveryTarget` 和 `stats.streamingDelivery.deliveryTarget` 允许读回整数或 `all`。读取方应能处理新增档位，发起新请求仍需按当前可选档位校验。
+
 `POST /query-plans/{planId}/execution-preview` 与 `POST /query-plans/{planId}/execute` 使用相同调查目标。当指定 `deliveryTarget` 时，新运行接受数值 `3/5/10/20/50/100/200/500` 或字符串 `all`。省略时目标为 100。绝对档位 1000 可读回，也可凭原授权与相同绑定重放已有的受理或拒绝回执。用新键请求 1000 会返回 `400 DISCOVERY_DELIVERY_TARGET_HISTORICAL_ONLY`。引擎调查目标、商业购买数量、验收合格单元独立核算。`RESEARCH_ONLY` 记录的 `billable` 始终为 false。
 
 `deliveryMode` 可省略或传 `STANDARD`、`SMALL_BATCH_PILOT`、`MANDATE_BOUND`。`mandateVersion` 可省略或传 1 至 2147483647 的整数。传任一字段时，从原摘要的前七个值出发，依次追加以下内容后对 UTF-8 JSON 数组计算 SHA-256。两个字段都省略时保持 v1 的原结构和摘要。

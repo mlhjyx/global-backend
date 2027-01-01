@@ -9,6 +9,7 @@ import Ajv from 'ajv/dist/2020.js';
 import { load } from 'js-yaml';
 import { WEBSITE_CLAIM_TYPES } from '../apps/api/dist/claim/website-claim-types.js';
 import { AI_TASKS } from '../apps/api/dist/ai-tasks/task-registry.js';
+import { DISCOVERY_DELIVERY_TARGETS } from '../apps/api/dist/discovery/delivery-target.js';
 import { discoveryExecutionDigest } from '../apps/api/dist/discovery/discovery-execution-metadata.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -54,6 +55,16 @@ if (historical.size) {
 for (const key of Object.keys(classes)) check(seen.has(key), 'unregistered provider ' + key);
 
 const { paths, components } = json('packages/contracts/openapi/openapi.json');
+// Preserve the flat request enum and the open response types across tier changes.
+const targetInput = components.schemas.ExecuteQueryPlanDto.properties.deliveryTarget;
+check(!targetInput.type && !targetInput.oneOf && isDeepStrictEqual(targetInput.enum, DISCOVERY_DELIVERY_TARGETS),
+  'execute and preview require a mixed enum of numeric targets and all');
+const runStats = paths['/api/v1/discovery-runs/{runId}'].get.responses[200].content['application/json']
+  .schema.properties.data.properties.stats.properties;
+for (const field of [runStats.deliveryTarget, runStats.streamingDelivery.properties.deliveryTarget]) {
+  check(isDeepStrictEqual(field.oneOf, [{ type: 'integer' }, { type: 'string', enum: ['all'] }]),
+    'run readers must accept historical and new integer targets or all');
+}
 const verticalCatalog = paths['/api/v1/vertical-packs'];
 check(isDeepStrictEqual(Object.keys(verticalCatalog), ['get']) &&
   isDeepStrictEqual(verticalCatalog.get['x-required-scopes'], ['acquisition:read']) &&
