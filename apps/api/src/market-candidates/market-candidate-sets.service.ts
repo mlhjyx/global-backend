@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import { eligibleWebsiteType } from '../claim/website-claim-types';
 import {
   hasValidDocumentClaimApprovalAudit,
@@ -136,7 +137,7 @@ export class MarketCandidateSetsService {
       version: null, status: null, digest: '', contentHash: null, parentId: null, parentContentHash: null, position: null, sourceDate: null };
     if (reference.kind === 'OFFERING') {
       if (lock) await tx.$queryRaw`SELECT id FROM offering WHERE id=${id}::uuid AND company_id=${companyId}::uuid FOR SHARE`;
-      const row = await tx.offering.findUnique({ where: { id } });
+      const row = await tx.offering.findUnique({ where: { id, ...LEGACY_OFFERING_SCOPE } });
       if (!row || row.companyId !== companyId) return null;
       return { ...base, digest: documentHash({ name: row.name, description: row.description, attributes: row.attributes,
         source: row.source, sourceUrl: row.sourceUrl, evidence: row.evidence, confidence: row.confidence }), sourceDate: row.createdAt.toISOString() };

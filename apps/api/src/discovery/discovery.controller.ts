@@ -1,3 +1,4 @@
+import { verticalPackSnapshotSchema } from './vertical-pack-snapshot';
 import { AllowImageContactReview, REVIEW_KINDS, REVIEW_BASES } from '../auth/image-contact-review';
 import { parsePublishedNumberTarget } from './published-number-claim';
 import {
@@ -659,6 +660,7 @@ export class DiscoveryController {
       planId: { type: 'string', format: 'uuid' },
       icpId: { type: 'string', format: 'uuid' },
       status: { type: 'string' },
+      verticalPackSnapshot: { ...verticalPackSnapshotSchema, nullable: true },
       stats: {
         type: 'object', additionalProperties: true, properties: {
           deliveryTarget: { oneOf: [{ type: 'integer', enum: [100, 200, 500, 1000] }, { type: 'string', enum: ['all'] }] },
@@ -730,6 +732,7 @@ export class DiscoveryController {
       planId: run.planId,
       icpId: run.icpId,
       status: run.status,
+      verticalPackSnapshot: run.verticalPackSnapshot ?? null,
       stats: queryDiagnosticsForRead(run.stats),
       taskRef: run.taskRef ?? null,
       phases: run.phases ?? null,

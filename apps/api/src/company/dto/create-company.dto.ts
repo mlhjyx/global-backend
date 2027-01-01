@@ -1,16 +1,21 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsEmail,
+  IsObject,
   IsOptional,
   IsString,
   IsUrl,
   Length,
   Matches,
   MaxLength,
+  ValidateIf,
+  ValidateNested,
 } from 'class-validator';
+import { UniqueOfferingDto } from './unique-offering.dto';
 
 /**
  * 建档入参（D7/D16/D17，2026-11-02）：注册引导的六项事实直接落到 CompanyProfile。
@@ -71,6 +76,21 @@ export class CreateCompanyDto {
   @IsString({ each: true })
   @Length(1, 120, { each: true })
   products?: string[];
+
+  @ApiPropertyOptional({
+    type: [UniqueOfferingDto],
+    minItems: 1,
+    maxItems: MAX_ONBOARDING_PRODUCTS,
+    description: '按作品编号登记孤品草稿。允许显示名相同，工作区内物理编号重复返回 409。',
+  })
+  @ValidateIf((_dto, value: unknown) => value !== undefined)
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_ONBOARDING_PRODUCTS)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => UniqueOfferingDto)
+  uniqueOfferings?: UniqueOfferingDto[];
 
   @ApiPropertyOptional({
     example: 'sales@acme-tech.com',

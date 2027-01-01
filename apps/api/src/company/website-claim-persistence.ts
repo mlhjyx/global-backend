@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { isEligibleSellerOfferingUrl, isOfferingPage, sellerWebsiteUrlKey } from '../adapters/site-links';
 import { revokedClaimSourceTextKey } from '../claim/profile-claim-drafts';
+import { isUniqueOfferingStorageName, LEGACY_OFFERING_SCOPE } from './offering-identity';
 import { readSelectionMarker, type OfferingSelectionMarker } from './offering-selection';
 import { isSellerMarketplaceStoreUrl } from './seller-source-allowlist';
 import { describeWebsiteIndustry } from './understanding-industry';
@@ -650,6 +651,7 @@ export async function replaceFastWebsiteArtifactsWithDeep(
           }).offerings
         : rawOfferings;
     for (const offering of effectiveOfferings) {
+      if (isUniqueOfferingStorageName(offering.name)) continue;
       if (!hasReviewableWebsiteOfferingEvidence(offering, { sourceUrl: url, website })) continue;
       const key = normalizeOfferingKey(offering.name);
       if (!key) continue;
@@ -674,7 +676,7 @@ export async function replaceFastWebsiteArtifactsWithDeep(
   }
 
   const existingOfferings = await tx.offering.findMany({
-    where: { companyId },
+    where: { companyId, ...LEGACY_OFFERING_SCOPE },
     select: {
       id: true,
       name: true,

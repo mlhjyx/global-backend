@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import { ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { readSelectionMarker } from '../company/offering-selection';
@@ -14,7 +15,7 @@ export async function loadConfirmedIcpProducts(
   tx: Prisma.TransactionClient, workspaceId: string, icp: IcpScope,
 ): Promise<Map<string, string> | null> {
   const live = await tx.offering.findMany({
-    where: { workspaceId, companyId: icp.companyId },
+    where: { workspaceId, companyId: icp.companyId, ...LEGACY_OFFERING_SCOPE },
     select: { id: true, name: true, description: true, attributes: true },
   });
   const scope = readFrozenProductScope(icp.companyAttributes, icp.companyId, live.length);

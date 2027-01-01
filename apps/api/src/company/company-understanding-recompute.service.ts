@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from './offering-identity';
 import {
   BadRequestException,
   ConflictException,
@@ -96,7 +97,7 @@ export class CompanyUnderstandingRecomputeService {
 
       const [offerings, docs] = await Promise.all([
         tx.offering.findMany({
-          where: { companyId },
+          where: { companyId, ...LEGACY_OFFERING_SCOPE },
           select: { name: true, attributes: true },
         }),
         tx.sellerDocument.findMany({

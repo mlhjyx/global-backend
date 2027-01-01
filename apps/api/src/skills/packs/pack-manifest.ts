@@ -78,6 +78,60 @@ export interface DataSourceRule {
   readonly approval: "none" | "ops";
 }
 
+export type CatalogObjectKind = "sku" | "unit" | "unique" | "service" | "capability" | "project";
+export type CounterpartyKind = "org" | "person" | "group";
+export type VerticalArchetypeMode = "engineering_spec" | "cultural_provenance";
+
+export interface VerticalProfile {
+  readonly id: string;
+  readonly supply: {
+    readonly identityKind: CatalogObjectKind;
+    readonly schemaRef: string;
+    readonly conditionSetRef: string;
+    readonly evidenceTemplateRefs: readonly string[];
+    readonly availabilityPolicyRef: string;
+  };
+  readonly buyers: {
+    readonly eligiblePartyKinds: readonly CounterpartyKind[];
+    readonly eligibleEntityClasses: readonly (
+      "commercial_corp" | "registered_nonprofit_charity" | "cultural_institution_museum" |
+      "design_practice" | "private_inbound_person"
+    )[];
+    readonly roleRefs: readonly string[];
+    readonly authorityProofRefs: readonly string[];
+    readonly exclusionRuleRefs: readonly string[];
+  };
+  readonly sources: readonly {
+    readonly sourceRef: string;
+    readonly purposeRef: string;
+    readonly stage: "S0" | "S2" | "S3" | "S5" | "S6";
+  }[];
+  readonly compliance: {
+    readonly policyTemplateRefs: readonly string[];
+    readonly permittedRouteCandidates: readonly string[];
+  };
+  readonly ui: readonly {
+    readonly slot: "SUMMARY" | "EVIDENCE" | "DETAIL" | "ACTION";
+    readonly componentRef: string;
+    readonly dataProjectionRef: string;
+  }[];
+  readonly delivery: {
+    readonly unit: "BUYING_UNIT" | "PROJECT" | "VERIFIED_PERSON" | "QUALIFIED_INQUIRY" | "CONFIRMED_APPOINTMENT";
+    /** Catalog information. Discovery admission keeps its own current contract. */
+    readonly allowedBatchSizes: readonly number[];
+    readonly acceptancePolicyRef: string;
+  };
+}
+
+export interface VerticalPackV1 {
+  readonly schemaVersion: "vertical-pack/v1";
+  readonly archetypeMode: VerticalArchetypeMode;
+  readonly profiles: readonly VerticalProfile[];
+  readonly ontologyRef: string;
+  readonly translationsRef: string;
+  readonly evaluationSuiteRef: string;
+}
+
 export interface GrowthMotionRule {
   readonly id: string;
   readonly motion: string;
@@ -170,6 +224,15 @@ export interface PackManifest {
   readonly rules: readonly PackRule[];
   readonly sources: readonly PackSourceRef[];
   readonly exitPlan: string;
+  readonly parentPack?: string | null;
+  readonly vertical?: VerticalPackV1;
+}
+
+export interface IndustryPackWithVerticalV1 extends PackManifest {
+  readonly packType: "industry";
+  readonly priorityClass: "industry";
+  readonly rules: readonly IndustryRule[];
+  readonly sources: readonly [PackSourceRef, ...PackSourceRef[]];
 }
 
 export type PackIssueSeverity = "error" | "warning";
@@ -244,6 +307,14 @@ export function validatePackManifest(
       "PACK_NOTICE_MISSING",
       "imported/content packs must carry a notice (>=20 chars) with source and changes",
     );
+  }
+
+  const profileIds = new Set<string>();
+  for (const profile of manifest.vertical?.profiles ?? []) {
+    if (profileIds.has(profile.id)) {
+      error("PACK_VERTICAL_PROFILE_ID_DUPLICATE", `duplicate vertical profile id: ${profile.id}`);
+    }
+    profileIds.add(profile.id);
   }
 
   const ruleIds = new Set<string>();

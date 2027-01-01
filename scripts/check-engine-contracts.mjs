@@ -54,6 +54,17 @@ if (historical.size) {
 for (const key of Object.keys(classes)) check(seen.has(key), 'unregistered provider ' + key);
 
 const { paths, components } = json('packages/contracts/openapi/openapi.json');
+const verticalCatalog = paths['/api/v1/vertical-packs'];
+check(isDeepStrictEqual(Object.keys(verticalCatalog), ['get']) &&
+  isDeepStrictEqual(verticalCatalog.get['x-required-scopes'], ['acquisition:read']) &&
+  verticalCatalog.get.parameters.every(p => !p.required), 'vertical directory must be read-only and use the authenticated workspace');
+const planInput = components.schemas.GenerateWithAttemptDto;
+const verticalFields = ['packKey', 'version', 'digest', 'profileId'];
+for (const dto of [planInput, components.schemas.QueryPlanDto, components.schemas.ConfirmationSummaryDto]) {
+  const snapshot = dto.properties.verticalPackSnapshot;
+  check(!dto.required?.includes('verticalPackSnapshot') && snapshot.additionalProperties === false &&
+    isDeepStrictEqual(snapshot.required, verticalFields), 'vertical profile must be optional with all four snapshot fields');
+}
 const deliveryChannels = json('packages/contracts/events/payloads/lead-qualified.v2.schema.json').properties.company_channels;
 const refreshChannels = json('packages/contracts/events/payloads/lead-qualified-contacts-refreshed.v1.schema.json').properties.company_channels;
 check(refreshChannels.$ref === 'lead-qualified.v2.schema.json#/properties/company_channels',

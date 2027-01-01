@@ -1,3 +1,4 @@
+import { activePlanPack } from './vertical-pack-snapshot';
 import { avatarLinks } from '../contact-avatar/store';
 import { previousDelivery } from './delivery-binding';
 import { mayRequestRunContacts } from './run-contact-permission';
@@ -286,6 +287,7 @@ export class DiscoveryService {
       if (binding && ctx.discoveryV3Task?.dispatchNotAfter) await assertDispatchWindow(tx, ctx.discoveryV3Task.dispatchNotAfter);
       const run = await tx.discoveryRun.create({ data: {
         id: runId,
+        ...activePlanPack(plan.verticalPackSnapshot),
         stats: { deliveryTarget: target, ...prior },
         ...(checked && binding ? { confirmationId: binding.confirmationId, icpSnapshotVersion: 1,
           icpSnapshot: checked.snapshot(runId) as Prisma.InputJsonObject } : {}),

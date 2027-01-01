@@ -79,3 +79,7 @@ pnpm --filter @global/api build
 ## 镜像发布与文档
 
 提交前查[贡献指南](CONTRIBUTING.md)。合入主线后，在获准窗口按完整提交号构建、冒烟和切换，分别核对 API 和 Worker。见工作区 RUNBOOK §2 与[镜像发布及回退](docs/backend/ci-merge-automation.md#镜像发布)。行为变化同步对应专题和[文档索引](docs/README.md)。
+
+### 行业包与供给版本
+
+[行业包与孤品接口](packages/contracts/README.md#step-2--part-1-行业包快照)说明了版本选择、历史计划兼容和部署顺序。[行业包注册器](apps/api/src/skills/packs/vertical/vertical-pack.registry.ts)在现有 Pack v1 校验后登记光伏 BOS、储能、唐卡原作和委托创作。旧供给继续按企业和名称写入，数据库为新增与变更的供给保存不可改写的修订快照。

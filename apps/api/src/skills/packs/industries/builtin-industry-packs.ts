@@ -1,5 +1,6 @@
 import { hasProductTerm } from "../../../discovery/product-intent";
 import type { IndustryRule, PackManifest } from "../pack-manifest";
+import { culturalFineArtRoot } from "../vertical/tibetan-thangka-pack";
 
 /**
  * 声明式内置行业知识包目录（树状继承：child -> parent -> general_b2b）。
@@ -406,6 +407,14 @@ export const BUILTIN_INDUSTRY_PACKS: readonly BuiltinIndustryPackEntry[] = Objec
     }),
     content: "医疗器械行业包：面向持证医疗分销商与医疗设备进口商，内置 MDR/FDA/ISO 13485 合规与行业目录排除。",
   },
+  {
+    slug: "cultural_fine_art",
+    packKey: culturalFineArtRoot.packKey,
+    parentSlug: null,
+    matchKeywords: [],
+    manifest: culturalFineArtRoot,
+    content: culturalFineArtRoot.description,
+  },
 ]);
 
 const BY_SLUG = new Map<string, BuiltinIndustryPackEntry>(
@@ -452,7 +461,8 @@ export function resolveIndustryInheritanceChain(
   const chain: PackManifest[] = [];
   const visited = new Set<string>();
   let current: string | null = leafSlug.trim().toLowerCase().replace(/^industry\./u, "");
-  while (current && !visited.has(current)) {
+  while (current) {
+    if (visited.has(current)) throw new Error(`Circular industry pack inheritance at industry.${current}`);
     visited.add(current);
     const extra: { readonly manifest: PackManifest; readonly parentSlug: string | null } | undefined =
       extraBySlug?.get(current);
@@ -462,7 +472,10 @@ export function resolveIndustryInheritanceChain(
       continue;
     }
     const builtin = BY_SLUG.get(current);
-    if (!builtin) break;
+    if (!builtin) {
+      if (chain.length > 0) throw new Error(`Unknown industry parent pack industry.${current}`);
+      break;
+    }
     chain.push(builtin.manifest);
     current = builtin.parentSlug;
   }

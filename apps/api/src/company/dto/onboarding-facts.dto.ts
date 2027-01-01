@@ -1,17 +1,23 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsEmail,
   IsInt,
+  IsObject,
   Min,
   IsOptional,
   IsString,
   Length,
   Matches,
   MaxLength,
+  ValidateIf,
+  ValidateNested,
 } from 'class-validator';
 import { MAX_ONBOARDING_PRODUCTS } from './create-company.dto';
+import { UniqueOfferingDto } from './unique-offering.dto';
 
 /**
  * 注册引导完成（注册即建档第 1 步，2026-11-10）：把客户在理解预览里勾选的事实
@@ -21,7 +27,7 @@ import { MAX_ONBOARDING_PRODUCTS } from './create-company.dto';
  * 避免理解回填稍后覆盖客户选择。本端点只写卖家事实，零模型调用。
  */
 export class OnboardingFactsDto {
-  @ApiPropertyOptional({ minimum: 1, description: '读取时的档案版本。ACTIVE 仅可提交 products 和此必填版本。' })
+  @ApiPropertyOptional({ minimum: 1, description: '读取时的档案版本。ACTIVE 更新产品或登记孤品时必填。' })
   @IsOptional()
   @IsInt()
   @Min(1)
@@ -75,6 +81,21 @@ export class OnboardingFactsDto {
   @IsString({ each: true })
   @Length(1, 120, { each: true })
   products?: string[];
+
+  @ApiPropertyOptional({
+    type: [UniqueOfferingDto],
+    minItems: 1,
+    maxItems: MAX_ONBOARDING_PRODUCTS,
+    description: '追加按编号识别的孤品草稿。既有孤品和旧产品选择保留。',
+  })
+  @ValidateIf((_dto, value: unknown) => value !== undefined)
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_ONBOARDING_PRODUCTS)
+  @IsObject({ each: true })
+  @ValidateNested({ each: true })
+  @Type(() => UniqueOfferingDto)
+  uniqueOfferings?: UniqueOfferingDto[];
 
   @ApiPropertyOptional({
     example: 'sales@acme-tech.com',

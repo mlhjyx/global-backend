@@ -50,3 +50,9 @@ Step 1C 的 PR 先合 Backend，再合 Gain-SaaS。引擎默认关闭新增门�
 PR 的 CI 使用固定版本 `oasdiff` 对比 PR 合并提交的第一父提交与合并结果中的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。确需破坏性变更时，给引擎 PR 加 `breaking-api` 标签跳过此项。
 
 下线或破坏性修改 SaaS 在用的接口时，先在 `gain-saas` 停止调用该接口、更新 `used-operations.json`，并合入部署上线。然后再开引擎 PR 删除或修改对应接口，并加上 `breaking-api` 标签。
+
+### Step 2 · Part 1 行业包快照
+
+先合入并部署 Backend，再更新 Gain-SaaS 的客户端和选择器。旧客户端可省略行业包。带有 `acquisition:read` 的工作空间成员可读 `GET /api/v1/vertical-packs`，从 `data.items` 选择一个配置。新建查询计划时，`verticalPackSnapshot` 仅传该项的 `packKey`、`version`、`digest`、`profileId`。服务端核对登记版本与内容摘要，拒绝额外字段或失效选择。切换配置应生成新计划，已确认的执行范围绑定原快照。历史回执继续显示原始版本，未选包的旧计划和运行读为 `null`。目录不授予来源访问、外联或履约许可。
+
+建档和补录支持 `uniqueOfferings` 数组，每项填写 `name`、`identityNamespace`、`identityKey`。同一工作空间内，同一命名空间的活跃编号冲突返回 409。用 `GET /api/v1/companies/{companyId}/offerings?includeUnique=true` 查看含孤品的清单。旧名称键仍保留，孤品展示名独立保存，默认产品列表与旧名称选择仅处理普通供给。两次迁移按序执行，应用回退时保留增量列、版本表和触发器。

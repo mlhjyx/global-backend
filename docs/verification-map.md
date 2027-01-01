@@ -11,3 +11,7 @@
 | 获客 / 联系人头像 / 停权保护 | `node scripts/agent-check.mjs --mode full --json --base <BASE_SHA>`（含 `discovery-stop`、`contact-avatar`、`employee-discovery-protection`、`employee-confirmation-evidence`） | 隔离数据库 + Temporal + 可计数替身验证停止/在途入账/跨空间拒读 | 禁止在多来源查询中以单一来源失败抹掉其他来源证据；修改共享热点 `apps/api/src/temporal/discovery.streaming.activities.ts` 须唯一写入人 |
 | 数据库迁移 / Prisma Schema | `pnpm --filter @global/db generate` + 临时 PostgreSQL 真迁移 | 新旧双版本兼容与行级隔离（RLS）复核 | 严禁对真实库无授权迁移 |
 | 依赖新增 / 数据表替换 | `node scripts/check-repository.mjs <BASE_SHA>` + 核查 `node_modules/<pkg>/package.json` 许可证字段 | 实测替换前后边界输入（如 `.com.my`、多字节 UTF-8、分机号、非英文回信） | 警惕 `ODbL`/`GPL`/`LGPL`/`CC BY-SA`/`CC BY-NC` 传染，禁止手搓复写已装库（`tldts`/`libphonenumber-js`/`csv-parse`/`LinkeDOM`） |
+
+## Step 2 · Part 1
+
+在根目录运行 `node --import tsx --test apps/api/src/skills/packs/vertical/vertical-pack.registry.test.ts` 验证新旧 Pack 的结构、继承和停用。构建 API 后运行 `node --test --test-concurrency=1 scripts/regression/{offering-v2,step2-data-model-pg,vertical-plan-pg,employee-confirmation-evidence}.test.mjs`。前三组在隔离 PostgreSQL 中验证四处写入、同名孤品、版本、跨空间权限、并发预留、清理、计划确认与运行回读，最后一组核对受管确认摘要与重放。模型输出和来源库存使用替身。前向迁移的增量清理计数只统计新租户表，全库审计仍单列主干已有的清理回执。

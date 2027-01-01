@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import { lockCompanyProfile } from '../company/understanding-state';
 import { isWebsiteClaimType, requiresTypeReview } from './website-claim-types';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
@@ -722,7 +723,7 @@ export class ClaimService {
         select: { industry: true, targetMarkets: true },
       });
       const offerings = await tx.offering.findMany({
-        where: { companyId },
+        where: { companyId, ...LEGACY_OFFERING_SCOPE },
         select: { name: true },
         orderBy: { createdAt: 'asc' },
       });

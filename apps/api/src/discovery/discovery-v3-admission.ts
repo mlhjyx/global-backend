@@ -1,3 +1,4 @@
+import { activePlanPack } from './vertical-pack-snapshot';
 import { BadRequestException, ConflictException, GoneException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { DiscoveryRun, Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
@@ -103,8 +104,8 @@ export async function admitDiscoveryV3(
   // This check performs no writes. Already committed requests remain readable during shutdown.
   const readyForNewAdmission = await options.runtime?.readyForNewAdmission().catch(() => false) ?? false;
   return prisma.withWorkspace(workspaceId, async (tx) => {
-    const [plan] = await tx.$queryRaw<Array<{ id: string; icpId: string; status: string; queries: Prisma.JsonArray }>>`
-      SELECT id, icp_id AS "icpId", status, queries
+    const [plan] = await tx.$queryRaw<Array<{ id: string; icpId: string; status: string; queries: Prisma.JsonArray; verticalPackSnapshot: Prisma.JsonValue }>>`
+      SELECT id, icp_id AS "icpId", status, queries, vertical_pack_snapshot AS "verticalPackSnapshot"
       FROM public.discovery_query_plan WHERE workspace_id=${workspaceId}::uuid AND id=${planKey}::uuid
       FOR UPDATE
     `;
@@ -165,6 +166,7 @@ export async function admitDiscoveryV3(
     const run = await tx.discoveryRun.create({
       data: {
         workspaceId, planId: planKey, icpId: plan.icpId, status: 'QUEUED',
+        ...activePlanPack(plan.verticalPackSnapshot),
         materializationContractVersion: DISCOVERY_COMPANY_MATERIALIZATION_CONTRACT_VERSION,
         executionContractVersion: 3, v3AttemptId: attemptId, v3RequestSha256: requestSha256,
         v3RequestedBy: ctx.userId, v3FirstAdmission: !prior, v3TaskQueue: options.taskQueue,

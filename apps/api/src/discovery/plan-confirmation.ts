@@ -42,6 +42,7 @@ function displaySummary(value: Prisma.JsonValue) {
   if (productRequirements !== undefined && !validRequirements(productRequirements)) scopeConflict('INVALID_PLAN');
   return { sellerCompanyId, confirmedProducts, markets, sources, buyerRoleLimit, queryCount,
     ...(productRequirements !== undefined ? { productRequirements } : {}),
+    ...(value.verticalPackSnapshot != null ? { verticalPackSnapshot: value.verticalPackSnapshot } : {}),
     ruleCount, exclusionCount, estimatedVolume, estimatedCostCents };
 }
 

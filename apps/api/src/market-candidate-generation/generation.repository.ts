@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import { eligibleWebsiteType } from '../claim/website-claim-types';
 import type { MarketCandidateGenerationAttempt } from '@prisma/client';
 import { ExecutionControlError } from "../execution-limits/execution-control-error";
@@ -281,6 +282,7 @@ export class MarketCandidateGenerationRepository {
       const offerings = await tx.offering.findMany({
         where: {
           ...where,
+          ...LEGACY_OFFERING_SCOPE,
           ...(selection.offeringIds === undefined
             ? {}
             : { id: { in: selection.offeringIds } }),
@@ -350,6 +352,7 @@ export class MarketCandidateGenerationRepository {
     const offerings = await tx.offering.findMany({
       where: {
         ...where,
+        ...LEGACY_OFFERING_SCOPE,
         ...(selection.offeringIds === undefined
           ? {}
           : { id: { in: selection.offeringIds } }),

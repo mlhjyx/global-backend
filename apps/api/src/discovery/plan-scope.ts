@@ -1,3 +1,4 @@
+import { activePlanPack } from './vertical-pack-snapshot';
 import type { DiscoveryProviderRegistry } from './provider.registry';
 import { planQueryRoutes, planQuerySourceHints } from './plan-query-sources';
 import { BadRequestException } from '@nestjs/common';
@@ -99,6 +100,7 @@ export async function readPlanScope(tx: Prisma.TransactionClient, ctx: RequestCo
   const normalizedMarkets = { allowed: [...marketsNow.allowed].sort(), excluded: [...marketsNow.excluded].sort() };
   const productRequirements = readProductRequirements(profile.companyAttributes);
   const summary = {
+    ...activePlanPack(plan.verticalPackSnapshot),
     ...(productRequirements.length ? { productRequirements } : {}),
     sourceKeysByQuery, sellerCompanyId: icp.companyId, confirmedProducts: [...products.values()].sort(),
     markets: [...markets].sort(), sources: [...sources].sort(), queryCount: plan.queries.length,

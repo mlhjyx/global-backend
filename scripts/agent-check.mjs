@@ -136,6 +136,12 @@ function runChecks({ changed, base, head }) {
         add('api-lint', run('pnpm', ['--fail-if-no-match', '--filter', '@global/api', 'lint'], { timeoutMs: 180_000 }));
         add('step1e-domain-stream-industry', run(process.execPath, ['--test', 'scripts/regression/step1e-domain-stream-industry.test.mjs']));
         add('step1e-retry-phone-sam', run(process.execPath, ['--test', 'scripts/regression/step1e-retry-phone-sam.test.mjs']));
+        add('vertical-pack-registry', run(process.execPath, [
+          '--import', 'tsx', '--test', 'apps/api/src/skills/packs/vertical/vertical-pack.registry.test.ts',
+        ]));
+        add('step2-data-model', run(process.execPath, [
+          '--test', '--test-concurrency=1', 'scripts/regression/offering-v2.test.mjs', 'scripts/regression/step2-data-model-pg.test.mjs', 'scripts/regression/vertical-plan-pg.test.mjs',
+        ], { timeoutMs: 360_000, env: { DATABASE_URL: undefined } }));
         add('channel-catalog-v4-pg', run(process.execPath, [
           '--test', 'scripts/regression/channel-catalog-v4-pg.test.mjs',
         ], { timeoutMs: 360_000, env: { DATABASE_URL: undefined } }));

@@ -4,10 +4,12 @@ import {
   Controller,
   ConflictException,
   Delete,
+  DefaultValuePipe,
   Get,
   Headers,
   HttpCode,
   Param,
+  ParseBoolPipe,
   ParseUUIDPipe,
   Patch,
   Post,
@@ -383,8 +385,8 @@ export class CompanyController {
   @ApiOperation({
     summary: '写入建档事实或更新已生效档案的产品选择',
     description:
-      'ACTIVE 只接受 products 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网；' +
-      'industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。' +
+      'ACTIVE 只接受 products、uniqueOfferings 和 expectedVersion，版本不符返回 409。DRAFT/REVIEW 可写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网。' +
+      'industryCode 以受控词表校验并回填 industry 标签。products 更新旧产品选择，uniqueOfferings 追加按编号识别的孤品草稿。' +
       '官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。',
   })
   @ApiEnvelope(CompanyDto)
@@ -490,12 +492,14 @@ export class CompanyController {
 
   @Get(':companyId/offerings')
   @ApiOperation({ summary: '企业的结构化产品/服务（理解工作流抽取，逐条带来源页与原文片段）' })
+  @ApiQuery({ name: 'includeUnique', required: false, type: Boolean, description: '包含按物理编号登记的孤品' })
   @ApiListEnvelope(OfferingDto)
   async listOfferings(
     @Ctx() ctx: RequestContext,
     @Param('companyId', ParseUUIDPipe) companyId: string,
+    @Query('includeUnique', new DefaultValuePipe(false), ParseBoolPipe) includeUnique: boolean,
   ): Promise<Enveloped<OfferingDto[]>> {
-    const rows = await this.companies.listOfferings(ctx, companyId);
+    const rows = await this.companies.listOfferings(ctx, companyId, includeUnique);
     return envelope(rows.map(OfferingDto.from));
   }
 

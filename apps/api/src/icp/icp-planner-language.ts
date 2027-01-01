@@ -1,5 +1,5 @@
 import { searchLanguagesForMarkets, partitionSearchTerms, type SearchLanguage } from '../discovery/search-localization';
-import { resolveRuntimePacks } from '../discovery/pack-runtime-bridge';
+import { resolveRuntimePacks, type RuntimePackQuery } from '../discovery/pack-runtime-bridge';
 
 export const PLANNER_LANGUAGE_NAMES: Readonly<Record<SearchLanguage, string>> = Object.freeze({
   de: '德语', en: '英语', fr: '法语', it: '意大利语', es: '西班牙语', nl: '荷兰语', pl: '波兰语', zh: '中文',
@@ -33,7 +33,7 @@ function extractPlannerStrings(value: unknown): string[] {
  * Chinese keyword wastes the search and every extraction behind it.
  * Wired to PackResolver (Industry × Market × Playbook) so all 195 countries & non-solar industries receive declarative query hints.
  */
-export function plannerKeywordLanguage(targetMarkets: unknown, companyAttributes: unknown): string {
+export function plannerKeywordLanguage(targetMarkets: unknown, companyAttributes: unknown, verticalPackSnapshot?: RuntimePackQuery['verticalPackSnapshot']): string {
   const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
   const attrs =
     companyAttributes && typeof companyAttributes === 'object' && !Array.isArray(companyAttributes)
@@ -59,6 +59,7 @@ export function plannerKeywordLanguage(targetMarkets: unknown, companyAttributes
   ];
   const resolvedPacks = resolveRuntimePacks({
     markets: rawMarkets,
+    verticalPackSnapshot,
     industries,
   });
 
@@ -77,8 +78,11 @@ export function plannerKeywordLanguage(targetMarkets: unknown, companyAttributes
     ? `每条查询的 keywords 必须用该查询 filters.country 所在国家的语言书写（本 ICP 涉及${names.join('、')}）`
     : `keywords 必须全部用${names[0] ?? '目标市场的当地语言'}书写`;
   const fallback = names.length ? '' : '无法确定时用英语。';
+  const policyNote = verticalPackSnapshot
+    ? '\n行业包约束（不得据此扩大采集、联系或履约权限）：' + resolvedPacks.icpHints.regulatoryNotes.join('\n')
+    : '';
   const packNote = resolvedPacks.queryPlanHints.promptNote ? `\n${resolvedPacks.queryPlanHints.promptNote}` : '';
-  return `keywords 会直接交给目标市场的搜索引擎。${rule}，使用当地行业的常用说法与同义词。${fallback}filters 里的 industry、country 仍可用中文，供规范词表映射。${packNote}`;
+  return `keywords 会直接交给目标市场的搜索引擎。${rule}，使用当地行业的常用说法与同义词。${fallback}filters 里的 industry、country 仍可用中文，供规范词表映射。${packNote}${policyNote}`;
 }
 
 /** P2 §2.3：关键词存在却全部不能用于目标语言的检索 → 规划器语言不符（触发一次重写）。 */

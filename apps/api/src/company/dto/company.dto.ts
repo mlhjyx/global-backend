@@ -155,6 +155,18 @@ export class OfferingDto {
   @ApiProperty({ example: 'CNC 精密加工件' })
   name!: string;
 
+  @ApiPropertyOptional({ enum: ['unique'], description: '孤品的目录对象类型' })
+  objectKind?: 'unique';
+
+  @ApiPropertyOptional({ type: String, description: '孤品编号命名空间' })
+  identityNamespace?: string;
+
+  @ApiPropertyOptional({ type: String, description: '物理孤品编号' })
+  identityKey?: string;
+
+  @ApiPropertyOptional({ enum: ['DRAFT', 'ACTIVE', 'PAUSED', 'ARCHIVED'], description: '孤品状态' })
+  status?: 'DRAFT' | 'ACTIVE' | 'PAUSED' | 'ARCHIVED';
+
   @ApiProperty({ type: String, nullable: true })
   description!: string | null;
 
@@ -181,6 +193,11 @@ export class OfferingDto {
   static from(o: {
     id: string;
     name: string;
+    displayName?: string | null;
+    objectKind?: string;
+    identityNamespace?: string;
+    identityKey?: string | null;
+    status?: OfferingDto['status'];
     description: string | null;
     attributes: unknown;
     sourceUrl: string | null;
@@ -190,7 +207,13 @@ export class OfferingDto {
   }): OfferingDto {
     return {
       id: o.id,
-      name: o.name,
+      name: o.displayName ?? o.name,
+      ...(o.objectKind === 'unique' ? {
+        objectKind: 'unique',
+        identityNamespace: o.identityNamespace,
+        identityKey: o.identityKey ?? undefined,
+        status: o.status,
+      } : {}),
       description: o.description,
       attributes: (o.attributes as Record<string, unknown>) ?? null,
       sourceUrl: o.sourceUrl,
