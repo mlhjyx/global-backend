@@ -1,3 +1,4 @@
+import { optionalVerticalPack } from '../../discovery/vertical-pack-snapshot';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { confirmedRequirementsSchema, type ConfirmedProductRequirement } from '../product-requirements';
 import { Type } from 'class-transformer';
@@ -198,6 +199,7 @@ export class QueryPlanScopeSummaryDto {
 }
 
 export class QueryPlanDto {
+  @ApiProperty({ ...optionalVerticalPack, nullable: true }) verticalPackSnapshot?: unknown;
   @ApiProperty({ format: 'uuid' }) id!: string;
   @ApiProperty({ format: 'uuid' }) icpId!: string;
   @ApiProperty({ enum: ['DRAFT', 'READY', 'EXECUTED'] }) status!: string;
@@ -217,6 +219,7 @@ export class QueryPlanDto {
     estimatedVolume: number | null;
     version: number;
     createdAt: Date;
+    verticalPackSnapshot?: unknown;
     scopeSummary?: QueryPlanScopeSummaryDto;
   }): QueryPlanDto {
     return {
@@ -224,6 +227,7 @@ export class QueryPlanDto {
       icpId: p.icpId,
       status: p.status,
       queries: p.queries,
+      verticalPackSnapshot: p.verticalPackSnapshot ?? null,
       estimatedVolume: p.estimatedVolume,
       version: p.version,
       createdAt: p.createdAt.toISOString(),
@@ -297,6 +301,7 @@ export class ConfirmScopeDto {
 }
 
 export class ConfirmationSummaryDto {
+  @ApiProperty(optionalVerticalPack) verticalPackSnapshot?: unknown;
   @ApiProperty({ format: 'uuid' }) sellerCompanyId!: string;
   @ApiProperty({ type: [String] }) confirmedProducts!: string[];
   @ApiPropertyOptional(confirmedRequirementsSchema) productRequirements?: ConfirmedProductRequirement[];

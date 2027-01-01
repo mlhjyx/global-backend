@@ -17,6 +17,7 @@
             "industry"
           ]
         },
+        "vertical": { "$ref": "#/definitions/verticalPack" },
         "rules": {
           "type": "array",
           "minItems": 0,
@@ -163,5 +164,108 @@
         "rules"
       ]
     }
-  ]
+  ],
+  "definitions": {
+    "ref": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "refs": { "type": "array", "items": { "$ref": "#/definitions/ref" }, "uniqueItems": true },
+    "verticalPack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "archetypeMode", "profiles", "ontologyRef", "translationsRef", "evaluationSuiteRef"],
+      "properties": {
+        "schemaVersion": { "const": "vertical-pack/v1" },
+        "archetypeMode": { "enum": ["engineering_spec", "cultural_provenance"] },
+        "profiles": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/verticalProfile" } },
+        "ontologyRef": { "$ref": "#/definitions/ref" },
+        "translationsRef": { "$ref": "#/definitions/ref" },
+        "evaluationSuiteRef": { "$ref": "#/definitions/ref" }
+      }
+    },
+    "verticalProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "supply", "buyers", "sources", "compliance", "ui", "delivery"],
+      "properties": {
+        "id": { "type": "string", "maxLength": 120, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "supply": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["identityKind", "schemaRef", "conditionSetRef", "evidenceTemplateRefs", "availabilityPolicyRef"],
+          "properties": {
+            "identityKind": { "enum": ["sku", "unit", "unique", "service", "capability", "project"] },
+            "schemaRef": { "$ref": "#/definitions/ref" },
+            "conditionSetRef": { "$ref": "#/definitions/ref" },
+            "evidenceTemplateRefs": { "$ref": "#/definitions/refs" },
+            "availabilityPolicyRef": { "$ref": "#/definitions/ref" }
+          }
+        },
+        "buyers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["eligiblePartyKinds", "eligibleEntityClasses", "roleRefs", "authorityProofRefs", "exclusionRuleRefs"],
+          "properties": {
+            "eligiblePartyKinds": {
+              "type": "array", "minItems": 1, "uniqueItems": true,
+              "items": { "enum": ["org", "person", "group"] }
+            },
+            "eligibleEntityClasses": {
+              "type": "array", "minItems": 1, "uniqueItems": true,
+              "items": { "enum": ["commercial_corp", "registered_nonprofit_charity", "cultural_institution_museum", "design_practice", "private_inbound_person"] }
+            },
+            "roleRefs": { "$ref": "#/definitions/refs" },
+            "authorityProofRefs": { "$ref": "#/definitions/refs" },
+            "exclusionRuleRefs": { "$ref": "#/definitions/refs" }
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["sourceRef", "purposeRef", "stage"],
+            "properties": {
+              "sourceRef": { "$ref": "#/definitions/ref" },
+              "purposeRef": { "$ref": "#/definitions/ref" },
+              "stage": { "enum": ["S0", "S2", "S3", "S5", "S6"] }
+            }
+          }
+        },
+        "compliance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["policyTemplateRefs", "permittedRouteCandidates"],
+          "properties": {
+            "policyTemplateRefs": { "$ref": "#/definitions/refs" },
+            "permittedRouteCandidates": { "$ref": "#/definitions/refs" }
+          }
+        },
+        "ui": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slot", "componentRef", "dataProjectionRef"],
+            "properties": {
+              "slot": { "enum": ["SUMMARY", "EVIDENCE", "DETAIL", "ACTION"] },
+              "componentRef": { "$ref": "#/definitions/ref" },
+              "dataProjectionRef": { "$ref": "#/definitions/ref" }
+            }
+          }
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unit", "allowedBatchSizes", "acceptancePolicyRef"],
+          "properties": {
+            "unit": { "enum": ["BUYING_UNIT", "PROJECT", "VERIFIED_PERSON", "QUALIFIED_INQUIRY", "CONFIRMED_APPOINTMENT"] },
+            "allowedBatchSizes": {
+              "type": "array", "uniqueItems": true,
+              "items": { "type": "integer", "minimum": 1 }
+            },
+            "acceptancePolicyRef": { "$ref": "#/definitions/ref" }
+          }
+        }
+      }
+    }
+  }
 }

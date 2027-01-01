@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import { isDeepStrictEqual } from 'node:util';
 import { eligibleWebsiteType } from '../claim/website-claim-types';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -356,7 +357,7 @@ export function createCampaignPlanningActivities(deps: {
             select: { id: true, version: true, validUntil: true, type: true, statement: true },
           }),
           tx.offering.findMany({
-            where: { companyId: company.id },
+            where: { companyId: company.id, ...LEGACY_OFFERING_SCOPE },
             orderBy: [{ confidence: 'desc' }, { name: 'asc' }],
             take: MAX_OFFERINGS + 1,
             select: { id: true, updatedAt: true, name: true, description: true },

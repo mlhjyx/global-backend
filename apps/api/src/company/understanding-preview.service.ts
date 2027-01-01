@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from './offering-identity';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { hasValidDocumentClaimApprovalAudit, loadDocumentClaimBindingsInTransaction } from '../claim/document-claim-basis';
@@ -225,7 +226,7 @@ export class UnderstandingPreviewService {
           }),
           this.taxonomy(tx),
           tx.offering.findMany({
-            where: { companyId },
+            where: { companyId, ...LEGACY_OFFERING_SCOPE },
             select: { name: true, source: true, sourceUrl: true, evidence: true },
             orderBy: { createdAt: 'asc' },
             take: 128,

@@ -1,5 +1,11 @@
 {
   "$comment": "G5 RLS/租户目录基线（ch08 §3.4）：带 workspace_id 的表必须 RLS+FORCE+策略；其余表必须在此明确分类。只许收紧。",
+  "requiredWorkspaceTables": [
+    "buyer_opportunity",
+    "evidence_claim",
+    "offering_revision",
+    "unique_item_reservation"
+  ],
   "tables": {
     "agent_profile": {
       "class": "rls_enforced",

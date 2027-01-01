@@ -34,6 +34,10 @@ enum RuntimeProcessState {
 // ── Tenancy & infrastructure ──────────────────────────────────────────────
 
 model Workspace {
+  offeringRevisions OfferingRevision[]
+  evidenceClaims EvidenceClaim[]
+  buyerOpportunities BuyerOpportunity[]
+  uniqueItemReservations UniqueItemReservation[]
   sellerDocumentLimits SellerDocumentLimit[]
   communicationReceipts CommunicationReceipt[]
   communicationDailyQuotas CommunicationDailyQuota[]
@@ -618,6 +622,7 @@ model CompanyProfile {
 
   workspace                 Workspace                      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   offerings                 Offering[]
+  tenantOfferings           Offering[] @relation("OfferingTenantCompany")
   sources                   KnowledgeSource[]
   sellerDocuments           SellerDocument[]
   sellerDocumentRejections  SellerDocumentRejection[]
@@ -825,6 +830,26 @@ model SellerDocumentChunk {
   @@map("seller_document_chunk")
 }
 
+enum OfferingType {
+  STANDARD_PRODUCT
+  CUSTOM_BY_DRAWING
+  KIT_BUNDLE
+  TECHNICAL_SERVICE
+  PROJECT_DELIVERABLE
+  UNIQUE_ARTWORK
+
+  @@map("offering_type")
+}
+
+enum OfferingStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  ARCHIVED
+
+  @@map("offering_status")
+}
+
 model Offering {
   id          String   @id @default(uuid()) @db.Uuid
   workspaceId String   @map("workspace_id") @db.Uuid
@@ -840,12 +865,125 @@ model Offering {
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
-  company CompanyProfile @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  offeringType       OfferingType   @default(STANDARD_PRODUCT) @map("offering_type")
+  status             OfferingStatus @default(ACTIVE)
+  objectKind         String         @default("sku") @map("object_kind") @db.VarChar(24)
+  identityNamespace  String         @default("legacy-name") @map("identity_namespace") @db.VarChar(64)
+  identityKey        String?        @map("identity_key") @db.VarChar(200)
+  /// Unique items keep their public title here while the legacy name key is live.
+  displayName        String?        @map("display_name")
+  modelCode          String?        @map("model_code") @db.VarChar(160)
+  productLine        String?        @map("product_line") @db.VarChar(160)
+  hsCodes            String[]       @default([]) @map("hs_codes")
+  capabilityStage    String         @default("UNVERIFIED") @map("capability_stage") @db.VarChar(24)
+  capabilityEnvelope Json           @default("{}") @map("capability_envelope")
+  customerSkuAliases Json           @default("[]") @map("customer_sku_aliases")
+  revision           Int            @default(1)
+  revisionId         String         @default(dbgenerated("gen_random_uuid()")) @map("revision_id") @db.Uuid
+  dedupeFingerprint  String?        @map("dedupe_fingerprint") @db.Char(64)
+  archivedAt         DateTime?      @map("archived_at") @db.Timestamptz(3)
+
+  company         CompanyProfile          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  tenantCompany   CompanyProfile          @relation("OfferingTenantCompany", fields: [companyId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction, map: "offering_company_tenant_fkey")
+  revisions       OfferingRevision[]
+  reservations    UniqueItemReservation[]
 
   @@unique([companyId, name]) // 同一企业下按名称幂等 upsert（重跑理解不产生重复）
   @@index([workspaceId])
   @@index([companyId])
+  @@unique([workspaceId, id], map: "offering_workspace_id_id_key")
+  @@unique([workspaceId, id, revisionId], map: "offering_workspace_id_revision_id_key")
+  @@index([workspaceId, companyId, status, offeringType], map: "offering_company_status_type_idx")
+  @@index([hsCodes], type: Gin, map: "offering_hs_codes_gin_idx")
+  // The active fingerprint and artwork identity partial unique indexes are SQL-only.
   @@map("offering")
+}
+
+model OfferingRevision {
+  workspaceId     String   @map("workspace_id") @db.Uuid
+  revisionId      String   @map("revision_id") @db.Uuid
+  offeringId      String   @map("offering_id") @db.Uuid
+  revisionNo      Int      @map("revision_no")
+  snapshotJson    Json     @map("snapshot_json")
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  workspace     Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  offering      Offering           @relation(fields: [workspaceId, offeringId], references: [workspaceId, id], onDelete: Cascade, onUpdate: NoAction)
+  opportunities BuyerOpportunity[]
+
+  @@id([workspaceId, revisionId])
+  @@unique([workspaceId, offeringId, revisionNo])
+  @@map("offering_revision")
+}
+
+model EvidenceClaim {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId       String    @map("workspace_id") @db.Uuid
+  rawRecordId       String    @map("raw_record_id") @db.Uuid
+  eventKey          String    @map("event_key") @db.VarChar(200)
+  revisionKey       String    @default("v1") @map("revision_key") @db.VarChar(80)
+  claimType         String    @map("claim_type") @db.VarChar(48)
+  locatorHash       String    @map("locator_hash") @db.Char(64)
+  originRootHash    String    @map("origin_root_hash") @db.Char(64)
+  sourceUrl         String?   @map("source_url") @db.VarChar(2048)
+  verbatimQuote     String    @map("verbatim_quote")
+  whatItProves      String    @map("what_it_proves") @db.VarChar(500)
+  whatItCannotProve String    @map("what_it_cannot_prove") @db.VarChar(500)
+  eventAt           DateTime? @map("event_at") @db.Timestamptz(6)
+  publishedAt       DateTime? @map("published_at") @db.Timestamptz(6)
+  observedAt        DateTime  @default(now()) @map("observed_at") @db.Timestamptz(6)
+  validUntil        DateTime? @map("valid_until") @db.Timestamptz(6)
+  revokedAt         DateTime? @map("revoked_at") @db.Timestamptz(6)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([workspaceId, rawRecordId, eventKey, revisionKey, claimType, locatorHash], map: "evidence_claim_ws_uk")
+  @@map("evidence_claim")
+}
+
+model BuyerOpportunity {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId        String   @map("workspace_id") @db.Uuid
+  runId              String   @map("run_id") @db.Uuid
+  companyId          String   @map("company_id") @db.Uuid
+  offeringRevisionId String   @map("offering_revision_id") @db.Uuid
+  procurementUnitKey String   @map("procurement_unit_key") @db.VarChar(128)
+  assessmentVersion  Int      @default(1) @map("assessment_version")
+  deliveryState      String   @default("RESEARCH_ONLY") @map("delivery_state") @db.VarChar(24)
+  billable           Boolean  @default(false)
+  contactTier        String   @default("X") @map("contact_tier") @db.VarChar(8)
+  contactMaturity    String   @default("UNRESOLVED") @map("contact_maturity") @db.VarChar(32)
+  actionEligibility  String   @default("HOLD_REVIEW") @map("action_eligibility") @db.VarChar(32)
+  deliveryEligibility Boolean @default(false) @map("delivery_eligibility")
+  dimensions10dJson  Json     @default("{}") @map("dimensions_10d_json")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  offeringRevision OfferingRevision @relation(fields: [workspaceId, offeringRevisionId], references: [workspaceId, revisionId], onDelete: Restrict, onUpdate: NoAction, map: "buyer_opp_offering_rev_fkey")
+
+  @@unique([workspaceId, runId, companyId, offeringRevisionId, procurementUnitKey, assessmentVersion], map: "buyer_opp_run_unit_uk")
+  @@index([workspaceId, offeringRevisionId], map: "buyer_opp_offering_rev_idx")
+  @@map("buyer_opportunity")
+}
+
+model UniqueItemReservation {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId    String    @map("workspace_id") @db.Uuid
+  offeringId     String    @map("offering_id") @db.Uuid
+  buyerRef       String    @map("buyer_ref") @db.VarChar(128)
+  state          String    @db.VarChar(16)
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz(3)
+  transitionNote String?   @map("transition_note") @db.VarChar(500)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  offering  Offering  @relation(fields: [workspaceId, offeringId], references: [workspaceId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@index([workspaceId, offeringId], map: "unique_item_reservation_offering_idx")
+  // The RESERVED/SOLD exclusion index is SQL-only.
+  @@map("unique_item_reservation")
 }
 
 model KnowledgeSource {
@@ -1491,6 +1629,7 @@ model SignalIngest {
 
 /// 一次发现执行（对应一个 READY 的查询计划）。
 model DiscoveryRun {
+  verticalPackSnapshot Json? @map("vertical_pack_snapshot")
   /// Internal binding of the first verified employee pause to this exact run. No ordinary read projection.
   employeeProtectionSha256       String?   @map("employee_protection_sha256") @db.VarChar(64) @ignore
   confirmation DiscoveryPlanConfirmation? @relation(fields: [workspaceId, planId, icpId, confirmationId], references: [workspaceId, planId, icpId, id], onDelete: Restrict, onUpdate: Restrict, map: "run_confirmation_fk")
@@ -3496,6 +3635,7 @@ model DiscoveryPlanConfirmation {
 }
 
 model DiscoveryQueryPlan {
+  verticalPackSnapshot Json? @map("vertical_pack_snapshot")
   confirmations DiscoveryPlanConfirmation[]
   @@unique([workspaceId, id, icpId], map: "plan_workspace_icp_key")
   id                 String   @id @default(uuid()) @db.Uuid

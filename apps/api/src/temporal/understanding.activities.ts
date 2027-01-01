@@ -96,6 +96,7 @@ import {
   readSelectionMarker,
   type OfferingSelectionMarker,
 } from '../company/offering-selection';
+import { isUniqueOfferingStorageName, LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import {
   applySanitizedWebsiteOfferingSpan,
   hasReviewableWebsiteEvidence,
@@ -2239,6 +2240,7 @@ export function createUnderstandingActivities(deps: {
               }).offerings
             : rawOfferings;
         for (const o of effectiveOfferings) {
+          if (isUniqueOfferingStorageName(o.name)) continue;
           if (!hasReviewableWebsiteOfferingEvidence(o, { sourceUrl: url, website: args.website })) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();
           const existing = merged.get(key);
@@ -2276,7 +2278,7 @@ export function createUnderstandingActivities(deps: {
           const isFastStage = args.stage === 'fast';
           const names = [...merged.values()].map((o) => o.name);
           const existing = await transaction.offering.findMany({
-            where: { companyId: args.companyId, name: { in: names } },
+            where: { companyId: args.companyId, name: { in: names }, ...LEGACY_OFFERING_SCOPE },
             select: {
               name: true,
               attributes: true,
@@ -2301,7 +2303,7 @@ export function createUnderstandingActivities(deps: {
           if ((args.evidenceVersion === 1 || isFastStage) && protectedNames.has(o.name)) continue;
           const attributes = mergeSelectionMarker(o.attributes, markers.get(o.name));
           await transaction.offering.upsert({
-            where: { companyId_name: { companyId: args.companyId, name: o.name } },
+            where: { companyId_name: { companyId: args.companyId, name: o.name }, ...LEGACY_OFFERING_SCOPE },
             update: {
               description: o.description ?? null,
               attributes: attributes as never,
@@ -2326,7 +2328,7 @@ export function createUnderstandingActivities(deps: {
           return merged.size;
           },
           readback: (transaction) => transaction.offering.count({
-            where: { companyId: args.companyId },
+            where: { companyId: args.companyId, ...LEGACY_OFFERING_SCOPE },
           }),
         });
         return result.value;

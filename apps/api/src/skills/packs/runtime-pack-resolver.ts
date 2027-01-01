@@ -34,6 +34,7 @@ import type {
   PackType,
 } from "./pack-manifest";
 import { packMatchesSelectors } from "./strategy-brief";
+import { verticalPackRegistry, type VerticalPackSnapshot } from "./vertical/vertical-pack.registry";
 
 /**
  * 三轴正交知识包运行时解析器（Wave 3 支柱 6）：
@@ -48,6 +49,7 @@ export interface RuntimePackQuery {
   readonly sellerOfferings?: readonly string[];
   readonly autoSynthesizeColdIndustry?: boolean;
   readonly extraPacks?: readonly PackManifest[];
+  readonly verticalPackSnapshot?: VerticalPackSnapshot | null;
   readonly synthesizedStore?: SynthesizedIndustryPackStore;
 }
 
@@ -155,6 +157,17 @@ function resolveMarketsFromInput(markets?: readonly string[]): {
   return { rules, manifests, refs };
 }
 
+function industryParentSlug(manifest: PackManifest): string | null {
+  if (manifest.parentPack !== undefined) {
+    return manifest.parentPack === null ? null : manifest.parentPack.replace(/^industry\./u, "");
+  }
+  return (manifest.rules[0] as IndustryRule | undefined)?.parentIndustry ?? "general_b2b";
+}
+
+function industryRef(manifest: PackManifest, lifecycle: ResolvedPackRef["lifecycle"]): ResolvedPackRef {
+  return { packKey: manifest.packKey, packType: "industry", version: manifest.version, lifecycle };
+}
+
 function resolveIndustriesFromInput(
   query: RuntimePackQuery,
   resolvedMarketCodes: readonly string[],
@@ -164,21 +177,33 @@ function resolveIndustriesFromInput(
   readonly refs: ResolvedPackRef[];
   readonly matchedCatalogIndustry: boolean;
   readonly synthesizedDraft: SynthesizedIndustryPackRecord | null;
+  readonly selectedRule?: IndustryRule;
 } {
+  if (query.verticalPackSnapshot != null) {
+    const { chain, rule } = verticalPackRegistry.runtime(query.verticalPackSnapshot);
+    return {
+      rules: [rule, ...chain.slice(0, -1).flatMap((manifest) => manifest.rules as readonly IndustryRule[])],
+      manifests: [...chain],
+      refs: chain.map((manifest) => industryRef(manifest, "BUILTIN")),
+      matchedCatalogIndustry: true,
+      synthesizedDraft: null,
+      selectedRule: rule,
+    };
+  }
+
   const store = query.synthesizedStore ?? defaultSynthesizedIndustryPackStore;
   const extraBySlug = new Map<string, { readonly manifest: PackManifest; readonly parentSlug: string | null }>();
   for (const rec of store.list()) {
-    const firstRule = rec.manifest.rules[0] as IndustryRule | undefined;
     extraBySlug.set(rec.slug, {
       manifest: rec.manifest,
-      parentSlug: firstRule?.parentIndustry ?? "general_b2b",
+      parentSlug: industryParentSlug(rec.manifest),
     });
   }
   for (const extra of query.extraPacks ?? []) {
     if (extra.packType !== "industry") continue;
     const slug = extra.packKey.replace(/^industry\./u, "");
-    const firstRule = extra.rules[0] as IndustryRule | undefined;
-    extraBySlug.set(slug, { manifest: extra, parentSlug: firstRule?.parentIndustry ?? "general_b2b" });
+    if (extra.vertical) throw new Error("Vertical industry packs require a registered snapshot");
+    extraBySlug.set(slug, { manifest: extra, parentSlug: industryParentSlug(extra) });
   }
 
   const requested = (query.industries ?? []).map((item) => item.trim()).filter(Boolean);
@@ -195,12 +220,7 @@ function resolveIndustriesFromInput(
       seenKeys.add(manifest.packKey);
       manifests.push(manifest);
       const isLeaf = manifest.packKey === `industry.${leafSlug}`;
-      refs.push({
-        packKey: manifest.packKey,
-        packType: "industry",
-        version: manifest.version,
-        lifecycle: isLeaf ? leafLifecycle : "BUILTIN",
-      });
+      refs.push(industryRef(manifest, isLeaf ? leafLifecycle : "BUILTIN"));
     }
   };
 
@@ -213,6 +233,12 @@ function resolveIndustriesFromInput(
       if (stored.lifecycle === "DRAFT" && !synthesizedDraft) synthesizedDraft = stored;
       continue;
     }
+    const explicitSlug = raw.toLowerCase().replace(/^industry\./u, "");
+    if (extraBySlug.has(explicitSlug)) {
+      matchedCatalogIndustry = true;
+      pushChain(explicitSlug, "DRAFT");
+      continue;
+    }
     const builtin = getBuiltinIndustryPack(raw) ?? matchBuiltinIndustryPack(raw);
     if (builtin) {
       matchedCatalogIndustry = true;
@@ -220,23 +246,22 @@ function resolveIndustriesFromInput(
       continue;
     }
     if (query.autoSynthesizeColdIndustry) {
+      let draft: SynthesizedIndustryPackRecord;
       try {
-        const draft = store.upsertDraft({
+        draft = store.upsertDraft({
           industryName: raw,
           targetMarkets: resolvedMarketCodes,
           motions: query.motions,
           sellerOfferings: query.sellerOfferings,
         });
-        extraBySlug.set(draft.slug, {
-          manifest: draft.manifest,
-          parentSlug: draft.parentPackKey.replace(/^industry\./u, ""),
-        });
-        synthesizedDraft = draft;
-        pushChain(draft.slug, draft.lifecycle);
       } catch {
-        // fail-closed: 如果输入含 PII 或无法通过 schema，则回退到通用父包 general_b2b。
+        // 含 PII 或无法通过 schema 的输入不能生成草案。继承错误须由下方的解析直接拒绝。
         pushChain("general_b2b", "BUILTIN");
+        continue;
       }
+      extraBySlug.set(draft.slug, { manifest: draft.manifest, parentSlug: industryParentSlug(draft.manifest) });
+      synthesizedDraft = draft;
+      pushChain(draft.slug, draft.lifecycle);
     }
   }
 
@@ -322,7 +347,8 @@ export function resolveRuntimePacks(query: RuntimePackQuery = {}): ResolvedRunti
   const certifications = dedupeStrings(industryRes.rules.flatMap((r) => r.certifications ?? []), 16);
   const tradeFairs = dedupeStrings(industryRes.rules.flatMap((r) => r.tradeFairs ?? []), 10);
   const industryQueryKeywords = dedupeStrings(
-    industryRes.rules.flatMap((r) => r.queryKeywords ?? r.terminology),
+    (industryRes.selectedRule ? [industryRes.selectedRule] : industryRes.rules)
+      .flatMap((r) => r.queryKeywords ?? r.terminology),
     16,
   );
   const regulatoryNotes = dedupeStrings(
@@ -352,6 +378,7 @@ export function resolveRuntimePacks(query: RuntimePackQuery = {}): ResolvedRunti
     markets: marketCodes,
     industries: industrySlugs,
     motions,
+    ...(query.verticalPackSnapshot != null ? { verticalPackSnapshot: query.verticalPackSnapshot } : {}),
   });
 
   return {

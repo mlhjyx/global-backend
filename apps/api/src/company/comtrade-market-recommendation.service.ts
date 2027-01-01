@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from './offering-identity';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import type { RequestContext } from '../auth/request-context';
 import { isIso3166Alpha2 } from '../common/iso3166';
@@ -218,7 +219,7 @@ export class ComtradeMarketRecommendationService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
       }
       const offerings = await tx.offering.findMany({
-        where: { companyId },
+        where: { companyId, ...LEGACY_OFFERING_SCOPE },
         select: { name: true, description: true, attributes: true },
         orderBy: { createdAt: 'asc' },
         take: 30,

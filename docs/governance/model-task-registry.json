@@ -167,8 +167,8 @@
       "registeredOnly": false
     },
     "icp.design": {
-      "promptVersion": "prompt-v7",
-      "promptTemplateHash": "9fb7c077224a49f61d5dfc9529ffb5d0ad5e652f8d3541f9e5d5df06fc0cb197",
+      "promptVersion": "prompt-v8",
+      "promptTemplateHash": "bae21c428a57d3d1be6172476e0e44c6c242128e88f5af187bf03b8cab82c55a",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
@@ -573,8 +573,8 @@
       "registeredOnly": false
     },
     "discovery.query_plan": {
-      "promptVersion": "prompt-v10",
-      "promptTemplateHash": "2ba19483c461332fe77bb0f6c50b1e9098bfddd86317a2230b945ea575539333",
+      "promptVersion": "prompt-v11",
+      "promptTemplateHash": "1cd696774354d0bfa00526362247408880fbca27b7df6025d46a5a3d013340e2",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
         "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
@@ -583,7 +583,8 @@
         "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE",
         "apps/api/src/discovery/source-yield-allocator.ts#formatBanditAllocationNote",
         "apps/api/src/discovery/product-intent.ts#planProductReference",
-        "apps/api/src/icp/product-requirements.ts"
+        "apps/api/src/icp/product-requirements.ts",
+        "apps/api/src/icp/icp-planner-language.ts#plannerKeywordLanguage"
       ],
       "schemaDependencies": [
         "apps/api/src/execution-limits/execution-envelope.ts#MAX_QUERY_PLANNER_QUERIES"
@@ -649,7 +650,7 @@
       "registeredOnly": true
     },
     "campaign.plan": {
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "promptTemplateHash": "c05e53206215c0f28755b6df72d651ca8ee1b4dc8ca7ec47116ff56db07dcc4b",
       "promptSources": [
         "apps/api/src/temporal/campaign-planning.activities.ts#generateCampaignPlan",
@@ -903,7 +904,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v7",
+      "promptVersion": "prompt-v8",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -928,7 +929,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v4",
+      "promptVersion": "prompt-v5",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -953,7 +954,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 70000,
-      "promptVersion": "prompt-v10",
+      "promptVersion": "prompt-v11",
       "inputDataCategories": [
         "公司资料"
       ],

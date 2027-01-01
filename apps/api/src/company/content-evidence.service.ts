@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from './offering-identity';
 import { requiresTypeReview } from '../claim/website-claim-types';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
@@ -240,7 +241,7 @@ export class ContentEvidenceService {
       const sellerContacts = collectSellerContacts(company.businessEmail, company.publicContacts);
 
       const allSellerOfferings = await tx.offering.findMany({
-        where: { companyId: company.id },
+        where: { companyId: company.id, ...LEGACY_OFFERING_SCOPE },
         orderBy: [{ confidence: 'desc' }, { name: 'asc' }],
       });
       const sellerOfferingById = new Map(

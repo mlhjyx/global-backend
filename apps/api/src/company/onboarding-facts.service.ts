@@ -15,6 +15,7 @@ import { MAX_ONBOARDING_PRODUCTS } from './dto/create-company.dto';
 import { OnboardingFactsDto } from './dto/onboarding-facts.dto';
 import { resolveIndustrySelection } from './industry-selection';
 import { readSelectionMarker, withSelectionMarker } from './offering-selection';
+import { createUniqueOfferings, isUniqueOfferingStorageName, LEGACY_OFFERING_SCOPE } from './offering-identity';
 import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
 import {
   activeOnboardingClaimOfferingNames,
@@ -61,8 +62,8 @@ export class OnboardingFactsService {
         });
       }
       const active = company.status === 'ACTIVE';
-      const productsOnly = Array.isArray(dto.products) && Object.entries(dto).every(
-        ([key, value]) => value === undefined || key === 'products' || key === 'expectedVersion',
+      const productsOnly = (Array.isArray(dto.products) || Array.isArray(dto.uniqueOfferings)) && Object.entries(dto).every(
+        ([key, value]) => value === undefined || key === 'products' || key === 'uniqueOfferings' || key === 'expectedVersion',
       );
       if (active ? !productsOnly : company.status !== 'DRAFT' && company.status !== 'REVIEW') {
         throw new ConflictException({
@@ -104,10 +105,11 @@ export class OnboardingFactsService {
       if (dto.productDescription !== undefined) data.summary = dto.productDescription.trim();
 
       const updated = await tx.companyProfile.update({ where: { id: companyId }, data });
+      await createUniqueOfferings(tx, ctx.workspaceId, companyId, dto.uniqueOfferings);
 
       let offeringNames: string[];
       const existing = await tx.offering.findMany({
-        where: { companyId },
+        where: { companyId, ...LEGACY_OFFERING_SCOPE },
         select: {
           id: true,
           companyId: true,
@@ -181,10 +183,15 @@ export class OnboardingFactsService {
             }
           }
           if (item.status === 'exploratory') {
+            if (isUniqueOfferingStorageName(item.name)) {
+              throw new BadRequestException({
+                error: { code: 'OFFERING_SELECTION_MISSING', message: '孤品存储名不能作为旧产品名称提交' },
+              });
+            }
             const attributes = withSelectionMarker(undefined, true, at) as Prisma.InputJsonValue;
             const added = await tx.offering.upsert({
               select: { id: true, name: true },
-              where: { companyId_name: { companyId, name: item.name } },
+              where: { companyId_name: { companyId, name: item.name }, ...LEGACY_OFFERING_SCOPE },
               update: { attributes },
               create: {
                 workspaceId: ctx.workspaceId,

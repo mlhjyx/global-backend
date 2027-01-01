@@ -36,6 +36,11 @@ export type WorkspaceOperationRequest =
         industry?: string;
         targetMarkets?: string[];
         products?: string[];
+        uniqueOfferings?: ReadonlyArray<{
+          name: string;
+          identityNamespace: string;
+          identityKey: string;
+        }>;
         businessEmail?: string;
       }>;
     }>

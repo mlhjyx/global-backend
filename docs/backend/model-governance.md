@@ -39,6 +39,7 @@
 
 | 变更 | 涉及任务与版本 | 路由与档位 | 验证与回退 |
 | --- | --- | --- | --- |
+| Step 2A 行业包与孤品 | `discovery.query_plan` v10 → v11，只将登记过的版本、配置和合规说明带入计划。`icp.design` v7 → v8、`campaign.plan` v4 → v5，旧产品输入排除独立编号的孤品草稿。 | 原模型、路由、推理档和预算保持不变 | 用同一画像切换配置，核对计划摘要、确认及运行回读。回退需同步恢复代码、版本和台账，并停止新建带快照的计划。 |
 | Step 1F 流式强判 | `discovery.qualify_fit` 分块版本升至 `prompt-v63`，文本仍为 `prompt-v61`。登记指纹包含强判调用方法，提示正文未变。 | 首家结果从运行创建到首条 company_done 写入，目标 90 秒。强判许可单独计 32 秒，分配为主判 19 秒、可选退避 1 秒、备用 10 秒、结算 2 秒。当前路由允许时至多切备一次。 | 用隔离网关覆盖耗满、提前失败、取消、余量不足、费用未明。未更改模型、档位或部署开关。 |
 | 退场 ExecutionBudgetModule 并改用 operationAccountKey（PR-9b） | `campaign.plan` 由 `prompt-v3` 升至 `prompt-v4`（同步 `calls[id=8]` 与模板哈希）。`promptSources` 包含完整方法 `generateCampaignPlan`，本次移除已退役的 `ExecutionBudgetBinding` 解析并改为读取 `operationAccountKey`（保留 v2 `legacyCampaignPlanAccountKey` 只读兼容），提示正文、输出结构、缓存策略与业务规则未改。 | 沿用原模型、路由、时限与费用约束 | 通过 `check-model-task-registry.mjs`、`check-skill-catalogs.mjs`、隔离 Temporal v2/v3 历史重放与跨租户边界校验，未调用真实模型。回退使用原版本及配套台账（部署须 Worker 先于 API，回滚反之）。 |
 | 波次 2 卖方资料、长品名及营销依据 | `discovery.query_plan` v8 升 v9，长品名在规划结果中使用稳定短引用，写入查询前还原完整商品。`retrieval.answerability` v3 升 v4，补文档章节和页码并优先保留互补证据。`campaign.plan` v2 升 v3，事实与限制整项传递并在生成前复核。 | 既有模型、路由、档位、输出合同和调用预算不变 | 合成资料与计划重放，真实模型效果待验。回退时一并恢复代码、版本和台账，在途回执按原版本核对，不能将短引用当搜索词。 |

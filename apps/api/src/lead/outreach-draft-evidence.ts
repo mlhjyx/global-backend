@@ -1,3 +1,4 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
 import type { LeadOutreachDraft, Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { eligibleWebsiteType } from '../claim/website-claim-types';
@@ -74,7 +75,7 @@ export class OutreachDraftEvidence {
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
     const offerings = await tx.offering.findMany({
-      where: { companyId },
+      where: { companyId, ...LEGACY_OFFERING_SCOPE },
       select: {
         id: true,
         companyId: true,

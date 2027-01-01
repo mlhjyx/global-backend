@@ -43,6 +43,11 @@
       "SELECT",
       "UPDATE"
     ],
+    "buyer_opportunity": [
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "buying_committee_role": [
       "DELETE",
       "INSERT",
@@ -339,6 +344,11 @@
       "INSERT",
       "SELECT"
     ],
+    "evidence_claim": [
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
     "execution_domain_ack": [
       "SELECT"
     ],
@@ -534,6 +544,10 @@
       "INSERT",
       "SELECT",
       "UPDATE"
+    ],
+    "offering_revision": [
+      "INSERT",
+      "SELECT"
     ],
     "outbox_delivery": [
       "DELETE",
@@ -752,6 +766,11 @@
     ],
     "tool_operation_subject": [],
     "understanding_stage_run": [
+      "INSERT",
+      "SELECT",
+      "UPDATE"
+    ],
+    "unique_item_reservation": [
       "INSERT",
       "SELECT",
       "UPDATE"

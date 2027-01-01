@@ -298,3 +298,30 @@ test('previously rejected attempts retain the rejection and never fetch current 
   await assert.rejects(f.managed(id(47)).preview(), denied('DISCOVERY_ATTEMPT_REQUEST_CONFLICT'));
   assert.equal(f.runs.length + f.commands.length, 0);
 });
+
+test('vertical selection is visible, bound to confirmation, and copied into a managed run', async () => {
+  const { verticalPackRegistry } = await import('../../apps/api/dist/discovery/vertical-pack-snapshot.js');
+  const snapshots = verticalPackRegistry.list().map(({ packKey, version, digest, profileId }) =>
+    ({ packKey, version, digest, profileId }));
+  assert.ok(snapshots.length >= 2);
+  const f = fixture();
+  const legacy = await f.preview();
+  f.plan.verticalPackSnapshot = null;
+  assert.deepEqual(await f.preview(), legacy);
+  f.plan.verticalPackSnapshot = snapshots[0];
+  const selected = await f.preview();
+  assert.notEqual(selected.seenScopeDigest, legacy.seenScopeDigest);
+  assert.deepEqual(selected.summary.verticalPackSnapshot, snapshots[0]);
+  const { receipt, row } = await f.confirm();
+  assert.deepEqual(receipt.summary.verticalPackSnapshot, snapshots[0]);
+  assert.deepEqual(row.summary.verticalPackSnapshot, snapshots[0]);
+  const { preview, execute } = f.managed();
+  f.plan.verticalPackSnapshot = snapshots[1];
+  await assert.rejects(preview(), denied('PLAN_SCOPE_CHANGED'));
+  f.plan.verticalPackSnapshot = { ...snapshots[0], digest: '0'.repeat(64) };
+  await assert.rejects(preview(), denied('PLAN_SCOPE_CHANGED'));
+  assert.equal(f.runs.length, 0);
+  f.plan.verticalPackSnapshot = snapshots[0];
+  await execute();
+  assert.deepEqual(f.runs[0].verticalPackSnapshot, snapshots[0]);
+});

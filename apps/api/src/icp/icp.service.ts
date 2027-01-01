@@ -1,3 +1,5 @@
+import { LEGACY_OFFERING_SCOPE } from '../company/offering-identity';
+import { activePlanPack, selectedVerticalPack, verticalPackRegistry } from '../discovery/vertical-pack-snapshot';
 import { assertSameMarkets, planBuyerRoleLimit } from '../discovery/plan-scope';
 import { previewConfirmation, readConfirmation, recordConfirmation } from '../discovery/plan-confirmation';
 import type { ConfirmScopeDto } from './dto/qualification.dto';
@@ -215,7 +217,7 @@ export class IcpService {
             : [];
         // Fetch enough rows to see selection markers beyond the legacy top-30 window.
         const allOfferings = await tx.offering.findMany({
-          where: { companyId },
+          where: { companyId, ...LEGACY_OFFERING_SCOPE },
           orderBy: { confidence: 'desc' },
           take: 200,
         });
@@ -898,7 +900,9 @@ export class IcpService {
     ctx: RequestContext,
     icpId: string,
     attemptId?: string,
+    selection?: unknown,
   ) {
+    const verticalPackSnapshot = selectedVerticalPack(selection);
     const operationId = attemptId ?? randomUUID();
     // BI-30：规划时刻的数据源开关（data_provider.status）快照：提示词、查询过滤与冷路径注入都按它。
     const { icp, scenario, enabledSources, trialProviders, verdictFeedback } =
@@ -996,6 +1000,10 @@ export class IcpService {
       : '';
     const attributes = icp.companyAttributes as Prisma.JsonObject;
     const icpBrief = {
+      ...(verticalPackSnapshot ? {
+        verticalPackSnapshot,
+        verticalProfile: verticalPackRegistry.profile(verticalPackSnapshot),
+      } : {}),
       name: icp.name,
       company_attributes: productRequirements.length
         ? { ...attributes, product_scope: { ...attributes.product_scope as Prisma.JsonObject, productRequirements } }
@@ -1018,7 +1026,7 @@ export class IcpService {
     const channelCatalogNote = channelCatalogCountries?.size
       ? `\nchannel_catalog 只允许下列市场：${[...channelCatalogCountries].join('、')}。请填写 filters.country。`
       : '';
-    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}${channelCatalogNote}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${requirementNote}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
+    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}${channelCatalogNote}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes, verticalPackSnapshot)}${multiMarketNote}${categoryPrompt}${requirementNote}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
     const runPlanner = (prompt: string) => executeStructuredTaskWithRuntime<QueryPlanModelOutput>(
       this.gateway,
       {
@@ -1192,6 +1200,7 @@ export class IcpService {
         apply: (transaction) => transaction.discoveryQueryPlan.create({
         data: {
           ...(queryPlanId ? { id: queryPlanId } : {}),
+          ...(verticalPackSnapshot ? { verticalPackSnapshot } : {}),
           workspaceId: ctx.workspaceId,
           icpId,
           status: 'DRAFT', // 人工确认（→READY）后才可被 Discover 执行
@@ -1302,6 +1311,7 @@ export class IcpService {
       `;
       const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
       if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+      activePlanPack(plan.verticalPackSnapshot);
       if (expectedVersion !== undefined && expectedVersion !== plan.version) {
         throw new ConflictException({
           error: {
@@ -1386,10 +1396,10 @@ export class IcpService {
    * generateQueryPlan，请求、计划与费用和改动前完全相同。白名单内时，先照常生成计划，再对这份仍是 DRAFT
    * 的新计划附上 SAM.gov 的 NAICS 精修结果（见 attachNaicsPlanRefinement）。
    */
-  async generateQueryPlanForRequest(ctx: RequestContext, icpId: string, attemptId?: string) {
-    if (!naicsPlanRefineAllowed(ctx.workspaceId)) return this.generateQueryPlan(ctx, icpId, attemptId);
+  async generateQueryPlanForRequest(ctx: RequestContext, icpId: string, attemptId?: string, selection?: unknown) {
+    if (!naicsPlanRefineAllowed(ctx.workspaceId)) return this.generateQueryPlan(ctx, icpId, attemptId, selection);
     const operationId = attemptId ?? randomUUID();
-    const plan = await this.generateQueryPlan(ctx, icpId, operationId);
+    const plan = await this.generateQueryPlan(ctx, icpId, operationId, selection);
     return this.attachNaicsPlanRefinement(ctx, plan.id, operationId);
   }
 

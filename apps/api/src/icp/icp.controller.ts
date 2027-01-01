@@ -1,8 +1,11 @@
+import { optionalVerticalPack, verticalPackRegistry, verticalPackSnapshotSchema } from '../discovery/vertical-pack-snapshot';
 import { applyDecorators, Header } from '@nestjs/common';
 import { CurrentConfirmationDto, ConfirmScopeDto, ConfirmationPreviewDto, ConfirmationReceiptDto } from './dto/qualification.dto';
 import {
   Body,
   Controller,
+  ForbiddenException,
+  Headers,
   Delete,
   Get,
   HttpCode,
@@ -15,8 +18,8 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { getSchemaPath, ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateBy, ValidateIf } from 'class-validator';
+import { getSchemaPath, ApiBearerAuth, ApiBody, ApiConflictResponse, ApiHeader, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ArrayMaxSize, IsObject, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID, Length, Matches, Max, Min, ValidateBy, ValidateIf } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { OUTREACH_OUTCOME_SCOPE } from '../auth/outreach-outcome-identity';
@@ -74,15 +77,22 @@ const ICP_CONFLICT_RESPONSE_SCHEMA = {
 };
 
 /** P1 attempt 维度：同一次点击的重试/重新生成带同一幂等键；缺省时请求哈希与旧版一致。 */
-class GenerateWithAttemptDto {
+class AttemptDto {
   @ApiPropertyOptional({ type: 'string', format: 'uuid', description: '「重新生成」的幂等键（BFF 或客户端生成）。' })
   @IsOptional()
   @IsUUID()
   attemptId?: string;
 }
 
+class GenerateWithAttemptDto extends AttemptDto {
+  @ApiProperty(optionalVerticalPack)
+  @ValidateIf((_, value) => value !== undefined)
+  @IsObject()
+  verticalPackSnapshot?: Record<string, unknown>;
+}
+
 /** ICP 生成专用：用户显式确认的目标市场与多 ICP 专项聚焦参数。 */
-class GenerateIcpDto extends GenerateWithAttemptDto {
+class GenerateIcpDto extends AttemptDto {
   @ApiPropertyOptional({
     type: [String],
     description:
@@ -400,6 +410,37 @@ export class IcpController {
 
   // ── 查询计划（LED-005）──────────────────────────────────────────────────
 
+  @Get('vertical-packs')
+  @Header('Cache-Control', 'private, no-store')
+  @RequireScopes('acquisition:read')
+  @ApiOperation({ summary: '查询当前可选的行业包及其版本摘要' })
+  @ApiHeader({ name: 'x-workspace-id', required: false })
+  @ApiQuery({ name: 'workspaceId', type: String, required: false, format: 'uuid' })
+  @ApiResponse({ status: 403, description: '无权访问该工作空间或行业包目录' })
+  @ApiEnvelope({
+    type: 'object', required: ['items'], properties: {
+      items: { type: 'array', items: {
+        ...verticalPackSnapshotSchema,
+        required: [...verticalPackSnapshotSchema.required, 'title', 'archetypeMode'],
+        properties: {
+          ...verticalPackSnapshotSchema.properties,
+          title: { type: 'string' },
+          archetypeMode: { type: 'string', enum: ['engineering_spec', 'cultural_provenance'] },
+        },
+      } },
+    },
+  })
+  listVerticalPacks(
+    @Ctx() ctx: RequestContext,
+    @Query('workspaceId') workspaceId?: string,
+    @Headers('x-workspace-id') workspaceHeader?: string,
+  ) {
+    if (!ctx.workspaceId || [workspaceId, workspaceHeader].some(id => id !== undefined && id !== ctx.workspaceId)) {
+      throw new ForbiddenException({ error: { code: 'FORBIDDEN', message: '工作空间不匹配' } });
+    }
+    return envelope({ items: verticalPackRegistry.list() });
+  }
+
   @Post('icps/:icpId/query-plans')
   @RequireScopes('acquisition:write')
   @HttpCode(201)
@@ -423,7 +464,7 @@ export class IcpController {
     return envelope(
       QueryPlanDto.from(
         await asModelUpstreamHttpBoundary(() =>
-          this.icps.generateQueryPlanForRequest(ctx, icpId, dto?.attemptId),
+          this.icps.generateQueryPlanForRequest(ctx, icpId, dto?.attemptId, dto?.verticalPackSnapshot),
         ),
       ),
     );

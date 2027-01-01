@@ -24,6 +24,7 @@ import {
 import { resolveIndustrySelection } from './industry-selection';
 import { readStuckUnderstanding } from './understanding-recovery';
 import { readSelectionMarker } from './offering-selection';
+import { createUniqueOfferings, LEGACY_OFFERING_SCOPE } from './offering-identity';
 import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-source-allowlist';
 import {
   cancelRunningUnderstandingStageRuns,
@@ -114,6 +115,11 @@ export class CompanyService {
           ? { targetMarkets: dto.targetMarkets }
           : {}),
         ...(dto.products !== undefined ? { products: dto.products } : {}),
+        ...(dto.uniqueOfferings !== undefined ? {
+          uniqueOfferings: dto.uniqueOfferings.map(({ name, identityNamespace, identityKey }) => ({
+            name, identityNamespace, identityKey,
+          })),
+        } : {}),
         ...(dto.businessEmail !== undefined
           ? { businessEmail: dto.businessEmail }
           : {}),
@@ -185,6 +191,7 @@ export class CompanyService {
           skipDuplicates: true,
         });
       }
+      await createUniqueOfferings(tx, ctx.workspaceId, company.id, dto.uniqueOfferings);
 
       // P5（设计 2026-11-08-p5-user-loop §4）：注册引导档案事实 → 可审批的 Claim 草稿
       // （NEEDS_REVIEW）。解决「新空间无已批准 Claim → ICP 被 NO_APPROVED_CLAIMS 卡死」；
@@ -705,7 +712,7 @@ export class CompanyService {
 
         // 清理上一站未经人工勾选的 source = 'understanding_fast' 产品草稿。
         const fastOfferings = await tx.offering.findMany({
-          where: { companyId: company.id, source: FAST_OFFERING_SOURCE },
+          where: { companyId: company.id, source: FAST_OFFERING_SOURCE, ...LEGACY_OFFERING_SCOPE },
           select: { id: true, attributes: true },
         });
         const removableIds = fastOfferings
@@ -834,7 +841,7 @@ export class CompanyService {
   }
 
   /** 结构化产品/服务（理解工作流抽取，带溯源）。company 不存在时 404。 */
-  async listOfferings(ctx: RequestContext, companyId: string) {
+  async listOfferings(ctx: RequestContext, companyId: string, includeUnique = false) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const company = await tx.companyProfile.findUnique({
         where: { id: companyId },
@@ -844,7 +851,7 @@ export class CompanyService {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
       }
       return tx.offering.findMany({
-        where: { companyId },
+        where: { companyId, ...(includeUnique ? {} : LEGACY_OFFERING_SCOPE) },
         orderBy: [{ confidence: 'desc' }, { name: 'asc' }],
       });
     });

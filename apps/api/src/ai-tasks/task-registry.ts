@@ -393,7 +393,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'icp.design': {
     id: 'icp.design',
-    promptVersion: 'prompt-v7',
+    promptVersion: 'prompt-v8',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -918,7 +918,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.query_plan': {
     id: 'discovery.query_plan',
-    promptVersion: 'prompt-v10',
+    promptVersion: 'prompt-v11',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -1041,7 +1041,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   // 不执行、不写任何业务表、零工具；plan_hash 由 gain-saas 单一权威计算（D-M2.1-b）。
   'campaign.plan': {
     id: 'campaign.plan',
-    promptVersion: 'prompt-v4',
+    promptVersion: 'prompt-v5',
     allowedTools: [],
     maxCostCents: 60,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,

@@ -47,7 +47,7 @@ jobs:
               case "$path" in
                 docs/governance/app-user-table-privileges.json | docs/governance/ci-baselines/g2-migration-integrity.json | docs/governance/ci-baselines/g5-rls-catalog.json | \
                 apps/api/src/discovery/channel-catalog* | apps/api/src/discovery/providers/channel-catalog* | apps/api/src/discovery/raw-source-writer.ts | \
-                scripts/regression/channel-catalog-v4-pg.test.mjs | scripts/regression/isolated-postgres.mjs | \
+                scripts/regression/channel-catalog-v4-pg.test.mjs | scripts/regression/offering-v2.test.mjs | scripts/regression/step2-data-model-pg.test.mjs | scripts/regression/vertical-plan-pg.test.mjs | scripts/regression/isolated-postgres.mjs | \
                 packages/db/* | infra/postgres/* | apps/api/src/prisma/* | */prisma/schema.prisma | */prisma/migrations/*)
                   run_db=true ;;
               esac
@@ -116,6 +116,7 @@ jobs:
           node --test scripts/regression/outreach-lead-package.test.mjs
           node --test scripts/regression/employee-resource-read.test.mjs scripts/regression/employee-run-results.test.mjs scripts/regression/employee-document-evidence.test.mjs
           node --test scripts/regression/employee-confirmation-evidence.test.mjs
+          node --import tsx --test apps/api/src/skills/packs/vertical/vertical-pack.registry.test.ts
           node --test scripts/regression/employee-discovery-protection.test.mjs
           node --test scripts/regression/step1e-domain-stream-industry.test.mjs scripts/regression/step1e-retry-phone-sam.test.mjs
           node scripts/regression/contact-avatar.mjs offline
@@ -247,6 +248,9 @@ jobs:
           pnpm --filter @global/contracts build
           pnpm --filter @global/api build
           node --test scripts/regression/channel-catalog-v4-pg.test.mjs
+          node --test scripts/regression/offering-v2.test.mjs
+          node --test scripts/regression/step2-data-model-pg.test.mjs
+          node --test scripts/regression/vertical-plan-pg.test.mjs
 
   oci:
     name: Runtime image build and startup
