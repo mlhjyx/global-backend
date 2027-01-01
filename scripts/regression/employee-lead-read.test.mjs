@@ -475,7 +475,9 @@ function integration(t, v) {
   const controller = new EmployeeLeadController(service);
   state.run = async () => {
     try {
-      return await controller[v.method](await authenticate(v));
+      return await controller[v.method](await authenticate(v), state.accept, {
+        type: value => { state.media = value; },
+      });
     } catch (error) {
       throw state.fixtureError ?? error;
     }
@@ -1021,7 +1023,14 @@ test('employee delivery requires both the delivered portal and a currently appro
   const read = async () => (await state.run()).data.companyChannels;
   assert.deepEqual(await read(), []);
   state.procurement = [{ entityId: companyId, value: { kind: 'supplier_portal', supplier_access: 'new_supplier', value } }];
+  for (const accept of [undefined, '*/*', 'application/json']) {
+    state.accept = accept;
+    assert.deepEqual(await read(), []);
+    assert.equal(state.media, undefined);
+  }
+  state.accept = 'application/vnd.gainos.employee-delivery.v2+json';
   assert.deepEqual(await read(), [{ kind: 'supplier_portal', value }]);
+  assert.equal(state.media, state.accept);
   live.sourceUrl = sourceUrl + '/changed';
   assert.deepEqual(await read(), []);
   live.sourceUrl = sourceUrl;

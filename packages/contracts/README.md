@@ -45,6 +45,8 @@ Step 1C 的 PR 先合 Backend，再合 Gain-SaaS。引擎默认关闭新增门�
 
 `LeadQualified` v2 和 `LeadQualifiedContactsRefreshed` v1 共用公司渠道结构。官方采购门户为 `supplier_portal`，需有 HTTPS 来源，目标可在第三方采购平台。它属于 C1 公司入口，不能计为 P1 或已联系。员工交付同时复核交付记录、当期来源权限、采购证据与禁联状态。
 
+员工交付和公司渠道复核沿用同一个 GET 路径。旧版 `application/json` 响应只含 `email` 和 `contact_form`。新版消费端明确发送 `Accept: application/vnd.gainos.employee-delivery.v2+json` 后才能在同类型的成功响应中获得门户。缺省或通配请求保持旧版。错误仍以 `application/json` 返回。
+
 PR 的 CI 使用固定版本 `oasdiff` 对比 PR 合并提交的第一父提交与合并结果中的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。确需破坏性变更时，给引擎 PR 加 `breaking-api` 标签跳过此项。
 
 下线或破坏性修改 SaaS 在用的接口时，先在 `gain-saas` 停止调用该接口、更新 `used-operations.json`，并合入部署上线。然后再开引擎 PR 删除或修改对应接口，并加上 `breaking-api` 标签。

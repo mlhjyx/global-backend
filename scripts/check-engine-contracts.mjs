@@ -99,7 +99,7 @@ function checkEmployeeLeadContract(selected) {
   const company = { companyName: text, domain: nullable, country: nullable };
   const summary = { leadId: id, buyerCompanyId: id, icpId: id, ...company, status, queue };
   const byQueue = closed(Object.fromEntries(queue.enum.map(key => [key, count])));
-  const companyChannels = array(closed({ kind: choices('email', 'contact_form', 'supplier_portal'), value: text }));
+  const companyChannels = array(closed({ kind: choices('email', 'contact_form'), value: text }));
   const people = closed({ contacts: array(closed({ contactId: id, contactPointId: id, name: nullable,
     nameDerivedPendingReview: flag, email: { ...text, format: 'email' } })) });
   const avatarPoint = { contactId: id, contactPointId: id, name: text, nameDerivedPendingReview: { type: 'boolean', enum: [false] },
@@ -142,7 +142,7 @@ function checkEmployeeLeadContract(selected) {
     same(Object.keys(op.responses), ['200', ...Object.keys(errors)], path + ' response statuses');
     const success = op.responses[200];
     same(success.headers, { 'Cache-Control': { schema: choices('private, no-store') } }, path + ' cache policy');
-    same(success.content, jsonContent({ oneOf: actions.map(action => {
+    const expected = jsonContent({ oneOf: actions.map(action => {
       const legacy = ['legacy-handoff', 'company-check', 'verify'].includes(action);
       const purpose = action === 'avatars' || action === 'avatar' ? choices('employee.customer', 'legacy.assigned-avatar')
       : action === 'candidates' ? choices('employee.customer', 'legacy.assigned-draft')
@@ -154,7 +154,17 @@ function checkEmployeeLeadContract(selected) {
         ...(action === 'detail' ? { staleQualifiedLeadIds: array(id) } : {}),
       }, 'staleQualifiedLeadIds');
       return closed({ data: data[action], meta });
-    }) }), path + ' closed response fields and action binding');
+    }) });
+    if (method === 'delivery') {
+      const portal = structuredClone(expected['application/json']);
+      for (const variant of portal.schema.oneOf) {
+        variant.properties.data.properties.companyChannels = array(closed({
+          kind: choices('email', 'contact_form', 'supplier_portal'), value: text,
+        }));
+      }
+      expected['application/vnd.gainos.employee-delivery.v2+json'] = portal;
+    }
+    same(success.content, expected, path + ' closed response fields and action binding');
     for (const [statusCode, codes] of Object.entries(errors)) {
       const error = closed({ code: choices(...codes), message: text,
         ...(statusCode === '403' && { details: closed({ required: array(choices(employeeScope)) }) }) }, 'details');
@@ -179,6 +189,10 @@ for (const mutate of [
   (_, __, routes) => {
     const contacts = routes[employeeRoot + '/{leadId}/contacts'].get.responses[200].content['application/json'];
     contacts.schema.oneOf[0].properties.data.properties.contacts.items.properties.sourceUrl = { type: 'string' };
+  },
+  (_, __, routes) => {
+    const content = routes[employeeRoot + '/{leadId}/delivery'].get.responses[200].content;
+    content['application/json'] = content['application/vnd.gainos.employee-delivery.v2+json'];
   },
   (_, __, routes) => { routes[employeeRoot + '/extra'] = routes[employeeRoot]; },
 ]) {
