@@ -854,7 +854,7 @@ const DESTRUCTIVE_LITERAL = /^\s*(DROP\s+(TABLE|SCHEMA)\b|TRUNCATE\b|ALTER\s+TAB
 // Recognize only complete, additive DELETE + ROW_COUNT steps in this fixed function.
 // Unrelated statements and dynamic names still require database review.
 function checkedPurgeSteps(body) {
-  const begin = /^\s*DECLARE\s+definition text := pg_get_functiondef\('public\.purge_workspace_tenant_data_v1\(uuid\)'::regprocedure\);\s+anchor text := '  DELETE FROM public\."company_profile" WHERE "workspace_id" = p_workspace_id;';\s+BEGIN\s+IF length\(definition\) - length\(replace\(definition, anchor, ''\)\) <> length\(anchor\) THEN\s+RAISE EXCEPTION 'PURGE_ANCHOR_MISMATCH';\s+END IF;\s+EXECUTE replace\(definition, anchor, \$steps\$/u.exec(body);
+  const begin = /^\s*DECLARE\s+definition text := pg_get_functiondef\('public\.purge_workspace_tenant_data_v1\(uuid\)'::regprocedure\);\s+anchor text := '  DELETE FROM public\."(?:company_profile|offering)" WHERE "workspace_id" = p_workspace_id;';\s+BEGIN\s+IF length\(definition\) - length\(replace\(definition, anchor, ''\)\) <> length\(anchor\) THEN\s+RAISE EXCEPTION 'PURGE_ANCHOR_MISMATCH';\s+END IF;\s+EXECUTE replace\(definition, anchor, \$steps\$/u.exec(body);
   if (!begin) return null;
   const input = body.slice(begin[0].length);
   const step = /\s*DELETE FROM public\."([a-z][a-z0-9_]*)" WHERE "workspace_id" = p_workspace_id;\s+GET DIAGNOSTICS v_rows = ROW_COUNT;\s+IF v_rows > 0 THEN v_counts := v_counts \|\| jsonb_build_object\('\1', v_rows\); END IF;/uy;
@@ -1405,10 +1405,12 @@ export function checkAgainstBase(repo, baseRef) {
       findings.push({ rule: 'FM-G5', relation: key, migration: null, line: null, message: `${key} 的 G5 目录分类被修改但本次迁移未改变该表` });
     }
   }
+  const purge = { covered: [], uncovered: [], unknown: [] };
   for (const key of created) {
     const rel = after.get(key);
     if (!isTableRelation(rel) || !rel.ws) continue;
     const covered = coverage(state, key);
+    purge[covered].push(key);
     if (covered === 'uncovered') {
       findings.push({ rule: 'FM-PURGE', relation: key, migration: null, line: null, message: `新租户表 ${key} 未纳入整空间清理：需在 ${PURGE_FUNCTION} 中显式 DELETE，或以 ON DELETE CASCADE 外键链接到已覆盖的表` });
     } else if (covered === 'unknown') {
@@ -1417,7 +1419,7 @@ export function checkAgainstBase(repo, baseRef) {
   }
   for (const problem of manifestStructure(files.headManifest)) findings.push({ rule: 'FM-PRIV', migration: null, line: null, message: problem });
   for (const problem of baselineHygiene({ g5: files.headG5, g2: files.g2, drift: files.drift })) findings.push({ rule: 'FM-BASELINE', migration: null, line: null, message: problem });
-  return { mode: 'base', base: baseCommit, mergeBase, added, findings, inconclusive };
+  return { mode: 'base', base: baseCommit, mergeBase, added, findings, inconclusive, purge };
 }
 
 // ───────────────────────────── 模式：--audit ─────────────────────────────
@@ -1524,6 +1526,9 @@ function print(result, json) {
   if (result.mode === 'audit') {
     console.log(`[${GATE}] audit：${result.migrations} 个迁移，规则命中 ${JSON.stringify(result.ruleCounts)}；G5 静态不符 ${result.g5Mismatch.length}；权限清单静态不符 ${result.privMismatch.length}；租户表清理覆盖 covered=${result.purge.covered.length} uncovered=${result.purge.uncovered.length} unknown=${result.purge.unknown.length}`);
     return;
+  }
+  if (result.mode === 'base') {
+    console.log(`[${GATE}] 新租户表清理覆盖 covered=${result.purge.covered.length} uncovered=${result.purge.uncovered.length} unknown=${result.purge.unknown.length}`);
   }
   const where = (f) => [f.migration, f.line ? `L${f.line}` : null, f.relation].filter(Boolean).join(' ');
   for (const f of result.findings) console.error(`  ✗ ${f.rule} ${where(f)}: ${f.message}`);

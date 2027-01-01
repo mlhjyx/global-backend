@@ -143,6 +143,13 @@ function check({ relations, defaultAcl, privileges }) {
   const today = todayIsoDate();
   const problems = [];
   const seen = new Set();
+  const requiredWorkspaces = baseline.requiredWorkspaceTables ?? [];
+  const workspaceTables = new Set(relations
+    .filter((table) => classify(table) === 'workspace_rls')
+    .map((table) => table.name));
+  for (const name of requiredWorkspaces) {
+    if (!workspaceTables.has(name)) problems.push(`${name} 必须存在且符合 workspace RLS 规则`);
+  }
 
   for (const table of relations) {
     const class_ = classify(table);
@@ -207,7 +214,8 @@ function check({ relations, defaultAcl, privileges }) {
 }
 
 function writeBaseline({ relations }) {
-  const previous = loadBaseline().tables ?? {};
+  const baseline = loadBaseline();
+  const previous = baseline.tables ?? {};
   const sorted = [...relations].sort((a, b) =>
     a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
   );
@@ -231,6 +239,7 @@ function writeBaseline({ relations }) {
   const payload = {
     $comment:
       'G5 RLS/租户目录基线（ch08 §3.4）：带 workspace_id 的表必须 RLS+FORCE+策略；其余表必须在此明确分类。只许收紧。',
+    requiredWorkspaceTables: baseline.requiredWorkspaceTables ?? [],
     tables,
   };
   writeFileSync(BASELINE_PATH, `${JSON.stringify(payload, null, 2)}\n`);
