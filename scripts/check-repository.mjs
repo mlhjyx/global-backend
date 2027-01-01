@@ -1,6 +1,7 @@
 import ts from 'typescript';
 import { avatarLifecycle, avatarOffline } from './regression/contact-avatar.mjs';
 import { findOrphanRegressionTests } from './ci-regression-guard.mjs';
+import { formatFinding, runFloorGuard } from './floor-guard.mjs';
 import { hasPackageImport, scanPnpmLicenses } from './spdx-license-check.mjs';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -184,7 +185,8 @@ for (const path of changed.filter(p => paths.has(p) && existsSync(resolve(root, 
       path === 'scripts/regression/employee-run-results.test.mjs' ||
       path === 'scripts/regression/employee-confirmation-evidence.test.mjs' ||
       path === 'scripts/regression/employee-discovery-protection.test.mjs' ||
-      path === 'scripts/regression/employee-document-evidence.test.mjs') continue;
+      path === 'scripts/regression/employee-document-evidence.test.mjs' ||
+      path === 'scripts/regression/floor-guard.test.mjs') continue;
   if (/^apps\/api\/scripts\/test-[^/]+\.mts$/.test(path) ||
       /(?:^|\/)(?:__tests__|tests?)\/.*\.(?:[cm]?[jt]sx?|py|go)$|\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$/.test(path)) {
     fail(path, 'place regression probes in the task evidence directory');
@@ -209,5 +211,13 @@ if (existsSync(ciWorkflowPath)) {
   for (const orphan of findOrphanRegressionTests(paths, readFileSync(ciWorkflowPath, 'utf8'), LOCAL_ONLY_REGRESSION_TESTS)) {
     fail(orphan, 'orphan regression test is not executed in .github/workflows/ci.yml');
   }
+}
+// Diff-scoped Floor Guard (3-state: 0 clean, 1 violation, 2 invalid/incomplete check).
+const floorRes = runFloorGuard({ root, base, policyPath: 'docs/governance/floor-guard-waivers.json' });
+if (floorRes.exitCode === 2) {
+  console.error('floor-guard: ' + floorRes.error);
+  process.exitCode = 2;
+} else if (floorRes.exitCode === 1) {
+  for (const f of floorRes.findings) fail(f.file, formatFinding(f));
 }
 console.log('Verified relative links:', links);
