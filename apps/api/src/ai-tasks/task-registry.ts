@@ -886,7 +886,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.qualify_fit': {
     id: 'discovery.qualify_fit',
-    promptVersion: 'prompt-v62',
+    promptVersion: 'prompt-v63',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,

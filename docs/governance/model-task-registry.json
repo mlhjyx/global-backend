@@ -502,8 +502,8 @@
       "registeredOnly": false
     },
     "discovery.qualify_fit": {
-      "promptVersion": "prompt-v62",
-      "promptTemplateHash": "cc591d5f2b12b598c8a6df5656e4a3efc07a86e9438fe19c8846791ec7295e35",
+      "promptVersion": "prompt-v63",
+      "promptTemplateHash": "dd93b8294e672e6ae84857dfcf7846966bf79e323d813918f26e913e009be462",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -1332,7 +1332,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v62",
+      "promptVersion": "prompt-v63",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1360,7 +1360,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v62",
+      "promptVersion": "prompt-v63",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1389,7 +1389,7 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v62",
+      "promptVersion": "prompt-v63",
       "inputDataCategories": [
         "公司资料",
         "个人数据"
@@ -1418,14 +1418,14 @@
       "reasoningEffort": null,
       "timeoutMs": 180000,
       "primaryAttemptTimeoutMs": 100000,
-      "promptVersion": "prompt-v62",
+      "promptVersion": "prompt-v63",
       "inputDataCategories": [
         "公司资料",
         "整页",
         "个人数据"
       ],
       "cacheable": true,
-      "timingNotes": "流式场景首尝试 28 秒、总限 32 秒；启动兜底前须至少剩余 10 秒。",
+      "timingNotes": "首家结果目标 90 秒。流式强判总限 32 秒，其中主判 19 秒、退避至多 1 秒、单次备用 10 秒、结算预留 2 秒。",
       "cacheNotes": "注册任务结果缓存之外，流式判断还用 FitIcpCache。"
     },
     {

@@ -41,6 +41,7 @@
       "format": "uuid"
     },
     "company_channels": {
+      "description": "Replacement company channels including verified C1 supplier portals. Omission preserves the prior projection.",
       "$ref": "lead-qualified.v2.schema.json#/properties/company_channels"
     },
     "social_profiles": {

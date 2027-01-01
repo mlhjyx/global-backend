@@ -1,3 +1,4 @@
+import { STREAMING_L1_FIRST_RESULT_TARGET_MS } from '../execution-limits/streaming-l1-limits';
 import { hasOfferContext, offerHints } from '../discovery/streaming/offer-context';
 import { buyerVerificationFor, verifiedBuyerProofFor } from '../discovery/buyer-verification';
 import { loadRunIcp, runAllowsExternal } from '../discovery/run-icp-snapshot';
@@ -1043,6 +1044,14 @@ export async function processStreamingL1MicroBatchHelper(
           }),
         };
       });
+      // The run lock serializes first-result recording with company_done. Include recall and queue time.
+      if (nextStats.firstCompanyResult === undefined) {
+        const elapsedMs = Date.now() - run.createdAt.getTime();
+        nextStats.firstCompanyResult = {
+          elapsedMs, targetMs: STREAMING_L1_FIRST_RESULT_TARGET_MS,
+          withinTarget: elapsedMs >= 0 && elapsedMs <= STREAMING_L1_FIRST_RESULT_TARGET_MS,
+        };
+      }
       await tx.discoveryRun.update({
         where: { id: args.runId },
         data: { stats: nextStats as unknown as Prisma.InputJsonValue },

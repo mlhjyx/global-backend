@@ -288,6 +288,11 @@ function resourceTables(state, v) {
     } },
     fieldEvidence: {
       findMany: async ({ where }) => {
+        if (where.field === 'company.procurement_entries') {
+          assert.equal(where.workspaceId, workspace);
+          assert.deepEqual(where.entityId.in, [companyId]);
+          return state.procurement ?? [];
+        }
         if (where.entityType === 'company') {
           assert.equal(where.workspaceId, workspace);
           if (where.id) return state.identity.filter(f => where.id.in.includes(f.id)).map(({ id, value }) => ({ id, value }));
@@ -470,7 +475,9 @@ function integration(t, v) {
   const controller = new EmployeeLeadController(service);
   state.run = async () => {
     try {
-      return await controller[v.method](await authenticate(v));
+      return await controller[v.method](await authenticate(v), state.accept, {
+        type: value => { state.media = value; },
+      });
     } catch (error) {
       throw state.fixtureError ?? error;
     }
@@ -1004,4 +1011,35 @@ test('legacy draft and generic contact tokens cannot request employee photos',()
     const claim={...jwt.employeeLeadRead,...override};
     assert.throws(()=>parseEmployeeLeadToken({...jwt,employeeLeadRead:claim},header,audience,'workspace','roles'));
   }
+});
+
+test('employee delivery requires both the delivered portal and a currently approved buyer source', async t => {
+  const state = integration(t, vector('delivery'));
+  process.env.LEAD_SUPPLIER_PORTAL_DELIVERY = 'on';
+  const value = 'https://sourcing.example.org/buyer/register';
+  state.delivered = [{ channel: 'supplier_portal', value, status: 'VALID', source_url: sourceUrl }];
+  const live = { ...state.channels[0], channel: 'supplier_portal', value, dataClass: 'green' };
+  state.channels.push(live);
+  const read = async () => (await state.run()).data.companyChannels;
+  assert.deepEqual(await read(), []);
+  state.procurement = [{ entityId: companyId, value: { kind: 'supplier_portal', supplier_access: 'new_supplier', value } }];
+  for (const accept of [undefined, '*/*', 'application/json']) {
+    state.accept = accept;
+    assert.deepEqual(await read(), []);
+    assert.equal(state.media, undefined);
+  }
+  state.accept = 'application/vnd.gainos.employee-delivery.v2+json';
+  assert.deepEqual(await read(), [{ kind: 'supplier_portal', value }]);
+  assert.equal(state.media, state.accept);
+  live.sourceUrl = sourceUrl + '/changed';
+  assert.deepEqual(await read(), []);
+  live.sourceUrl = sourceUrl;
+  live.subjectVerified = false;
+  assert.deepEqual(await read(), []);
+  live.subjectVerified = true;
+  live.tosStatus = 'restricted';
+  assert.deepEqual(await read(), []);
+  live.tosStatus = null;
+  state.delivered = [];
+  assert.deepEqual(await read(), []);
 });

@@ -10,9 +10,14 @@ export function companyChannelEventsEnabled(): boolean {
   return (process.env.LEAD_COMPANY_CHANNEL_EVENTS ?? '').trim().toLowerCase() !== 'off';
 }
 
+/** Enable only after the workspace consumer can replay both event versions. */
+export function supplierPortalDeliveryEnabled(): boolean {
+  return process.env.LEAD_SUPPLIER_PORTAL_DELIVERY?.trim().toLowerCase() === 'on';
+}
+
 export const DELIVERY_CHANNEL_STATUSES = ['UNVERIFIED', 'VALID', 'RISKY'] as const;
 export type DeliveryCompanyChannel = {
-  channel: 'email' | 'phone' | 'form' | 'whatsapp';
+  channel: 'email' | 'phone' | 'form' | 'supplier_portal' | 'whatsapp';
   value: string;
   status: string;
   source_url: string | null;
@@ -94,6 +99,8 @@ export function validCompanyChannelValue(channel: unknown, value: unknown, sourc
       return isCompanyMailbox(value, sourceUrl);
     case 'phone':
       return /^\+[1-9]\d{6,14}$/u.test(value);
+    case 'supplier_portal':
+      return isCompanyChannelUrl(sourceUrl) && isCompanyChannelUrl(value);
     case 'form':
       return isCompanyChannelUrl(value);
     case 'whatsapp':
@@ -120,7 +127,10 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
   ) {
     if (!DELIVERY_CHANNEL_STATUSES.some((s) => s === status) || !validCompanyChannelValue(channel, value, source))
       return;
-    const key = channel + '\n' + (channel === 'form' ? value.replace(/\/$/u, '') : value);
+    const endpoint = value.replace(/\/$/u, '');
+    if (channel === 'form' && channels.has('supplier_portal\n' + endpoint)) return;
+    if (channel === 'supplier_portal') channels.delete('form\n' + endpoint);
+    const key = channel + '\n' + (channel === 'form' || channel === 'supplier_portal' ? endpoint : value);
     if (!channels.has(key)) {
       channels.set(key, {
         channel,
@@ -141,7 +151,8 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
     if (row.channel !== 'phone' && isPhoneNumberBearingChannelValue(row.channel, row.value)) {
       continue;
     }
-    if (row.channel !== 'email' && row.channel !== 'phone' && row.channel !== 'form_url') {
+    if (row.channel !== 'email' && row.channel !== 'phone' && row.channel !== 'form_url' &&
+        !(row.channel === 'supplier_portal' && row.subject_verified === true && supplierPortalDeliveryEnabled())) {
       continue;
     }
     if (

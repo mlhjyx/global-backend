@@ -143,6 +143,10 @@ function runChecks({ changed, base, head }) {
         add('document-signing', run(process.execPath, ['--test', 'scripts/regression/document-signing.test.mjs']));
         add('document-limits-bytes', run(process.execPath, ['--test', 'scripts/regression/document-limits-bytes.test.mjs']));
         add('employee-lead-read', run(process.execPath, ['--test', 'scripts/regression/employee-lead-read.test.mjs']));
+        add('supplier-portal-delivery', run(process.execPath, ['--test', 'scripts/regression/supplier-portal-delivery.test.mjs']));
+        add('patent-backup-contract', run(process.execPath, ['--test', 'scripts/regression/patent-backup-contract.test.mjs']));
+        add('strong-judge-budget', run(process.execPath, ['--test', 'scripts/regression/strong-judge-budget.test.mjs']));
+        add('outreach-jurisdiction-gate', run(process.execPath, ['--test', 'scripts/regression/outreach-jurisdiction-gate.test.mjs']));
         add('outreach-lead-package', run(process.execPath, ['--test', 'scripts/regression/outreach-lead-package.test.mjs']));
         add('employee-resource-read', run(process.execPath, [
           '--test', 'scripts/regression/employee-resource-read.test.mjs', 'scripts/regression/employee-run-results.test.mjs',

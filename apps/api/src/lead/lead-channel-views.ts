@@ -114,20 +114,9 @@ function groupByCompany<T extends { companyId?: string }>(rows: readonly T[]) {
   return groups;
 }
 
-export async function loadLeadChannelViews(
-  tx: Prisma.TransactionClient,
-  workspaceId: string,
-  companies: Company[],
-  canReadPersonal: boolean,
-  options?: {
-    suppressions?: readonly Suppression[];
-    contacts?: Contact[];
-    includePublishedNumberSummary?: boolean;
-  },
-): Promise<Map<string, LeadChannelView>> {
-  if (!companies.length) return new Map();
-  const companyIds = companies.map((c) => c.id);
-  const channels = await loadCompanyContactChannels(tx, companyIds, true);
+export async function loadProcurementEvidence(
+  tx: Prisma.TransactionClient, workspaceId: string, companyIds: string[],
+) {
   // A supplier-looking URL or a department inbox alone proves no inbound purchasing route.
   const procurement = new Set<string>();
   const procurementKey = (companyId: string, channel: string, value: string) =>
@@ -144,6 +133,25 @@ export async function loadLeadChannelViews(
       entry.kind === 'supplier_portal' ? 'supplier_portal' : null;
     if (channel) procurement.add(procurementKey(row.entityId, channel, entry.value));
   }
+  return (companyId: string, channel: string, value: string) =>
+    procurement.has(procurementKey(companyId, channel, value));
+}
+
+export async function loadLeadChannelViews(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companies: Company[],
+  canReadPersonal: boolean,
+  options?: {
+    suppressions?: readonly Suppression[];
+    contacts?: Contact[];
+    includePublishedNumberSummary?: boolean;
+  },
+): Promise<Map<string, LeadChannelView>> {
+  if (!companies.length) return new Map();
+  const companyIds = companies.map((c) => c.id);
+  const channels = await loadCompanyContactChannels(tx, companyIds, true);
+  const hasProcurementEvidence = await loadProcurementEvidence(tx, workspaceId, companyIds);
   const points = await tx.companyContactPoint.findMany({
     where: { companyId: { in: companyIds } },
     select: {
@@ -385,7 +393,7 @@ export async function loadLeadChannelViews(
                   !personalEmails.has(c.value.toLowerCase())
                 );
               if (c.channel === 'supplier_portal' && c.source_type !== 'operator' &&
-                  !procurement.has(procurementKey(company.id, c.channel, c.value))) return false;
+                  !hasProcurementEvidence(company.id, c.channel, c.value)) return false;
               if (c.channel === 'phone') return permitsCompanyPhone(c.value, c.phone_ext);
               if (c.channel === 'whatsapp') return permitsCompanyWhatsapp(c.value);
               return !invalidUrls.has(urlKey(c.value));
@@ -400,7 +408,7 @@ export async function loadLeadChannelViews(
         : reachableCompanyContactPoints(
             rawPoints
               .filter((p) => p.status !== 'INVALID' && !invalidUrls.has(urlKey(p.value)) &&
-                (p.kind !== 'supplier_page' || procurement.has(procurementKey(company.id, 'supplier_portal', p.value))))
+                (p.kind !== 'supplier_page' || hasProcurementEvidence(company.id, 'supplier_portal', p.value)))
               .map(({ kind, value, status }) => ({ kind, value, status })),
             activeSuppressions,
             company,
@@ -537,7 +545,7 @@ export async function loadLeadChannelViews(
           return personPoints.includes(point) && isDirectPersonalEmailPoint(point, person.fullName);
         }));
       const purchasing = reachableCompanyChannels.some(c => ['VALID', 'UNVERIFIED'].includes(c.status) && c.review !== 'PENDING' &&
-        c.review_reason !== 'IMAGE_OCR' && procurement.has(procurementKey(company.id, c.channel, c.value)));
+        c.review_reason !== 'IMAGE_OCR' && hasProcurementEvidence(company.id, c.channel, c.value));
       const summary: LeadChannelView['summary'] = {
         actionabilityTier: direct ? 'direct_person' : purchasing ? 'verified_procurement' : 'other',
         emails: reachableCompanyChannels

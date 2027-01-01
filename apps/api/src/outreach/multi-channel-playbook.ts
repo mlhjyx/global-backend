@@ -1,6 +1,6 @@
 /**
  * 邮件和 WhatsApp 分别按目标市场的 Market Pack 决定可用渠道。
- * DE / AT / CH 沿用个人邮箱的通知与记录标记，CA / AE / SA 沿用通用页脚规则。
+ * JURIS-01 市场须有明确营销同意，原线程询盘回复和采购门户独立处理。
  * 德国与奥地利的营销邮件需核实同意。法国来源明确拒绝商业推介时停发。
  *  - GB / UK：缺少可核验的收件人及本次用途依据时，营销邮件待核，送达风险另判；
  *  - US（CAN-SPAM）：允许 S 级直邮 + 法定主体/物理地址/退订页脚 + 领英 + 卖方入站 `wa.me`；
@@ -8,6 +8,7 @@
  *    仅在满足 4 重护栏（官网显式公开商务 `wa.me` + 未命中 `phone`/`whatsapp` 抑制 + 含退订句 + 纯人工点击）
  *    时允许人工 `wa.me` 外呼，严禁自动化群发。
  */
+import { requiresVerifiedMarketingConsent } from '../compliance/outreach-jurisdiction-policy';
 import { normalizeJurisdiction } from '../compliance/jurisdiction';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { normalizeMarketCode, resolveRuntimePacks } from '../discovery/pack-runtime-bridge';
@@ -93,7 +94,7 @@ export function evaluateMultiChannelOutreachPolicy(
 
   const embargoed = ['KP', 'IR', 'SY', 'CU'].includes(normalizedCode);
   const refused = input.diffusionCommerciale === false;
-  const needsConsent = normalizedCode === 'DE' || normalizedCode === 'AT';
+  const needsConsent = normalizedCode === 'DE' || normalizedCode === 'AT' || requiresVerifiedMarketingConsent(normalizedCode);
   const needsPurpose = jurisdiction === 'UK' || !market;
   if (refused || embargoed || needsPurpose ||
       (!needsConsent && d3Posture.emailPolicy === 'REVIEW_REQUIRED')) {

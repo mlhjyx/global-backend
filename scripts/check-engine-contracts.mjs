@@ -54,6 +54,12 @@ if (historical.size) {
 for (const key of Object.keys(classes)) check(seen.has(key), 'unregistered provider ' + key);
 
 const { paths, components } = json('packages/contracts/openapi/openapi.json');
+const deliveryChannels = json('packages/contracts/events/payloads/lead-qualified.v2.schema.json').properties.company_channels;
+const refreshChannels = json('packages/contracts/events/payloads/lead-qualified-contacts-refreshed.v1.schema.json').properties.company_channels;
+check(refreshChannels.$ref === 'lead-qualified.v2.schema.json#/properties/company_channels',
+  'contact refresh must share the qualified company-channel schema');
+check(isDeepStrictEqual(deliveryChannels.items.properties.channel.enum,
+  ['email', 'phone', 'form', 'supplier_portal', 'whatsapp']), 'unexpected delivery channel contract');
 const typeDescription = AI_TASKS['company_understanding.extract_claims'].outputSchema.properties.claims.items.properties.type.description;
 check(isDeepStrictEqual(typeDescription.split('|').map(t => t.trim()), WEBSITE_CLAIM_TYPES),
   'website claim review types disagree with the extraction registry');
@@ -136,7 +142,7 @@ function checkEmployeeLeadContract(selected) {
     same(Object.keys(op.responses), ['200', ...Object.keys(errors)], path + ' response statuses');
     const success = op.responses[200];
     same(success.headers, { 'Cache-Control': { schema: choices('private, no-store') } }, path + ' cache policy');
-    same(success.content, jsonContent({ oneOf: actions.map(action => {
+    const expected = jsonContent({ oneOf: actions.map(action => {
       const legacy = ['legacy-handoff', 'company-check', 'verify'].includes(action);
       const purpose = action === 'avatars' || action === 'avatar' ? choices('employee.customer', 'legacy.assigned-avatar')
       : action === 'candidates' ? choices('employee.customer', 'legacy.assigned-draft')
@@ -148,7 +154,17 @@ function checkEmployeeLeadContract(selected) {
         ...(action === 'detail' ? { staleQualifiedLeadIds: array(id) } : {}),
       }, 'staleQualifiedLeadIds');
       return closed({ data: data[action], meta });
-    }) }), path + ' closed response fields and action binding');
+    }) });
+    if (method === 'delivery') {
+      const portal = structuredClone(expected['application/json']);
+      for (const variant of portal.schema.oneOf) {
+        variant.properties.data.properties.companyChannels = array(closed({
+          kind: choices('email', 'contact_form', 'supplier_portal'), value: text,
+        }));
+      }
+      expected['application/vnd.gainos.employee-delivery.v2+json'] = portal;
+    }
+    same(success.content, expected, path + ' closed response fields and action binding');
     for (const [statusCode, codes] of Object.entries(errors)) {
       const error = closed({ code: choices(...codes), message: text,
         ...(statusCode === '403' && { details: closed({ required: array(choices(employeeScope)) }) }) }, 'details');
@@ -173,6 +189,10 @@ for (const mutate of [
   (_, __, routes) => {
     const contacts = routes[employeeRoot + '/{leadId}/contacts'].get.responses[200].content['application/json'];
     contacts.schema.oneOf[0].properties.data.properties.contacts.items.properties.sourceUrl = { type: 'string' };
+  },
+  (_, __, routes) => {
+    const content = routes[employeeRoot + '/{leadId}/delivery'].get.responses[200].content;
+    content['application/json'] = content['application/vnd.gainos.employee-delivery.v2+json'];
   },
   (_, __, routes) => { routes[employeeRoot + '/extra'] = routes[employeeRoot]; },
 ]) {

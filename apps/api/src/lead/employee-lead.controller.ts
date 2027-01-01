@@ -1,4 +1,5 @@
-import { applyDecorators, Controller, Get, Header, HttpException, UseGuards } from '@nestjs/common';
+import { applyDecorators, Controller, Get, Header, Headers, HttpException, Res, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
 import { AuthGuard } from '../auth/auth.guard';
@@ -35,7 +36,7 @@ const summary = {
   status: enumeration(...EMPLOYEE_LEAD_STATUSES), queue: enumeration(...EMPLOYEE_LEAD_QUEUES),
 };
 const validUntil = { ...instant, nullable: true };
-const channels = listOf(closed({ kind: enumeration('email', 'contact_form'), value: text }));
+const portalMediaType = 'application/vnd.gainos.employee-delivery.v2+json';
 const contacts = closed({ contacts: listOf(closed({
   contactId: uuid, contactPointId: uuid, name: nullableText, nameDerivedPendingReview: flag, email: { ...text, format: 'email' },
 })) });
@@ -70,13 +71,28 @@ const errorCodes = {
   502: ['CUSTOMER_CONTRACT_MISMATCH'],
   503: ['CUSTOMER_READ_UNAVAILABLE'],
 };
+function deliverySchema(...kinds: string[]): SchemaObject {
+  const channels = listOf(closed({ kind: enumeration(...kinds), value: text }));
+  return { oneOf: [
+    response('delivery', closed({
+      leadId: uuid, qualifiedLeadId: uuid, ...company, validUntil, companyChannels: channels,
+      publicRoles: listOf(closed({ title: nullableText, department: nullableText })),
+    }), closed(deliveryTarget)),
+    response('company-check', closed({ companyChannels: channels }), closed(deliveryTarget)),
+  ] };
+}
+
 function readResponses(...variants: SchemaObject[]) {
+  return readContent({ 'application/json': { schema: { oneOf: variants } } });
+}
+
+function readContent(content: Record<string, { schema: SchemaObject }>) {
   return applyDecorators(
     Header('Cache-Control', 'private, no-store'),
     ApiResponse({
       status: 200, description: '仅返回本次回查与真实资源共同允许的字段。meta 供服务端终检。',
       headers: { 'Cache-Control': { schema: enumeration('private, no-store') } },
-      schema: { oneOf: variants },
+      content,
     }),
     ...Object.entries(errorCodes).map(([status, codes]) => ApiResponse({
       status: Number(status), description: codes.join(' / '),
@@ -141,15 +157,26 @@ export class EmployeeLeadController {
   @EmployeeLeadRoute('delivery')
   @ApiOperation({ operationId: 'EmployeeLeadController_delivery_v1', summary: '核对已授权的单次交付或复查公司渠道' })
   @ApiParam({ name: 'leadId', schema: uuid })
-  @readResponses(
-    response('delivery', closed({
-      leadId: uuid, qualifiedLeadId: uuid, ...company, validUntil, companyChannels: channels,
-      publicRoles: listOf(closed({ title: nullableText, department: nullableText })),
-    }), closed(deliveryTarget)),
-    response('company-check', closed({ companyChannels: channels }), closed(deliveryTarget)),
-  )
-  delivery(@Ctx() ctx: RequestContext) {
-    return this.read(ctx);
+  @readContent({
+    'application/json': { schema: deliverySchema('email', 'contact_form') },
+    [portalMediaType]: { schema: deliverySchema('email', 'contact_form', 'supplier_portal') },
+  })
+  async delivery(
+    @Ctx() ctx: RequestContext,
+    @Headers('accept') accept: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.read(ctx);
+    // Only an explicit opt-in can widen the closed enum. Wildcards keep the original wire shape.
+    if (accept?.trim().toLowerCase() === portalMediaType) {
+      res.type(portalMediaType);
+      return result;
+    }
+    const { data } = result;
+    if ('companyChannels' in data && data.companyChannels) {
+      return { ...result, data: { ...data, companyChannels: data.companyChannels.filter(c => c.kind !== 'supplier_portal') } };
+    }
+    return result;
   }
 
   @Get(':leadId/contacts')
