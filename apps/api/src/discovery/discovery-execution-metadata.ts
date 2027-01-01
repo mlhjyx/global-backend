@@ -4,7 +4,7 @@ import {
   manufacturerNetworkExecutionSnapshot,
   readManufacturerNetworkExecutionBody,
 } from "./manufacturer-network-execution";
-import type { DiscoveryDeliveryTarget } from './delivery-target';
+import { DEFAULT_DISCOVERY_DELIVERY_TARGET, type DiscoveryDeliveryOptions, type DiscoveryDeliveryTarget } from './delivery-target';
 
 /** Attribution validation still precedes Grant verification/consumption; this helper performs no I/O. */
 export function prepareDiscoveryExecutionMetadata(
@@ -46,20 +46,26 @@ export function prepareDiscoveryExecutionMetadata(
   return { executeBody, executionSnapshot };
 }
 
-/** v4 preserves the submitted IDs except for the canonical workspace and attempt key. */
+/** v1 keeps the original v4 wire digest. canonical-v2 binds the new delivery metadata. */
 export function discoveryExecutionDigest(
   workspaceId: string, requestedBy: string, planId: string, attemptId: string | undefined,
   taskRef?: { taskId: string; taskRunId: string }, revision?: string,
-  deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string,
+  deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string, delivery?: DiscoveryDeliveryOptions,
 ) {
   const attemptKey = attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase();
   const values: unknown[] = [
     workspaceId, requestedBy, planId, attemptKey ?? null,
     taskRef?.taskId ?? null, taskRef?.taskRunId ?? null, revision ?? null,
   ];
-  // Keep v4 hashes stable for legacy rows and extend the binding for Wave2
-  // requests that carry a target or an explicit continuation source.
-  if (deliveryTarget !== undefined || resumeRunId !== undefined) {
+  const { deliveryMode, mandateVersion } = delivery ?? {};
+  if (deliveryMode !== undefined || mandateVersion !== undefined) {
+    values[0] = workspaceId.toLowerCase();
+    values.push(
+      'canonical-v2', deliveryTarget ?? DEFAULT_DISCOVERY_DELIVERY_TARGET,
+      resumeRunId?.toLowerCase() ?? null, deliveryMode ?? null, mandateVersion ?? null,
+      resumeRunId ? 'CONTINUATION' : null,
+    );
+  } else if (deliveryTarget !== undefined || resumeRunId !== undefined) {
     values.push(deliveryTarget ?? null, resumeRunId?.toLowerCase() ?? null);
   }
   const requestSha256 = createHash('sha256').update(JSON.stringify(values)).digest('hex');

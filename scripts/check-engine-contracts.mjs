@@ -350,7 +350,7 @@ check(contract.executionContractVersion === 4 && contract.vectors.length > 0, 'm
 for (const { input, digestAttemptId, digestInputUtf8, requestSha256, name } of contract.vectors) {
   const { workspace, requestedBy, planId, body = {} } = input;
   const result = discoveryExecutionDigest(workspace.toLowerCase(), requestedBy, planId, body.attemptId,
-    body.taskRef, body.manufacturerNetworkRevision);
+    body.taskRef, body.manufacturerNetworkRevision, body.deliveryTarget, body.resumeRunId, body);
   check((result.attemptKey ?? null) === digestAttemptId && result.requestSha256 === requestSha256 &&
     sha(digestInputUtf8) === requestSha256, 'inconsistent execution digest ' + name);
 }

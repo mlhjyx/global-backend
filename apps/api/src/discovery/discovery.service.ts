@@ -20,7 +20,10 @@ import { readFinderStops } from './finder-stop-diagnostics';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { readProductIntent, withProductIntent } from './product-intent';
 import { discoveryExecutionDigest, prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
-import type { DiscoveryDeliveryTarget } from './delivery-target';
+import {
+  DEFAULT_DISCOVERY_DELIVERY_TARGET, LEGACY_DISCOVERY_DELIVERY_TARGET,
+  type DiscoveryDeliveryOptions, type DiscoveryDeliveryTarget,
+} from './delivery-target';
 import { requireRunSeller } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
@@ -35,7 +38,7 @@ import {
   emailDerivedNamePendingContactIdsFromEvidence,
   loadEmailDerivedNamePendingContactIds,
 } from './contact-name-review';
-import { ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -140,6 +143,15 @@ async function priorAttempt(tx: Prisma.TransactionClient, ctx: RequestContext, p
   }
 }
 
+/** An authenticated replay may return a prior receipt, but it cannot create a new 1000-target run. */
+function assertNewDeliveryTarget(target: DiscoveryDeliveryTarget | undefined) {
+  if (target === LEGACY_DISCOVERY_DELIVERY_TARGET) {
+    throw new BadRequestException({
+      error: { code: 'DISCOVERY_DELIVERY_TARGET_HISTORICAL_ONLY', message: '1000 仅用于重放已有寻源执行' },
+    });
+  }
+}
+
 @Injectable()
 export class DiscoveryService {
   constructor(
@@ -155,10 +167,11 @@ export class DiscoveryService {
 
   async previewExecution(ctx: RequestContext, planId: string, confirmationId: string, attemptId: string,
     taskRef: { taskId: string; taskRunId: string }, revision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
-    deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string, employeeEvidenceVersion?: unknown) {
+    deliveryTarget?: DiscoveryDeliveryTarget, resumeRunId?: string, employeeEvidenceVersion?: unknown,
+    delivery?: DiscoveryDeliveryOptions) {
     requireManagedAttempt(confirmationId, attemptId, taskRef);
     prepareDiscoveryExecutionMetadata(planId, attemptId, revision, taskRef);
-    const { requestSha256 } = discoveryExecutionDigest(ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, revision, deliveryTarget, resumeRunId);
+    const { requestSha256 } = discoveryExecutionDigest(ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, revision, deliveryTarget, resumeRunId, delivery);
     const binding = { workspaceId: ctx.workspaceId, planId: planId.toLowerCase(), requestedBy: ctx.userId, confirmationId: confirmationId.toLowerCase(),
       attemptId: attemptId.toLowerCase(), taskRef, requestSha256 };
     return this.prisma.withWorkspace(ctx.workspaceId, async tx => {
@@ -170,6 +183,7 @@ export class DiscoveryService {
       const prior = await priorAttempt(tx, ctx, plan.id, binding.attemptId, requestSha256, binding.confirmationId);
       if (prior && 'rejectedCode' in prior) scopeConflict(prior.rejectedCode, undefined, prior.details);
       if (prior) return { confirmationId: binding.confirmationId, runId: prior.id, status: prior.status };
+      assertNewDeliveryTarget(deliveryTarget);
       const checked = await checkAdmission(tx, ctx, plan, binding, this.providers, authority, true, employeeEvidenceVersion);
       return { confirmationId: binding.confirmationId, sourceDegradations: checked.sourceDegradations,
         queryCount: checked.queries.length,
@@ -188,13 +202,14 @@ export class DiscoveryService {
     deliveryTarget?: DiscoveryDeliveryTarget,
     resumeRunId?: string,
     employeeEvidenceRef?: unknown,
+    delivery?: DiscoveryDeliveryOptions,
   ) {
     requireManagedAttempt(confirmationId, attemptId, taskRef);
     if (ctx.discoveryV3Task && !confirmationId) throw managedTaskForbidden();
     const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId.toLowerCase(), attemptId, manufacturerNetworkRevision, taskRef);
     const { attemptKey, requestSha256 } = discoveryExecutionDigest(
       ctx.workspaceId, ctx.userId, planId, attemptId, taskRef, executeBody?.manufacturerNetworkRevision,
-      deliveryTarget, resumeRunId,
+      deliveryTarget, resumeRunId, delivery,
     );
 
     const binding = confirmationId && attemptKey && taskRef ? {
@@ -215,6 +230,7 @@ export class DiscoveryService {
         const prior = await priorAttempt(tx, ctx, planId, attemptKey, requestSha256, binding?.confirmationId);
         if (prior) return prior;
       }
+      assertNewDeliveryTarget(deliveryTarget);
       let checked: Awaited<ReturnType<typeof checkAdmission>> | undefined;
       let activeIcp: { companyId: string; companyAttributes: Prisma.JsonValue };
       if (binding && authority) {
@@ -278,7 +294,7 @@ export class DiscoveryService {
         return withProductIntent(query, intent.confirmed_products.length ? intent : icpIntent);
       });
       const runId = randomUUID();
-      const target = deliveryTarget ?? 100;
+      const target = deliveryTarget ?? DEFAULT_DISCOVERY_DELIVERY_TARGET;
       const prior = resumeRunId ? await previousDelivery(tx, {
         workspaceId: ctx.workspaceId, planId: plan.id, icpId: plan.icpId, runId: resumeRunId.toLowerCase(),
         requestedBy: ctx.userId, taskId: taskRef?.taskId, confirmationId: binding?.confirmationId, target,
@@ -288,7 +304,12 @@ export class DiscoveryService {
       const run = await tx.discoveryRun.create({ data: {
         id: runId,
         ...activePlanPack(plan.verticalPackSnapshot),
-        stats: { deliveryTarget: target, ...prior },
+        stats: {
+          deliveryTarget: target,
+          ...(delivery?.deliveryMode !== undefined ? { deliveryMode: delivery.deliveryMode } : {}),
+          ...(delivery?.mandateVersion !== undefined ? { mandateVersion: delivery.mandateVersion } : {}),
+          ...prior,
+        },
         ...(checked && binding ? { confirmationId: binding.confirmationId, icpSnapshotVersion: 1,
           icpSnapshot: checked.snapshot(runId) as Prisma.InputJsonObject } : {}),
         workspaceId: ctx.workspaceId,

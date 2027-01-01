@@ -66,6 +66,109 @@
       "digestAttemptId": null,
       "digestInputUtf8": "[\"a0000000-0000-4000-8000-000000000001\",\"f0000000-0000-4000-8000-000000000008\",\"b0000000-0000-4000-8000-000000000002\",null,null,null,null]",
       "requestSha256": "90ae7319bdd2a4c70538354e739103cca6fa49539cc380418e2ccb26ac6bac7b"
+    },
+    {
+      "name": "v1-small-batch-compatibility-base",
+      "input": {
+        "workspace": "eeeeeeee-aaaa-4000-8000-000000000001",
+        "requestedBy": "eeeeeeee-aaaa-4000-8000-000000000002",
+        "planId": "eeeeeeee-aaaa-4000-8000-000000000003",
+        "body": {
+          "attemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+          "taskRef": {
+            "taskId": "eeeeeeee-aaaa-4000-8000-000000000009",
+            "taskRunId": "eeeeeeee-aaaa-4000-8000-000000000010"
+          },
+          "manufacturerNetworkRevision": "manufacturer-network/v2"
+        }
+      },
+      "digestAttemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+      "digestInputUtf8": "[\"eeeeeeee-aaaa-4000-8000-000000000001\",\"eeeeeeee-aaaa-4000-8000-000000000002\",\"eeeeeeee-aaaa-4000-8000-000000000003\",\"eeeeeeee-aaaa-4000-8000-000000000008\",\"eeeeeeee-aaaa-4000-8000-000000000009\",\"eeeeeeee-aaaa-4000-8000-000000000010\",\"manufacturer-network/v2\"]",
+      "requestSha256": "aef8dfe35fd994855cde0d5d2351808de5978e03b43940e9bea6f72c2ae62262"
+    },
+    {
+      "name": "v1-historical-1000-continuation",
+      "input": {
+        "workspace": "eeeeeeee-aaaa-4000-8000-000000000001",
+        "requestedBy": "eeeeeeee-aaaa-4000-8000-000000000002",
+        "planId": "eeeeeeee-aaaa-4000-8000-000000000003",
+        "body": {
+          "attemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+          "taskRef": {
+            "taskId": "eeeeeeee-aaaa-4000-8000-000000000009",
+            "taskRunId": "eeeeeeee-aaaa-4000-8000-000000000010"
+          },
+          "manufacturerNetworkRevision": "manufacturer-network/v2",
+          "deliveryTarget": 1000,
+          "resumeRunId": "EEEEEEEE-AAAA-4000-8000-000000000042"
+        }
+      },
+      "digestAttemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+      "digestInputUtf8": "[\"eeeeeeee-aaaa-4000-8000-000000000001\",\"eeeeeeee-aaaa-4000-8000-000000000002\",\"eeeeeeee-aaaa-4000-8000-000000000003\",\"eeeeeeee-aaaa-4000-8000-000000000008\",\"eeeeeeee-aaaa-4000-8000-000000000009\",\"eeeeeeee-aaaa-4000-8000-000000000010\",\"manufacturer-network/v2\",1000,\"eeeeeeee-aaaa-4000-8000-000000000042\"]",
+      "requestSha256": "dd89455cc8b3e8de61b01570d306c5422ace04f9764649e8ac43c1ba5ef41ee0"
+    },
+    {
+      "name": "canonical-v2-small-batch-continuation",
+      "input": {
+        "workspace": "eeeeeeee-aaaa-4000-8000-000000000001",
+        "requestedBy": "eeeeeeee-aaaa-4000-8000-000000000002",
+        "planId": "eeeeeeee-aaaa-4000-8000-000000000003",
+        "body": {
+          "attemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+          "taskRef": {
+            "taskId": "eeeeeeee-aaaa-4000-8000-000000000009",
+            "taskRunId": "eeeeeeee-aaaa-4000-8000-000000000010"
+          },
+          "manufacturerNetworkRevision": "manufacturer-network/v2",
+          "deliveryTarget": 5,
+          "resumeRunId": "EEEEEEEE-AAAA-4000-8000-000000000042",
+          "deliveryMode": "SMALL_BATCH_PILOT",
+          "mandateVersion": 1
+        }
+      },
+      "digestAttemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+      "digestInputUtf8": "[\"eeeeeeee-aaaa-4000-8000-000000000001\",\"eeeeeeee-aaaa-4000-8000-000000000002\",\"eeeeeeee-aaaa-4000-8000-000000000003\",\"eeeeeeee-aaaa-4000-8000-000000000008\",\"eeeeeeee-aaaa-4000-8000-000000000009\",\"eeeeeeee-aaaa-4000-8000-000000000010\",\"manufacturer-network/v2\",\"canonical-v2\",5,\"eeeeeeee-aaaa-4000-8000-000000000042\",\"SMALL_BATCH_PILOT\",1,\"CONTINUATION\"]",
+      "requestSha256": "48a43723ad1a4144b1ada1fd9dcea9f99c676a0d7d2a5b0adc01cae250c0bba8"
+    },
+    {
+      "name": "canonical-v2-delivery-mode-only",
+      "input": {
+        "workspace": "eeeeeeee-aaaa-4000-8000-000000000001",
+        "requestedBy": "eeeeeeee-aaaa-4000-8000-000000000002",
+        "planId": "eeeeeeee-aaaa-4000-8000-000000000003",
+        "body": {
+          "attemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+          "taskRef": {
+            "taskId": "eeeeeeee-aaaa-4000-8000-000000000009",
+            "taskRunId": "eeeeeeee-aaaa-4000-8000-000000000010"
+          },
+          "manufacturerNetworkRevision": "manufacturer-network/v2",
+          "deliveryMode": "STANDARD"
+        }
+      },
+      "digestAttemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+      "digestInputUtf8": "[\"eeeeeeee-aaaa-4000-8000-000000000001\",\"eeeeeeee-aaaa-4000-8000-000000000002\",\"eeeeeeee-aaaa-4000-8000-000000000003\",\"eeeeeeee-aaaa-4000-8000-000000000008\",\"eeeeeeee-aaaa-4000-8000-000000000009\",\"eeeeeeee-aaaa-4000-8000-000000000010\",\"manufacturer-network/v2\",\"canonical-v2\",100,null,\"STANDARD\",null,null]",
+      "requestSha256": "e5095329633794f2be1c997b268186d481d2475a97f413dfd72cd37e4a17ff08"
+    },
+    {
+      "name": "canonical-v2-mandate-version-only",
+      "input": {
+        "workspace": "eeeeeeee-aaaa-4000-8000-000000000001",
+        "requestedBy": "eeeeeeee-aaaa-4000-8000-000000000002",
+        "planId": "eeeeeeee-aaaa-4000-8000-000000000003",
+        "body": {
+          "attemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+          "taskRef": {
+            "taskId": "eeeeeeee-aaaa-4000-8000-000000000009",
+            "taskRunId": "eeeeeeee-aaaa-4000-8000-000000000010"
+          },
+          "manufacturerNetworkRevision": "manufacturer-network/v2",
+          "mandateVersion": 1
+        }
+      },
+      "digestAttemptId": "eeeeeeee-aaaa-4000-8000-000000000008",
+      "digestInputUtf8": "[\"eeeeeeee-aaaa-4000-8000-000000000001\",\"eeeeeeee-aaaa-4000-8000-000000000002\",\"eeeeeeee-aaaa-4000-8000-000000000003\",\"eeeeeeee-aaaa-4000-8000-000000000008\",\"eeeeeeee-aaaa-4000-8000-000000000009\",\"eeeeeeee-aaaa-4000-8000-000000000010\",\"manufacturer-network/v2\",\"canonical-v2\",100,null,null,1,null]",
+      "requestSha256": "4d9b28a81acf48adf6fe166a712e524fe98aaaad1eeef849dc68366db668018e"
     }
   ]
 }

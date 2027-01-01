@@ -5,6 +5,8 @@ import { ConfirmScopeDto } from '../../apps/api/dist/icp/dto/qualification.dto.j
 import { previewConfirmation, readConfirmation, recordConfirmation } from '../../apps/api/dist/discovery/plan-confirmation.js';
 import { checkAdmission, SignedDiscoveryAdmissionAuthority } from '../../apps/api/dist/discovery/plan-admission.js';
 import { DiscoveryService } from '../../apps/api/dist/discovery/discovery.service.js';
+import { attestDiscoveryOutboxCommand } from '../../apps/api/dist/relay/discovery-run-command.js';
+import { finalizeDiscoveryRunStats } from '../../apps/api/dist/temporal/discovery-run-final-stats.js';
 import { DiscoveryController } from '../../apps/api/dist/discovery/discovery.controller.js';
 import { discoveryExecutionDigest } from '../../apps/api/dist/discovery/discovery-execution-metadata.js';
 
@@ -87,10 +89,13 @@ function fixture() {
       findFirst: async ({ where }) => rejections.find(row => row.attemptId === where.attemptId) ?? null,
       create: async ({ data }) => rejections.push(data),
     },
+    runEvent: { findMany: async () => [] },
+    discoveryCompanyJob: { groupBy: async () => [] },
     discoveryRun: {
+      findUnique: async ({ where: { id } }) => runs.find(run => run.id === id) ?? null,
       findFirst: async ({ where }) => runs.find(run => run.executionAttemptId === where.executionAttemptId) ?? null,
       create: async ({ data }) => {
-        const run = { ...data, status: 'PENDING' };
+        const run = { ...data, status: 'PENDING', createdAt: new Date('2026-01-02T00:00:00Z') };
         runs.push(run);
         return run;
       },
@@ -112,19 +117,21 @@ function fixture() {
     const receipt = await record(input);
     return { input, receipt, row: rows.at(-1) };
   }
-  function managed(requestedBy = userId, confirmationId = rows.at(-1).id) {
-    const { requestSha256 } = discoveryExecutionDigest(workspaceId, requestedBy, planId, attemptId, taskRef);
+  function managed(requestedBy = userId, confirmationId = rows.at(-1).id, delivery = {}) {
+    const { requestSha256 } = discoveryExecutionDigest(workspaceId, requestedBy, planId, attemptId, taskRef,
+      undefined, delivery.deliveryTarget, delivery.resumeRunId, delivery);
     const binding = { workspaceId, planId, requestedBy, confirmationId, taskRef, attemptId, requestSha256 };
     const claim = { workspaceId, planId, expectedIcpId: icpId, confirmationId, ...taskRef, attemptId, requestSha256 };
     const ctx = { ...actor, userId: requestedBy, discoveryV3Task: { ...claim, admissionMode: 'read-only' } };
     const dispatch = { ...ctx, discoveryV3Task: { ...claim, admissionMode: 'dispatch', dispatchNotAfter: '2026-01-02T00:00:30Z' } };
-    const body = { confirmationId, attemptId, taskRef };
+    const body = { confirmationId, attemptId, taskRef, ...delivery };
     return { binding, ctx, dispatch,
       preview: async (version, as = ctx) => (await controller.previewExecution(as, planId, body, version)).data,
       execute: async (ref, as = dispatch) => (await controller.execute(as, planId, body, ref)).data,
     };
   }
-  return { tx, plan, providers, authority, rows, runs, commands, rejections, record, confirm, preview, managed };
+  const getRun = async runId => (await controller.getRun(actor, runId)).data;
+  return { tx, plan, providers, authority, rows, runs, commands, rejections, record, confirm, preview, managed, getRun };
 }
 
 test('confirmation DTO accepts an omitted reference or UUIDv4 only, and ignores untrusted evidence fields', async () => {
@@ -324,4 +331,93 @@ test('vertical selection is visible, bound to confirmation, and copied into a ma
   f.plan.verticalPackSnapshot = snapshots[0];
   await execute();
   assert.deepEqual(f.runs[0].verticalPackSnapshot, snapshots[0]);
+});
+
+
+test('execution DTO validates numeric targets, mode and integer mandate version', async () => {
+  const pipe = new ValidationPipe({ transform: true, whitelist: true });
+  const metatype = Reflect.getMetadata('design:paramtypes', DiscoveryController.prototype, 'execute')[2];
+  const parse = delivery => pipe.transform(delivery, { type: 'body', metatype });
+  for (const deliveryTarget of [3, 5, 10, 20, 50, 100, 200, 500, 1000, 'all']) {
+    assert.equal((await parse({ deliveryTarget })).deliveryTarget, deliveryTarget);
+  }
+  for (const deliveryMode of ['STANDARD', 'SMALL_BATCH_PILOT', 'MANDATE_BOUND']) {
+    assert.equal((await parse({ deliveryMode })).deliveryMode, deliveryMode);
+  }
+  for (const mandateVersion of [1, 2147483647]) {
+    assert.equal((await parse({ mandateVersion })).mandateVersion, mandateVersion);
+  }
+  const invalid = [
+    ...[null, '5', 0, -1, 7, 999, 3.5, 'ALL', [5]].map(deliveryTarget => ({ deliveryTarget })),
+    ...[null, 'small_batch_pilot', 'RESEARCH_ONLY', 0, ['STANDARD']].map(deliveryMode => ({ deliveryMode })),
+    ...[null, '1', 0, -1, 1.5, 2147483648, [1]].map(mandateVersion => ({ mandateVersion })),
+  ];
+  for (const input of invalid) {
+    await assert.rejects(parse(input), error => error.getStatus?.() === 400, JSON.stringify(input));
+  }
+});
+
+test('small batches bind authorized previews and execution, retain the target in the run and launch the same target', async () => {
+  for (const deliveryTarget of [3, 5, 10, 20, 50, 100, 200, 500, 'all']) {
+    const f = fixture();
+    const { row } = await f.confirm();
+    const deliveryMode = 'SMALL_BATCH_PILOT', mandateVersion = 1;
+    const delivery = { deliveryTarget, deliveryMode, mandateVersion };
+    const managed = f.managed(userId, row.id, delivery);
+    const preview = await managed.preview();
+    assert.equal(preview.confirmationId, row.id);
+    await assert.rejects(managed.preview(undefined, {
+      ...managed.ctx, discoveryV3Task: { ...managed.ctx.discoveryV3Task, workspaceId: id(98) },
+    }), forbidden);
+    await assert.rejects(managed.execute(undefined, { ...managed.dispatch, scopes: ['acquisition:read'] }), forbidden);
+    await assert.rejects(f.managed(userId, row.id, { ...delivery, mandateVersion: 2 })
+      .execute(undefined, managed.dispatch), forbidden);
+    assert.equal(f.runs.length + f.commands.length + f.rejections.length, 0);
+    const receipt = await managed.execute();
+    const [run] = f.runs;
+    const [command] = f.commands;
+    assert.deepEqual(run.stats, delivery);
+    assert.deepEqual(
+      finalizeDiscoveryRunStats(run.stats, { deliveryTarget: 1000, deliveryMode: 'STANDARD', mandateVersion: 2 }, 'DONE'),
+      delivery,
+    );
+    assert.equal(run.executionRequestSha256, managed.binding.requestSha256);
+    assert.equal(command.payload.requestSha256, run.executionRequestSha256);
+    for (const [field, value] of Object.entries(delivery)) {
+      assert.equal((await f.getRun(receipt.runId)).stats[field], value);
+    }
+    const accepted = await attestDiscoveryOutboxCommand({
+      $queryRaw: async (sql, requestedEventId) => {
+        assert.match(sql.join(' '), /attest_discovery_customer_outbox/);
+        assert.equal(requestedEventId, id(80));
+        return [{ admitted: true }];
+      },
+    }, { ...command, eventId: id(80) });
+    assert.equal(accepted.input.deliveryTarget, deliveryTarget);
+    assert.deepEqual(await managed.execute(), receipt);
+    assert.equal(f.runs.length + f.commands.length, 2);
+    await assert.rejects(f.managed(userId, row.id, { ...delivery, deliveryMode: 'STANDARD' }).execute(),
+      denied('DISCOVERY_ATTEMPT_REQUEST_CONFLICT'));
+  }
+});
+
+test('the historical 1000 tier can return its original receipt and remains visible, but cannot create a run', async () => {
+  const f = fixture();
+  const { row } = await f.confirm();
+  const deliveryTarget = 1000;
+  const { binding, execute, preview } = f.managed(userId, row.id, { deliveryTarget });
+  for (const invoke of [preview, execute]) {
+    await assert.rejects(invoke(), denied('DISCOVERY_DELIVERY_TARGET_HISTORICAL_ONLY'));
+  }
+  assert.equal(f.runs.length + f.commands.length + f.rejections.length, 0);
+  const runId = id(90);
+  f.runs.push({ id: runId, status: 'DONE', planId, icpId, stats: { deliveryTarget }, confirmationId: row.id,
+    executionAttemptId: binding.attemptId, executionRequestSha256: binding.requestSha256, createdAt: new Date() });
+  const receipt = { confirmationId: row.id, runId, status: 'DONE' };
+  assert.deepEqual(await preview(), receipt);
+  assert.deepEqual(await execute(), receipt);
+  assert.equal((await f.getRun(runId)).stats.deliveryTarget, deliveryTarget);
+  assert.equal(f.commands.length, 0);
+  await assert.rejects(f.managed(userId, row.id, { deliveryTarget, deliveryMode: 'STANDARD' }).execute(),
+    denied('DISCOVERY_ATTEMPT_REQUEST_CONFLICT'));
 });
