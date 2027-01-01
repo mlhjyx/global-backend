@@ -15,3 +15,7 @@
 ## Step 2 · Part 1
 
 在根目录运行 `node --import tsx --test apps/api/src/skills/packs/vertical/vertical-pack.registry.test.ts` 验证新旧 Pack 的结构、继承和停用。构建 API 后运行 `node --test --test-concurrency=1 scripts/regression/{offering-v2,step2-data-model-pg,vertical-plan-pg,employee-confirmation-evidence}.test.mjs`。前三组在隔离 PostgreSQL 中验证四处写入、同名孤品、版本、跨空间权限、并发预留、清理、计划确认与运行回读，最后一组核对受管确认摘要与重放。模型输出和来源库存使用替身。前向迁移的增量清理计数只统计新租户表，全库审计仍单列主干已有的清理回执。
+
+## Step 2 · Part 2
+
+构建 API 后执行 `node scripts/check-engine-contracts.mjs` 与 `node --test scripts/regression/employee-confirmation-evidence.test.mjs`。前者核对 [v1/v2 固定摘要向量](../packages/contracts/discovery-execution-request-v4-vectors.json)，后者覆盖真实 DTO、受管任务摘要及权限、运行与出箱参数、历史 1000 回放和拒绝新 1000。回归使用合成事务，端到端验收另走隔离 SaaS 与引擎候选。两项均由现有仓库门禁执行。

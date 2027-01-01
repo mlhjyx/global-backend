@@ -43,6 +43,8 @@
 
 人工采纳后，引擎保存不可变的 `LeadQualifiedPackage`，发出 [LeadQualified](packages/contracts/events/payloads/lead-qualified.v2.schema.json)。销售工作台消费事件，建立团队可跟进的业务记录。后续[联系人刷新](packages/contracts/events/payloads/lead-qualified-contacts-refreshed.v1.schema.json)与原始采纳快照分开处理。
 
+[小批委托执行合同](packages/contracts/INTEGRATION.md#小批委托执行)支持从 3 家开始调查。任务目标用于限制引擎调查工作量，购买配额和验收合格数量单独核算。
+
 客户可能在采纳后退订。工作台发送前仍需核对[当前联系资格与禁联状态](apps/api/src/outreach/)。实际投递、客户来信、报价和采购结果由工作台管理。回传结果供引擎分析推荐质量。
 
 ## 技术栈与主要目录

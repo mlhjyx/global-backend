@@ -60,7 +60,7 @@ export function finalizeDiscoveryRunStats(
   // The locked row is the only authority for the diagnostics namespace: keep it
   // when committed (even if it cannot be re-parsed), and never adopt a
   // workflow-injected field of the same name.
-  for (const key of ['queryDiagnostics', 'queryLoss', 'directory_pilot', 'deliveryTarget', 'streamingDelivery',
+  for (const key of ['queryDiagnostics', 'queryLoss', 'directory_pilot', 'deliveryTarget', 'deliveryMode', 'mandateVersion', 'streamingDelivery',
     'streamingResumeRunId', 'streamingResumedCompanyIds', 'streamingEarlyAcceptedCompanyIds', 'streamingEarlyAcceptedRevisions',
     'streamingReusedCount', 'streamingCarriedCompanyIds', 'streamingRecallSatisfied',
     'streamingUnavailableCompanyIds', 'streamingAdditionalCompanyIds', 'streamingL1OverTechnicalLimit', 'l0_admission_snapshot']) {

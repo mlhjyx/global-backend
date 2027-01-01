@@ -31,7 +31,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { assertManualContactScope } from '../lead/manual-buyer-access';
 import { DiscoveryService } from './discovery.service';
 import { EMPLOYEE_EVIDENCE_REF_PATTERN } from './plan-admission';
-import { DISCOVERY_DELIVERY_TARGETS, type DiscoveryDeliveryTarget } from './delivery-target';
+import {
+  DISCOVERY_DELIVERY_MODES, DISCOVERY_DELIVERY_TARGETS, MAX_DISCOVERY_MANDATE_VERSION,
+  type DiscoveryDeliveryOptions, type DiscoveryDeliveryTarget,
+} from './delivery-target';
 import { ContactEnrichmentService } from './enrich-contacts.service';
 import { LAWFUL_BASIS_KINDS } from './compliance/email-verification-gate';
 import { DEFAULT_MAX_GUESS_CONTACTS, MAX_EMAIL_PROBE_CANDIDATES } from './email-guess-targets';
@@ -417,11 +420,34 @@ class ExecuteTaskRefDto {
   taskRunId!: string;
 }
 
-class ExecuteQueryPlanDto {
-  @ApiPropertyOptional({ enum: DISCOVERY_DELIVERY_TARGETS, description: '波次2交付目标数量；all 表示按候选耗尽继续。' })
+// Readers may encounter historical and future integer tiers. Only the write DTO
+// controls which targets the caller may request.
+const RUN_TARGET_SCHEMA = {
+  oneOf: [{ type: 'integer' }, { type: 'string', enum: ['all'] }],
+  description: '引擎调查目标，按整数或 all 读回。可请求的档位以执行接口为准。',
+};
+const MANDATE_VERSION_SCHEMA = { type: 'integer' as const, minimum: 1, maximum: MAX_DISCOVERY_MANDATE_VERSION };
+
+class ExecuteQueryPlanDto implements DiscoveryDeliveryOptions {
+  @ApiPropertyOptional({
+    enum: DISCOVERY_DELIVERY_TARGETS,
+    description: '引擎调查目标数。all 表示按候选耗尽继续。1000 仅允许重放已有执行。',
+  })
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(DISCOVERY_DELIVERY_TARGETS)
   deliveryTarget?: DiscoveryDeliveryTarget;
+
+  @ApiPropertyOptional({ enum: DISCOVERY_DELIVERY_MODES, description: '可选委托执行模式，参与请求摘要。' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsIn(DISCOVERY_DELIVERY_MODES)
+  deliveryMode?: DiscoveryDeliveryOptions['deliveryMode'];
+
+  @ApiPropertyOptional({ ...MANDATE_VERSION_SCHEMA, description: '可选委托版本，参与请求摘要。' })
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_DISCOVERY_MANDATE_VERSION)
+  mandateVersion?: number;
 
   @ApiPropertyOptional({ format: 'uuid', description: '同一 workspace/plan/icp 下，PARTIAL 可续取或增加交付目标，DONE 仅可增加交付目标。' })
   @ValidateIf((_object, value) => value !== undefined)
@@ -490,7 +516,7 @@ export class DiscoveryController {
     name: EMPLOYEE_EVIDENCE_VERSION_HEADER, required: false, schema: { type: 'string', enum: ['1'] },
     description: 'SaaS 内部核验版本。仅预览带员工证据的受管新执行时必填，限单值 1。此声明不授予执行权限。',
   })
-  @ApiResponse({ status: 400, description: '缺少任务或操作编号' })
+  @ApiResponse({ status: 400, description: '缺少任务或操作编号，或调查目标和委托参数无效' })
   @ApiResponse({ status: 401, description: '身份无效' })
   @ApiResponse({ status: 403, description: '无执行权限' })
   @ApiResponse({ status: 404, description: '计划不存在' })
@@ -516,7 +542,8 @@ export class DiscoveryController {
     @Headers(EMPLOYEE_EVIDENCE_VERSION_HEADER.toLowerCase()) employeeEvidenceVersion?: unknown) {
     if (!dto?.confirmationId || !dto.attemptId || !dto.taskRef) throw new BadRequestException({ error: { code: 'MANAGED_ATTEMPT_REQUIRED', message: '确认执行需提供任务和显式操作编号' } });
     return envelope(await this.discovery.previewExecution(ctx, planId, dto.confirmationId, dto.attemptId,
-      dto.taskRef, dto.manufacturerNetworkRevision, dto.deliveryTarget, dto.resumeRunId, employeeEvidenceVersion));
+      dto.taskRef, dto.manufacturerNetworkRevision, dto.deliveryTarget, dto.resumeRunId, employeeEvidenceVersion,
+      { deliveryMode: dto.deliveryMode, mandateVersion: dto.mandateVersion }));
   }
 
   @Post('query-plans/:planId/execute')
@@ -531,6 +558,7 @@ export class DiscoveryController {
     schema: { type: 'string', format: 'uuid', pattern: EMPLOYEE_EVIDENCE_REF_PATTERN.source },
     description: '仅带员工证据的受管新执行必填。SaaS 复核后传入原确认的单个 UUIDv4，须与原值完全一致。历史无证时省略。引用不授予执行权限。',
   })
+  @ApiResponse({ status: 400, description: '调查目标或委托参数无效' })
   @ApiResponse({ status: 403, description: '无执行权限或受管新执行的员工证据不符' })
   @ApiResponse({
     status: 409,
@@ -569,7 +597,8 @@ export class DiscoveryController {
     @Headers(EMPLOYEE_EVIDENCE_REF_HEADER.toLowerCase()) employeeEvidenceRef?: unknown,
   ) {
     const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision,
-      dto?.confirmationId, dto?.deliveryTarget, dto?.resumeRunId, employeeEvidenceRef);
+      dto?.confirmationId, dto?.deliveryTarget, dto?.resumeRunId, employeeEvidenceRef,
+      { deliveryMode: dto?.deliveryMode, mandateVersion: dto?.mandateVersion });
     return envelope({ runId: run.id, status: run.status, ...(run.confirmationId ? { confirmationId: run.confirmationId } : {}) });
   }
 
@@ -663,7 +692,9 @@ export class DiscoveryController {
       verticalPackSnapshot: { ...verticalPackSnapshotSchema, nullable: true },
       stats: {
         type: 'object', additionalProperties: true, properties: {
-          deliveryTarget: { oneOf: [{ type: 'integer', enum: [100, 200, 500, 1000] }, { type: 'string', enum: ['all'] }] },
+          deliveryTarget: RUN_TARGET_SCHEMA,
+          deliveryMode: { type: 'string', enum: [...DISCOVERY_DELIVERY_MODES] },
+          mandateVersion: MANDATE_VERSION_SCHEMA,
           streamingQualification: {
             type: 'object', description: '全轮已判、锁定前暂列及仍待核实数量。暂列和待核可以重叠。',
             properties: { version: { type: 'string' }, assessed: LOSS_COUNT, provisional: LOSS_COUNT, pending: LOSS_COUNT },
@@ -672,7 +703,7 @@ export class DiscoveryController {
             type: 'object', description: '锁定后仅提供交付摘要，省略公司 ID、核实修订及内部授权信息。',
             properties: {
               version: { type: 'string' },
-              deliveryTarget: { oneOf: [{ type: 'integer' }, { type: 'string', enum: ['all'] }] },
+              deliveryTarget: RUN_TARGET_SCHEMA,
               lockedAt: { type: 'string', format: 'date-time' },
               lockedCount: LOSS_COUNT, resumedCount: LOSS_COUNT, verifiedCount: LOSS_COUNT,
               additionalCount: LOSS_COUNT, unavailableCount: LOSS_COUNT, overTechnicalLimit: LOSS_COUNT,

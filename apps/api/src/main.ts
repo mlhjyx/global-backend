@@ -212,6 +212,12 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     ],
   });
   for (const [name, schema] of Object.entries(document.components?.schemas ?? {})) {
+    // Nest infers string from the mixed enum. OpenAPI 3.0 allows enum on its
+    // own, preserving the numeric wire values as well as the literal "all".
+    if (name === 'ExecuteQueryPlanDto' && !('$ref' in schema)) {
+      const target = schema.properties?.deliveryTarget;
+      if (target && !('$ref' in target) && target.enum) delete target.type;
+    }
     if (name.startsWith('MarketCandidate') && !('$ref' in schema)) schema.additionalProperties = false;
   }
   return document;

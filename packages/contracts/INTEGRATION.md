@@ -107,6 +107,21 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 跨端实现用 [v4 固定向量](discovery-execution-request-v4-vectors.json) 逐字节核对原参数、有效尝试键、UTF-8 摘要输入与 SHA-256。不要把整份请求统一转成小写。工作空间和有效尝试键会归一化，发起者、计划和任务引用保留原值。缺省字段的摘要位置为 `null`，POST 仍按接口规则省略。首跑未提供两个键时，服务端分配的存储键不能替代原请求中的空值。
 
+#### 小批委托执行
+
+请求的 `deliveryTarget` 使用混合枚举，数字按 JSON 数值发送，只有 `all` 使用字符串。运行详情中 `stats.deliveryTarget` 和 `stats.streamingDelivery.deliveryTarget` 允许读回整数或 `all`。读取方应能处理新增档位，发起新请求仍需按当前可选档位校验。
+
+`POST /query-plans/{planId}/execution-preview` 与 `POST /query-plans/{planId}/execute` 使用相同调查目标。当指定 `deliveryTarget` 时，新运行接受数值 `3/5/10/20/50/100/200/500` 或字符串 `all`。省略时目标为 100。绝对档位 1000 可读回，也可凭原授权与相同绑定重放已有的受理或拒绝回执。用新键请求 1000 会返回 `400 DISCOVERY_DELIVERY_TARGET_HISTORICAL_ONLY`。引擎调查目标、商业购买数量、验收合格单元独立核算。`RESEARCH_ONLY` 记录的 `billable` 始终为 false。
+
+`deliveryMode` 可省略或传 `STANDARD`、`SMALL_BATCH_PILOT`、`MANDATE_BOUND`。`mandateVersion` 可省略或传 1 至 2147483647 的整数。传任一字段时，从原摘要的前七个值出发，依次追加以下内容后对 UTF-8 JSON 数组计算 SHA-256。两个字段都省略时保持 v1 的原结构和摘要。
+
+1. 版本标识 `canonical-v2`。
+2. 有效调查目标 `deliveryTarget ?? 100`。
+3. 小写的 `resumeRunId`，缺省为 `null`。
+4. `deliveryMode`，缺省为 `null`。
+5. `mandateVersion`，缺省为 `null`。
+6. 替换类型。有 `resumeRunId` 时为 `CONTINUATION`，缺省为 `null`。请求不接收独立的 `replacementKind` 字段。
+
 ### 寻源记录的查询损失
 
 `GET /discovery-runs/{runId}` 的 `data.stats.queryLoss` 可缺省。旧运行或尚未写入查询统计的运行显示“暂无统计”。新统计只包含计数、来源标识和固定原因码。
